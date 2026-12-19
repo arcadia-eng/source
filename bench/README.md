@@ -4,11 +4,11 @@ Use [bench.py](bench.py) to compare worktree creation, first status and disk usa
 
 ## Run the comparison on React
 
-Use a disposable clone on a [dedicated volume](#volume-isolation-and-fairness-rules). Check free space first. Keep the donor and worktrees on that volume. The runner removes only the worktrees it creates.
+Use a disposable clone on a [dedicated volume](#volume-isolation-and-fairness-rules). Check free space first. Keep the donor and worktrees on that volume. If Git refuses removal, both runners stop and print the scratch path. Inspect the retained checkout before you retry.
 
-Build the current checkout with `make bin/src`. For the [published React results](../docs/benchmarks.md#worktree-setup), build tag `v0.2.1` with `make` and copy its binary to `tools/src`. Use that path instead of `bin/src` below. Run the current benchmark script in both cases.
+Build the current checkout with `make bin/src`. For the [published React results](https://stack.arcadia.is/source/docs/benchmarks#worktree-setup), build tag `v0.2.1` with `make` and copy its binary to `tools/src`. Use that path instead of `bin/src` below. Run the current benchmark script in both cases.
 
-Put the [pinned competitors](#pinned-competitors) in `tools`. Set `scratch` to an empty directory and run these commands from the repository root:
+Create the `tools` directory. Put the [pinned competitors](#pinned-competitors) in `tools`. Set `scratch` to an empty directory and run these commands from the repository root:
 
 ```sh
 scratch=/path/to/benchmark-volume
@@ -51,10 +51,6 @@ The `--git-cow` flag expects Roasbeef's binary, not [Onni Monni's git-cow](https
 - **File checks:** Report Source with and without `--verify=hash`. Compare the default mode with `git-cow`. Compare hash mode with `git-twig` and `git-coworktree`, which [hashes eligible clones](https://github.com/dwisiswant0/git-coworktree/blob/4f5e181061b3fc560f4df61ce510dbbea0a1c417/seed_index.go#L161-L173). Include Git in both comparisons.
 - **First status:** `git-cow` runs status checks during creation. Report creation, first status and their sum. For concurrent batches, the sum uses the median status time, not the time to check every worktree.
 - **No synthetic cache flushes:** Do not report disk numbers from a noisy host volume; keep the machine quiet across all interleaved rounds.
-
-## React results for version 0.2.1
-
-See [the React results](../docs/benchmarks.md#worktree-setup) for the host, timings and p-values at [`d1a08db8453d`](https://github.com/facebook/react/commit/d1a08db8453db70462bb43f156b2b34203d45ca3). Do not compare them with the Next.js results below.
 
 ## Next.js results for version 0.1.0
 

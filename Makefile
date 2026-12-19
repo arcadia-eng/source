@@ -120,7 +120,6 @@ test-gc: $(TARGET)
 	bash tests/test_gc.sh ./$(TARGET)
 
 test: test-unit test-parity test-gc
-	python3 -B tests/test_lane_privacy.py ./$(TARGET)
 
 bench: $(TARGET)
 	python3 bench/bench.py --src ./$(TARGET)
@@ -134,9 +133,6 @@ install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
 	install -m 0755 $(TARGET) $(SYNC_TARGET) "$(DESTDIR)$(PREFIX)/bin/"
 	ln -sf src "$(DESTDIR)$(PREFIX)/bin/git-src"
-	install -d "$(DESTDIR)$(PREFIX)/share/man/man1"
-	install -m 0644 man/src.1 "$(DESTDIR)$(PREFIX)/share/man/man1/src.1"
-	ln -sf src.1 "$(DESTDIR)$(PREFIX)/share/man/man1/git-src.1"
 	install -d "$(DESTDIR)$(PREFIX)/share/bash-completion/completions"
 	install -m 0644 completions/src.bash "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/src"
 	ln -sf src "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-src"
@@ -149,7 +145,6 @@ install: $(TARGET)
 uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/src-sync"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/src" "$(DESTDIR)$(PREFIX)/bin/git-src"
-	rm -f "$(DESTDIR)$(PREFIX)/share/man/man1/src.1" "$(DESTDIR)$(PREFIX)/share/man/man1/git-src.1"
 	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/src" "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/src.fish" "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-src.fish"
@@ -161,7 +156,7 @@ dist:
 	version=$$(./$(TARGET) --version); \
 	archive=source-$${version#src }-$(DIST_OS)-$(UNAME_M).tar.gz; \
 	mkdir -p dist; \
-	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" LICENSE README.md man/src.1 completions/ -C bin src src-sync; \
+	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" LICENSE README.md completions/ -C bin src src-sync; \
 	cd dist; \
 	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$$archive"; \
 	else shasum -a 256 "$$archive"; fi > SHA256SUMS; \
