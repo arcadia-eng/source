@@ -183,3 +183,33 @@ echo 'file eol=crlf' >sub/.gitattributes
 git add sub/.gitattributes
 "$bin" switch -q topic
 printf 'topic\r\n' | cmp - sub/file
+git init -qb main "$tmp/hooks"
+cd "$tmp/hooks"
+git commit -qm base --allow-empty
+git branch topic
+mkdir -p .git/hooks
+cat >.git/hooks/reference-transaction <<'EOF'
+#!/bin/sh
+cat >/dev/null
+if [ "$1" = prepared ]; then
+    touch rejected
+    exit 1
+fi
+EOF
+chmod +x .git/hooks/reference-transaction
+if "$bin" switch -q topic 2>/dev/null; then exit 1; fi
+test -f rejected
+test "$(git symbolic-ref HEAD)" = refs/heads/main
+
+git init -qb main "$tmp/alias"
+cd "$tmp/alias"
+echo keep >a
+if [ -e A ]; then
+    git add a
+    git commit -qm retained
+    git switch -qc both
+    git -c core.ignorecase=false update-index --add --cacheinfo "100644,$(git rev-parse HEAD:a),A"
+    git -c core.ignorecase=false commit -qm both
+    "$bin" switch -q main 2>/dev/null || test "$(git symbolic-ref HEAD)" = refs/heads/both
+    test "$(cat a)" = keep
+fi
