@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-Arcadia Source 0.3.0 adds native `src fetch`, `src status`, `src diff`, and `src switch` in the companion `src-sync` binary, renames the CLI from `cleft` to `src`, and ships Debian 12 compatible Linux binaries (`GLIBC <= 2.34`).
+Arcadia Source 0.3.0 adds native `src fetch`, `src status`, `src diff`, and `src switch` in the companion `src-sync` binary and ships Debian 12 compatible Linux binaries (`GLIBC <= 2.34`).
 
 ### Highlights
 
