@@ -92,10 +92,8 @@ jobs:
           version=${GITHUB_REF_NAME#v}
           src="source-$version.tar.gz"
           git archive --prefix="source-$version/" --format=tar HEAD \
-            Makefile LICENSE README.md CHANGELOG.md CONTRIBUTING.md CODE_OF_CONDUCT.md SECURITY.md \
-            .github/brand src tests docs man completions contrib bench flake.nix | gzip -n > "dist/$src"
-          awk -v version="$version" '/^## / { if (found) exit; found = $2 == version; next } found' CHANGELOG.md > dist/notes.md
-          test -s dist/notes.md
+            Makefile LICENSE README.md \
+            .github/brand src tests docs/README.md completions contrib bench flake.nix | gzip -n > "dist/$src"
           cd dist
           digest=$(sha256sum "$src" | cut -d' ' -f1)
           url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$src"
@@ -107,7 +105,6 @@ jobs:
       - uses: softprops/action-gh-release@v3
         with:
           name: Arcadia Source ${{ github.ref_name }}
-          body_path: dist/notes.md
           make_latest: "true"
           overwrite_files: false
           files: |

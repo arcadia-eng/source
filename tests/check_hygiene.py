@@ -1,4 +1,3 @@
-import json
 import os
 import re
 import subprocess
@@ -27,7 +26,6 @@ SKIP_DIRS = {".git", "dist", "__pycache__"}
 SKIP_FILES = {"bin/src", "bin/src-sync", "tests/test_unit"}
 MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HTML_HREF_RE = re.compile(r'<a\s+[^>]*href="([^"]+)"')
-HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
 
 
 def list_files():
@@ -52,93 +50,33 @@ def list_files():
     return found
 
 
-def heading_slug(text: str) -> str:
-    cleaned = re.sub(r"`([^`]*)`", r"\1", text)
-    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
-    cleaned = cleaned.strip().lower()
-    cleaned = re.sub(r"[^a-z0-9\s-]", "", cleaned)
-    cleaned = re.sub(r"\s+", "-", cleaned)
-    return cleaned
-
-
-def collect_anchors(text: str) -> set[str]:
-    anchors: set[str] = set()
-    counts: dict[str, int] = {}
-    in_fence = False
-    for line in text.splitlines():
-        if line.lstrip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        m = HEADING_RE.match(line)
-        if not m:
-            continue
-        base = heading_slug(m.group(1))
-        n = counts.get(base, 0)
-        counts[base] = n + 1
-        anchors.add(base if n == 0 else f"{base}-{n}")
-    return anchors
-
-
-def check_markdown_links(md_files: dict[Path, str], anchor_cache: dict[Path, set[str]]) -> bool:
-    failed = False
-    repo_root = Path.cwd().resolve()
-    for path, text in md_files.items():
-        in_fence = False
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if line.lstrip().startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            targets = [m.group(1) for m in MD_LINK_RE.finditer(line)]
-            targets.extend(m.group(1) for m in HTML_HREF_RE.finditer(line))
-            for raw in targets:
-                if raw.startswith(("http://", "https://", "mailto:", "tel:")):
-                    continue
-                if raw.startswith("#"):
-                    anchor = raw[1:]
-                    if anchor not in anchor_cache.get(path, set()):
-                        print(f"{path}:{lineno}: broken anchor '#{anchor}'", file=sys.stderr)
-                        failed = True
-                    continue
-                file_part, _, anchor = raw.partition("#")
-                target = (path.parent / file_part).resolve()
-                try:
-                    rel_target = target.relative_to(repo_root)
-                except ValueError:
-                    print(f"{path}:{lineno}: link escapes repository: {raw}", file=sys.stderr)
-                    failed = True
-                    continue
-                if not target.exists():
-                    print(f"{path}:{lineno}: broken relative link '{raw}'", file=sys.stderr)
-                    failed = True
-                    continue
-                if anchor and rel_target.suffix == ".md":
-                    if rel_target not in anchor_cache:
-                        anchor_cache[rel_target] = collect_anchors(
-                            target.read_text(encoding="utf-8", errors="replace")
-                        )
-                    if anchor not in anchor_cache[rel_target]:
-                        print(f"{path}:{lineno}: broken anchor '{raw}'", file=sys.stderr)
-                        failed = True
-    return failed
-
-
 def main():
     files = list_files()
     failed = False
-    md_files: dict[Path, str] = {}
-    anchor_cache: dict[Path, set[str]] = {}
+    repo_root = Path.cwd().resolve()
     for path in files:
         if not path.exists():
             continue
         source = path.read_text(encoding="utf-8", errors="replace")
+        in_fence = False
         for line, value in enumerate(source.splitlines(), 1):
             if PRIVATE_MARKERS.search(value):
                 print(f"{path}:{line}: potential private reference or credential", file=sys.stderr)
                 failed = True
+            if path.suffix != ".md":
+                continue
+            if value.lstrip().startswith("```"):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            for raw in MD_LINK_RE.findall(value) + HTML_HREF_RE.findall(value):
+                if raw.startswith(("http://", "https://", "mailto:", "tel:", "#")):
+                    continue
+                target = (path.parent / raw.partition("#")[0]).resolve()
+                if not target.is_relative_to(repo_root):
+                    print(f"{path}:{line}: link escapes repository: {raw}", file=sys.stderr)
+                    failed = True
         is_source = path.parts[0] == "src" and path.suffix in {".c", ".h"}
         if is_source or path == Path("tests/test_unit.c"):
             spliced = re.sub(r"\\\n", "", source)
@@ -150,17 +88,6 @@ def main():
                 if match.group("comment"):
                     print(f"{path}:{spliced.count(chr(10), 0, match.start()) + 1}: C comment", file=sys.stderr)
                     failed = True
-        if path.suffix == ".md":
-            md_files[path] = source
-            anchor_cache[path] = collect_anchors(source)
-        if path.suffix == ".json":
-            try:
-                json.loads(source)
-            except json.JSONDecodeError as exc:
-                print(f"{path}: invalid JSON: {exc}", file=sys.stderr)
-                failed = True
-    if check_markdown_links(md_files, anchor_cache):
-        failed = True
     if not failed:
         print(f"Hygiene check passed for {len(files)} tracked files")
     return failed

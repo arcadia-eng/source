@@ -32,6 +32,8 @@ def check(root, fmt):
     git("init", "-q", "--object-format=" + fmt, main, cwd=root)
     (main / "tracked").write_text("private payload\n")
     (main / ".gitignore").write_text("hidden\n")
+    for name in ("second", "delete", "edit", "copy"):
+        (main / name).write_text(name)
     git("add", ".")
     git("commit", "-qm", "base")
     base = git("rev-parse", "HEAD")
@@ -50,12 +52,12 @@ def check(root, fmt):
     def cmd(where=lane, oid=base):
         return [src, "-C", where, "lane", "snapshot", "--base", oid, "--json"]
 
-    def expect(reason=None, where=lane, oid=base, names=None):
+    def expect(reason=None, where=lane, oid=base, names=None, head=base):
         before = state(root)
         result = subprocess.run(cmd(where, oid), env=hostile, capture_output=True)
         assert not result.stderr and not marker.exists() and state(root) == before
         expected = (dict(state="unknown", reason=reason) if reason else
-                    dict(state="known", head=base, base=base, paths=names or []))
+                    dict(state="known", head=head, base=oid, paths=names or []))
         assert result.returncode == (2 if reason else 0), (result.returncode, result.stdout[:200])
         assert len(result.stdout) <= 262144 and json.loads(result.stdout) == expected, result.stdout[:200]
 
@@ -76,6 +78,22 @@ def check(root, fmt):
         expect("base", oid=oid)
     if fmt == "sha256":
         return
+
+    changes = root / "changes"
+    git("worktree", "add", "-q", "--detach", changes)
+    (changes / "duplicate").write_text("copy")
+    git("add", "duplicate", cwd=changes)
+    git("mv", "tracked", "committed", cwd=changes)
+    git("commit", "-qm", "move", cwd=changes)
+    git("mv", "second", "staged", cwd=changes)
+    (changes / "delete").unlink()
+    (changes / "edit").write_text("unstaged\n")
+    (changes / "dir").mkdir()
+    for name in ("z", "a\nb"):
+        (changes / "dir" / name).touch()
+    expect(where=changes, head=git("rev-parse", "HEAD", cwd=changes),
+           names=["committed", "copy", "delete", "dir/a\nb", "dir/z",
+                  "duplicate", "edit", "second", "staged", "tracked"])
 
     (lane / "hidden").write_text("private payload")
     (lane / "tracked").write_text("new private payload")

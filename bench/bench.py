@@ -196,10 +196,31 @@ def create_batch(repo, tool, paths, commit):
 
 def measure_batch(repo, tool, paths, commit):
     before = used_bytes(paths[0].parent)
-    created = False
     try:
         elapsed, walls = create_batch(repo, tool, paths, commit)
-        created = True
+    except RuntimeError as err:
+        listed = git_output(repo, tool.env, "worktree", "list", "--porcelain", "-z").split("\0")
+        interrupted = []
+        for path in paths:
+            if f"worktree {path}" not in listed:
+                if os.path.lexists(path):
+                    raise RuntimeError(f"Unregistered benchmark directory: {path}")
+                continue
+            link = path / ".git"
+            if path.is_symlink() or link.is_symlink():
+                raise RuntimeError(f"Unexpected symlink in benchmark worktree: {path}")
+            if not link.exists():
+                common = git_output(repo, tool.env, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                admin = Path(common) / "worktrees" / path.name
+                if (admin / "gitdir").read_bytes() != os.fsencode(link) + b"\n":
+                    raise RuntimeError(f"Unmatched worktree registration: {path}")
+                with link.open("xb") as file:
+                    file.write(b"gitdir: " + os.fsencode(admin) + b"\n")
+            worktree_metrics(tool, path, commit)
+            interrupted.append(path)
+        paths = interrupted
+        result = None, str(err)
+    else:
         disk = (used_bytes(paths[0].parent) - before) / MIB
         metrics = [
             {"wall_s": wall, **worktree_metrics(tool, path, commit)}
@@ -215,33 +236,10 @@ def measure_batch(repo, tool, paths, commit):
         }
         if len(paths) > 1:
             sample["workers"] = metrics
-        return sample
-    finally:
-        failed = sys.exc_info()[0] is not None
-        errors = []
-        for path in paths:
-            try:
-                if path.is_dir() and not (path / ".git").exists():
-                    shutil.rmtree(path)
-                res = run_cmd(["git", "worktree", "remove", "--force", path],
-                              cwd=repo, env=tool.env, allowed=(0, 128))
-                if res.returncode == 128:
-                    if created or path.exists():
-                        raise RuntimeError(f"git worktree remove failed for {path}: {res.stderr.strip()}")
-                    listed = run_cmd(["git", "worktree", "list", "--porcelain", "-z"],
-                                     cwd=repo, env=tool.env, allowed=(0,)).stdout.split("\0")
-                    target = str(path.resolve())
-                    if any(line == f"worktree {target}" for line in listed):
-                        raise RuntimeError(f"worktree registration remained for {path}: {res.stderr.strip()}")
-            except (OSError, RuntimeError) as err:
-                errors.append(str(err))
-            if path.exists():
-                shutil.rmtree(path, ignore_errors=True)
-        if errors:
-            message = "Worktree cleanup failed:\n" + "\n".join(errors)
-            if not failed:
-                raise RuntimeError(message)
-            print(message, file=sys.stderr)
+        result = sample, None
+    for path in paths:
+        git_output(repo, tool.env, "worktree", "remove", "--", path)
+    return result
 
 
 def benchmark(repo, commit, tools, runs, scratch, rng, workers=1):
@@ -253,12 +251,10 @@ def benchmark(repo, commit, tools, runs, scratch, rng, workers=1):
 
     def measure(tool, round_no):
         paths = [scratch / f"wt-{round_no}-{tool.name}-{i}" for i in range(workers)]
-        if workers == 1:
-            return measure_batch(repo, tool, paths, commit), None
-        try:
-            return measure_batch(repo, tool, paths, commit), None
-        except RuntimeError as err:
-            return None, str(err)
+        sample, error = measure_batch(repo, tool, paths, commit)
+        if workers == 1 and error is not None:
+            raise RuntimeError(error)
+        return sample, error
 
     warmups = {}
     for tool in order[-1:] + order[:-1]:
@@ -382,7 +378,6 @@ def parse_args():
     for name in COMPETITORS:
         project = "Roasbeef/git-cow" if name == "git-cow" else name
         parser.add_argument(f"--{name}", metavar="BIN", help=f"Path to {project}")
-    parser.add_argument("--auto-competitors", action="store_true", help="Find competitors on PATH")
     parser.add_argument("--repo", type=Path, help="Local Git repository to clone")
     parser.add_argument("--in-place", action="store_true", help="Use --repo without cloning it")
     parser.add_argument("--revs", type=csv, default="HEAD", help="Revisions, e.g. HEAD,HEAD~200")
@@ -392,10 +387,7 @@ def parse_args():
     parser.add_argument("--scratch", type=Path, help="Parent directory on the benchmark filesystem")
     parser.add_argument("--src-hash", action="store_true",
                         help="Also benchmark src with --verify=hash to compare tools that check file hashes")
-    parser.add_argument("--include-copy-fallback", action="store_true",
-                        help="Also test src's copy path when CoW is unavailable")
     parser.add_argument("--swarm", type=swarm_counts, default=[], help="Worker counts, e.g. 4,8,16")
-    parser.add_argument("--markdown-out", type=Path, help="Write the Markdown tables to this file")
     parser.add_argument("--json-out", type=Path, help="Write the full report to this file")
     args = parser.parse_args()
     if args.in_place and not args.repo:
@@ -419,8 +411,6 @@ def select_tools(args, env):
         tools.append(Tool("src-hash", (executable(args.src), "add", "-q", "--verify=hash"), env))
     for name, subcommand in COMPETITORS.items():
         binary = getattr(args, name.replace("-", "_"))
-        if binary is None and args.auto_competitors:
-            binary = shutil.which(name)
         if binary is not None:
             tools.append(Tool(name, (executable(binary), subcommand), env))
     return tools
@@ -444,8 +434,6 @@ def prepare_repo(args, scratch, env):
 def make_report(args, scratch, env, tools):
     repo = prepare_repo(args, scratch, env)
     doc = json.loads(run_cmd([tools[1].command[0], "doctor", "--json"], cwd=repo, env=env).stdout)
-    if args.include_copy_fallback and not doc["cow_supported"]:
-        tools.append(Tool("src-copy", tools[1].command, {**env, "SOURCE_ALLOW_COPY_FALLBACK": "1"}))
 
     commits = {rev: git_output(repo, env, "rev-parse", "--verify", "--end-of-options", rev + "^{commit}")
                for rev in args.revs}
@@ -493,11 +481,16 @@ def main():
     if args.scratch:
         args.scratch.mkdir(parents=True, exist_ok=True)
     tools = select_tools(args, env)
-    with tempfile.TemporaryDirectory(prefix="source-bench-", dir=args.scratch) as root:
-        report = make_report(args, Path(root).resolve(), env, tools)
+    root = Path(tempfile.mkdtemp(prefix="source-bench-", dir=args.scratch)).resolve()
+    try:
+        report = make_report(args, root, env, tools)
+        if not args.in_place:
+            shutil.rmtree(root / "repo")
+        root.rmdir()
+    except BaseException:
+        print(f"Benchmark scratch directory retained: {root}", file=sys.stderr)
+        raise
     rendered = markdown(report)
-    if args.markdown_out:
-        write_report(args.markdown_out, rendered)
     if args.json_out:
         write_report(args.json_out, json.dumps(report, indent=2, allow_nan=False) + "\n")
     print(rendered, end="")

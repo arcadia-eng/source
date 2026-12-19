@@ -60,7 +60,7 @@ Run the example in a repository with at least one commit. It creates a worktree 
 - `src gc --dry-run` shows which linked worktrees are eligible for cleanup. The default age is 24 hours.
 - `src gc --attic` saves eligible worktrees with local changes or unmerged commits before removal. It does not save ignored files. Restore a snapshot with `src attic restore <id>`.
 
-See the [usage guide](docs/README.md) for common options, include rules and JSON output.
+Keep `src` and `src-sync` together when you install a release archive.
 
 ## Benchmarks
 
@@ -75,7 +75,7 @@ The [benchmark](bench/bench.py) compared Source 0.2.1 with Apple Git 2.54.0 on `
 | `git` | 1.104 | 1.00x | 66.00 | 26.954 | 1.00x |
 | `git-twig` | 1.977 | 0.56x | 3.50 | 12.872 | 2.09x |
 
-See [docs/benchmarks.md](docs/benchmarks.md) for monorepo `status`, `diff`, `switch`, worktree, and live GitHub `fetch` numbers, and [the benchmark guide](bench/README.md) for `HEAD~200`, `Add+Status`, p-values, pinned competitors, and historical `vercel/next.js` (Source 0.1.0) results.
+See the [benchmark guide](bench/README.md) for the comparison commands and pinned competitors.
 
 ## Coding agents
 
@@ -83,6 +83,6 @@ Give each agent its own branch and worktree. Use `src add --no-include` to start
 
 ## Development
 
-Source uses C23 and system libraries. Run `make` at the repository root to build `bin/src` and its companion `bin/src-sync`. The `bin/` directory keeps the executable separate from the C files in `src/`. Run `make size` and `make test` to check the build. See [Contributing](CONTRIBUTING.md) to submit a pull request.
+Source uses C23 and system libraries. Run `make` at the repository root to build `bin/src` and `bin/src-sync`. Run `make size` and `make test` before you submit a pull request.
 
-[Changelog](CHANGELOG.md) | [Security](SECURITY.md) | [MIT license](LICENSE)
+[Report a security issue privately](https://github.com/arcadia-eng/source/security/advisories/new) | [MIT license](LICENSE)

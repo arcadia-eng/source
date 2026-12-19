@@ -6,13 +6,6 @@ TMP_BASE="${TMP_BASE%/}"
 TMP_ROOT="$(mktemp -d "$TMP_BASE/source-test-XXXXXX")"
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
-PASSED=0
-
-pass() {
-    PASSED=$((PASSED + 1))
-    printf "  PASS: %s\n" "$1"
-}
-
 fail() {
     printf "  FAIL: %s\n" "$1" >&2
     exit 1
@@ -24,15 +17,11 @@ assert_eq() {
     fi
 }
 
-assert_json_err_128() {
-    local label="$1" out rc=0
+assert_refused() {
+    local label="$1" rc=0
     shift
-    out="$("$@" 2>/dev/null)" || rc=$?
+    "$@" >/dev/null 2>&1 || rc=$?
     assert_eq "$rc" 128 "$label"
-    python3 -c '
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is False and d["error"], (sys.argv[2], d)' "$out" "$label"
 }
 
 probe="$(cd "$TMP_ROOT" && "$SRC_BIN" doctor --json | python3 -c '

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -257,9 +258,16 @@ def main():
     source = Path(os.fsdecode(git(args.repo, "rev-parse", "--show-toplevel").rstrip(b"\n")))
     require(source != source.parent and source.parent.stat().st_dev == source.stat().st_dev,
             "need space for a sibling directory on the repository volume")
-    with tempfile.TemporaryDirectory(prefix="source-bench-", dir=source.parent) as tmp:
-        os.environ.update(HOME=tmp, XDG_CONFIG_HOME=tmp, TMPDIR=tmp)
+    tmp = tempfile.mkdtemp(prefix="source-bench-", dir=source.parent)
+    os.environ.update(HOME=tmp, XDG_CONFIG_HOME=tmp, TMPDIR=tmp)
+    report = None
+    try:
         report = benchmark(args, source, Path(tmp))
+    finally:
+        if report is None or not report["fsck"]:
+            print(f"Benchmark scratch directory retained: {tmp}", file=sys.stderr)
+        else:
+            shutil.rmtree(tmp)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
