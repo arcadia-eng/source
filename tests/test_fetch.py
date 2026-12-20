@@ -66,8 +66,8 @@ def check(repo):
 
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
-                      XDG_RUNTIME_DIR=tmp, GIT_AUTHOR_NAME="qa", GIT_COMMITTER_NAME="qa",
-                      GIT_AUTHOR_EMAIL="qa@example.org", GIT_COMMITTER_EMAIL="qa@example.org")
+                      XDG_RUNTIME_DIR=tmp, GIT_AUTHOR_NAME="Test Author", GIT_COMMITTER_NAME="Test Author",
+                      GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_EMAIL="test@example.invalid")
     source = Path(tmp, "source")
     repo = Path(tmp, "clone")
     git(tmp, "init", "-q", "-b", "main", source)
