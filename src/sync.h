@@ -12,6 +12,8 @@ bool source_private_dir(const char *dir, uid_t owner);
 int source_service_connect(const char *dir, const char *name, source_service *serve);
 bool source_peer_ok(int fd);
 int source_cmd_switch(int argc, char **argv);
+bool source_safe_config_keys(bool history);
+int source_history_main(char **args);
 int source_fetch_main(int argc, char **argv);
 bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg alg,
                        const source_index_entry *const *entries, size_t count);

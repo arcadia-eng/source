@@ -227,7 +227,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     while (cmd < argc && !strncmp(argv[cmd], "-C", 2)) {
         cmd += argv[cmd][2] ? 1 : 2;
     }
-    if (cmd < argc && cli_index(argv[cmd], "fetch\0switch\0status\0diff\0lane\0") >= 0) {
+    if (cmd < argc && cli_index(argv[cmd], "fetch\0switch\0status\0diff\0lane\0rev-list\0log\0merge-base\0") >= 0) {
         char path[SOURCE_PATH_MAX];
 #ifdef __APPLE__
         uint32_t size = sizeof(path);

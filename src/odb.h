@@ -22,6 +22,7 @@ typedef struct {
     size_t pack_len;
     uint32_t obj_count;
     uint8_t idx_version;
+    bool covered;
     char idx_path[SOURCE_PATH_MAX];
 } source_pack;
 
@@ -50,6 +51,8 @@ typedef struct {
 #define SOURCE_DELTA_CACHE_MAX_BYTES (16u * 1024u * 1024u)
 
 typedef struct {
+    bool indexed;
+    bool lazy;
     bool has_promisor_pack;
     source_hash_alg hash_alg;
     char **alt_dirs;
@@ -68,9 +71,12 @@ typedef struct {
     char objects_dir[SOURCE_PATH_MAX];
 } source_odb;
 
+int source_odb_prepare(source_odb *odb, const char *common_dir, source_hash_alg alg);
+int source_odb_index(source_odb *odb);
 int source_odb_open(source_odb *odb, const char *common_dir, source_hash_alg alg);
 void source_odb_close(source_odb *odb);
 int source_odb_read(source_odb *odb, const source_oid *oid, source_obj_type *type_out, uint8_t **data_out, size_t *len_out);
+int source_odb_read_commit(source_odb *odb, const source_oid *oid, uint8_t **data, size_t *len);
 int source_odb_read_header(source_odb *odb, const source_oid *oid, source_obj_type *type_out);
 int source_odb_blob_size(source_odb *odb, const source_oid *oid, uint64_t *size_out);
 
