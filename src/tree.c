@@ -36,6 +36,9 @@ typedef struct {
 } oid_map;
 
 static size_t next_pow2_cap(size_t expected) {
+    if (expected > SIZE_MAX / 4) {
+        return 0;
+    }
     size_t cap = 1024;
     while (cap < expected * 2) {
         cap *= 2;
@@ -45,6 +48,9 @@ static size_t next_pow2_cap(size_t expected) {
 
 static int oid_map_init(oid_map *m, size_t expected) {
     size_t cap = next_pow2_cap(expected);
+    if (cap == 0) {
+        return SOURCE_ERR_NOMEM;
+    }
     m->slots = calloc(cap, sizeof(oid_map_slot));
     if (m->slots == NULL) {
         return SOURCE_ERR_NOMEM;
@@ -108,6 +114,17 @@ typedef struct {
     source_oid oid;
 } raw_tree_item;
 
+static int raw_tree_item_cmp(const raw_tree_item *a, const raw_tree_item *b) {
+    size_t minl = a->name_len < b->name_len ? a->name_len : b->name_len;
+    int c = memcmp(a->name, b->name, minl);
+    if (c != 0) {
+        return c;
+    }
+    int ca = a->name_len > minl ? (unsigned char)a->name[minl] : (a->mode == 040000u ? '/' : 0);
+    int cb = b->name_len > minl ? (unsigned char)b->name[minl] : (b->mode == 040000u ? '/' : 0);
+    return ca - cb;
+}
+
 static int parse_tree_items(const uint8_t *buf, size_t len, source_hash_alg alg, raw_tree_item **items_out, size_t *count_out) {
     size_t rawsz = source_oid_rawsz(alg);
     size_t cap = 0;
@@ -119,12 +136,14 @@ static int parse_tree_items(const uint8_t *buf, size_t len, source_hash_alg alg,
         uint32_t mode = 0;
         size_t mstart = pos;
         while (pos < len && buf[pos] != ' ') {
-            if (buf[pos] < '0' || buf[pos] > '7') {
+            if (buf[pos] < '0' || buf[pos] > '7' || pos - mstart >= 7) {
                 goto fail;
             }
             mode = (mode << 3) | (uint32_t)(buf[pos++] - '0');
         }
-        if (pos == mstart || pos >= len) {
+        if (pos == mstart || pos >= len ||
+            (mode != 040000u && mode != 0100644u && mode != 0100664u &&
+             mode != 0100755u && mode != 0120000u && mode != 0160000u)) {
             goto fail;
         }
         pos++;
@@ -135,7 +154,7 @@ static int parse_tree_items(const uint8_t *buf, size_t len, source_hash_alg alg,
         const char *name = (const char *)(buf + pos);
         size_t nlen = (size_t)(nul - (buf + pos));
         pos = (size_t)(nul - buf) + 1;
-        if (pos + rawsz > len || nlen == 0) {
+        if (rawsz > len - pos || nlen == 0 || memchr(name, '/', nlen) != NULL || !source_path_is_safe(name, nlen)) {
             goto fail;
         }
         if (!source_vec_grow((void **)&items, &cap, cnt + 1, sizeof(raw_tree_item), 64)) {
@@ -143,6 +162,9 @@ static int parse_tree_items(const uint8_t *buf, size_t len, source_hash_alg alg,
             goto fail;
         }
         items[cnt] = (raw_tree_item){mode, name, nlen, {.len = (uint8_t)rawsz}};
+        if (cnt > 0 && raw_tree_item_cmp(&items[cnt - 1], &items[cnt]) >= 0) {
+            goto fail;
+        }
         memcpy(items[cnt].oid.bytes, buf + pos, rawsz);
         cnt++;
         pos += rawsz;
@@ -172,17 +194,6 @@ static int load_tree_items(source_odb *odb, const source_oid *oid, uint8_t **buf
     }
     *buf_out = buf;
     return SOURCE_OK;
-}
-
-static int raw_tree_item_cmp(const raw_tree_item *a, const raw_tree_item *b) {
-    size_t minl = a->name_len < b->name_len ? a->name_len : b->name_len;
-    int c = memcmp(a->name, b->name, minl);
-    if (c != 0) {
-        return c;
-    }
-    int ca = a->name_len > minl ? (unsigned char)a->name[minl] : (a->mode == 040000u ? '/' : 0);
-    int cb = b->name_len > minl ? (unsigned char)b->name[minl] : (b->mode == 040000u ? '/' : 0);
-    return ca - cb;
 }
 
 size_t source_index_lower_bound(const source_index *idx, const char *prefix, size_t plen) {
@@ -235,8 +246,12 @@ static int walk_tree_diff(
     const source_oid *dst_tree_oid,
     char *path_buf,
     size_t prefix_len,
+    size_t depth,
     source_plan *plan
 ) {
+    if (depth >= 256) {
+        return SOURCE_ERR_FORMAT;
+    }
     bool have_src = src_idx_matches_src_tree && src_tree_oid != NULL;
     if (have_src && source_oid_eq(src_tree_oid, dst_tree_oid)) {
         return copy_subtree_from_index(plan, src_idx, path_buf, prefix_len);
@@ -279,7 +294,7 @@ static int walk_tree_diff(
         path_buf[cplen] = '\0';
 
         if (d->mode == 040000u) {
-            rc = walk_tree_diff(odb, src_idx, src_idx_matches_src_tree, matched_src_sub, &d->oid, path_buf, cplen, plan);
+            rc = walk_tree_diff(odb, src_idx, src_idx_matches_src_tree, matched_src_sub, &d->oid, path_buf, cplen, depth + 1, plan);
         } else {
             rc = plan_push(plan, path_buf, cplen, d->mode == 0100664u ? 0100644u : d->mode, &d->oid);
         }
@@ -611,7 +626,7 @@ static SOURCE_TREE_COLD void detect_case_collisions(source_plan *plan) {
         return;
     }
     size_t cap = next_pow2_cap(plan->count);
-    size_t *table = malloc(cap * sizeof(size_t));
+    size_t *table = cap != 0 ? malloc(cap * sizeof(size_t)) : NULL;
     if (table == NULL) {
         return;
     }
@@ -1115,6 +1130,7 @@ int source_plan_build(
         target_tree_oid,
         scratch,
         0,
+        0,
         plan
     );
     if (rc != SOURCE_OK) {
@@ -1216,7 +1232,8 @@ void source_plan_free(source_plan *plan) {
 }
 
 static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *to,
-                     char *path, size_t prefix, source_diff *diff) {
+                     char *path, size_t prefix, size_t depth, source_diff *diff) {
+    if (depth >= 256) return SOURCE_ERR_FORMAT;
     if (from && to && source_oid_eq(from, to)) return SOURCE_OK;
     raw_tree_item *left = NULL, *right = NULL;
     uint8_t *lb = NULL, *rb = NULL;
@@ -1238,7 +1255,7 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
         memcpy(path + prefix, item->name, item->name_len + 1);
         if (item->mode == 040000) {
             path[len] = '/';
-            rc = diff_walk(odb, a ? &a->oid : NULL, b ? &b->oid : NULL, path, len + 1, diff);
+            rc = diff_walk(odb, a ? &a->oid : NULL, b ? &b->oid : NULL, path, len + 1, depth + 1, diff);
             continue;
         }
         char *name = source_arena_strndup(&diff->paths, path, len);
@@ -1273,7 +1290,7 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
 int source_tree_diff(source_odb *odb, const source_oid *from, const source_oid *to, const source_index *idx, source_diff *diff) {
     char path[SOURCE_PATH_MAX];
     diff->paths = (source_arena){.default_block_size = 4096};
-    int rc = diff_walk(odb, from, to, path, 0, diff);
+    int rc = diff_walk(odb, from, to, path, 0, 0, diff);
     if (rc || !diff->count) return rc;
     oid_map map = {0};
     rc = oid_map_init(&map, diff->count);

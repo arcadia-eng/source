@@ -37,7 +37,7 @@ static int decode_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *
     uint8_t c = buf[(*pos)++];
     uint64_t val = (uint64_t)(c & 0x7fu);
     while ((c & 0x80u) != 0u) {
-        if (*pos >= len || val > (UINT64_MAX >> 7)) {
+        if (*pos >= len || val >= (UINT64_MAX >> 7)) {
             return SOURCE_ERR_FORMAT;
         }
         val += 1u;
@@ -71,7 +71,7 @@ static void parse_tree_ext_root(const uint8_t *data, size_t len, size_t rawsz, s
         p++;
     }
     size_t oid_pos = (size_t)(nl - data) + 1;
-    if (p == nl || *p == '-' || oid_pos + rawsz > len) {
+    if (p == nl || *p == '-' || rawsz > len - oid_pos) {
         return;
     }
     idx->root_tree_oid.len = (uint8_t)rawsz;
@@ -108,6 +108,10 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
         rc = SOURCE_ERR_UNSUPPORTED;
         goto fail;
     }
+    size_t end_data = file_len - rawsz;
+    if (cnt > (end_data - 12) / (40 + rawsz + 3)) {
+        goto fail;
+    }
     idx->version = ver;
     idx->count = cnt;
     if (cnt > 0) {
@@ -117,8 +121,6 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
             goto fail;
         }
     }
-
-    size_t end_data = file_len - rawsz;
     size_t pos = 12;
 
     for (uint32_t i = 0; i < cnt; i++) {
@@ -157,6 +159,9 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
         }
         size_t plen = (size_t)(nul - (buf + pos));
         if (ver < 4) {
+            if (plen == 0 || plen >= SOURCE_PATH_MAX) {
+                goto fail;
+            }
             e->path = (const char *)(buf + pos);
             e->path_len = (uint32_t)plen;
             size_t entry_len = (pos - entry_start) + plen;
@@ -166,6 +171,9 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
             }
         } else {
             prev_path.len -= (size_t)strip_len;
+            if (plen >= SOURCE_PATH_MAX || prev_path.len + plen == 0 || prev_path.len + plen >= SOURCE_PATH_MAX) {
+                goto fail;
+            }
             char *stored;
             if (source_buf_append(&prev_path, buf + pos, plen) != SOURCE_OK ||
                 (stored = source_arena_strndup(&idx->arena, prev_path.data, prev_path.len)) == NULL) {
@@ -180,13 +188,16 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
     idx->entries_end = pos;
     source_buf_free(&prev_path);
 
-    while (pos + 8 <= end_data) {
+    while (pos < end_data) {
+        if (end_data - pos < 8) {
+            goto fail;
+        }
         const uint8_t *sig = buf + pos;
         uint32_t tag = source_get_be32(sig);
         uint32_t ext_len = source_get_be32(sig + 4);
         pos += 8;
-        if (pos + ext_len > end_data) {
-            break;
+        if (ext_len > end_data - pos) {
+            goto fail;
         }
         if (tag == 0x54524545u) {
             parse_tree_ext_root(buf + pos, ext_len, rawsz, idx);
@@ -337,8 +348,11 @@ static void ct_free_arrays(ct_node *node) {
 
 static int ct_build_range(
     ct_node *node, const source_index_entry *entries, size_t count,
-    size_t start, size_t prefix, source_hash_alg alg, source_arena *arena
+    size_t start, size_t prefix, size_t depth, source_hash_alg alg, source_arena *arena
 ) {
+    if (depth >= 256) {
+        return SOURCE_ERR_UNSUPPORTED;
+    }
     source_buf raw = {0};
     size_t i = start;
     int rc = SOURCE_OK;
@@ -348,7 +362,7 @@ static int ct_build_range(
             (prefix != 0 && memcmp(e->path, entries[start].path, prefix) != 0)) {
             break;
         }
-        if ((e->flags & SOURCE_CE_STAGEMASK) != 0) {
+        if ((e->flags & SOURCE_CE_STAGEMASK) != 0 || (e->ext_flags & SOURCE_CE_EXT_INTENT_TO_ADD) != 0) {
             rc = SOURCE_ERR_UNSUPPORTED;
             break;
         }
@@ -359,12 +373,16 @@ static int ct_build_range(
         uint32_t mode = e->mode;
         if (slash != NULL) {
             len = (size_t)(slash - name);
+            if (len == 0) {
+                rc = SOURCE_ERR_UNSUPPORTED;
+                break;
+            }
             ct_node *child = ct_add_child(node, name, len, arena);
             if (child == NULL) {
                 rc = SOURCE_ERR_NOMEM;
                 break;
             }
-            rc = ct_build_range(child, entries, count, i, prefix + len + 1, alg, arena);
+            rc = ct_build_range(child, entries, count, i, prefix + len + 1, depth + 1, alg, arena);
             if (rc != SOURCE_OK) {
                 break;
             }
@@ -409,7 +427,7 @@ static int build_cache_tree_ext(const source_index_entry *entries, size_t count,
     source_arena arena = {.default_block_size = 65536};
     ct_node root;
     memset(&root, 0, sizeof(root));
-    int rc = ct_build_range(&root, entries, count, 0, 0, alg, &arena);
+    int rc = ct_build_range(&root, entries, count, 0, 0, 0, alg, &arena);
     if (rc == SOURCE_OK) {
         rc = ct_serialize(&root, ext_out);
     }
@@ -426,7 +444,7 @@ int source_index_write(
     size_t count,
     bool emit_cache_tree
 ) {
-    if (version < 2 || version > 4) {
+    if (version < 2 || version > 4 || count > UINT32_MAX) {
         return SOURCE_ERR_UNSUPPORTED;
     }
     if (version < 3) {
@@ -439,7 +457,11 @@ int source_index_write(
     }
     size_t rawsz = source_oid_rawsz(alg);
     source_buf out = {0};
-    int rc = source_buf_reserve(&out, 12 + count * (48 + rawsz + 24));
+    size_t per_entry = 48 + rawsz + 24;
+    if (count > (SIZE_MAX - 12) / per_entry) {
+        return SOURCE_ERR_NOMEM;
+    }
+    int rc = source_buf_reserve(&out, 12 + count * per_entry);
     if (rc != SOURCE_OK) {
         return rc;
     }
@@ -509,8 +531,10 @@ int source_index_write(
     }
 
     source_oid cksum;
-    (void)source_hash_buffer(alg, out.data, out.len, &cksum);
-    rc = source_buf_append(&out, cksum.bytes, cksum.len);
+    rc = source_hash_buffer(alg, out.data, out.len, &cksum);
+    if (rc == SOURCE_OK) {
+        rc = source_buf_append(&out, cksum.bytes, cksum.len);
+    }
     if (rc == SOURCE_OK) {
         rc = source_write_file_dotlock(path, out.data, out.len, 0666);
     }
