@@ -40,8 +40,10 @@ static bool load_monitor(void) {
 #undef SLOT
     for (size_t i = 0; i < sizeof(symbols) / sizeof(*symbols); i++) {
         void *symbol = dlsym(lib, symbols[i].name);
-        if (!symbol)
+        if (!symbol) {
+            dlclose(lib);
             return false;
+        }
         memcpy(symbols[i].slot, &symbol, sizeof(symbol));
     }
     return true;
@@ -114,14 +116,22 @@ static int start_stream(const char *root) {
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     queue = dispatch_queue_create("source.status", attr);
     observed = dispatch_semaphore_create(0);
-    monitor_FSEventStreamSetDispatchQueue(stream, queue);
-    if (monitor_FSEventStreamStart(stream))
-        return 0;
-    monitor_FSEventStreamInvalidate(stream);
+    if (queue && observed) {
+        monitor_FSEventStreamSetDispatchQueue(stream, queue);
+        if (monitor_FSEventStreamStart(stream))
+            return 0;
+        monitor_FSEventStreamInvalidate(stream);
+    }
     monitor_FSEventStreamRelease(stream);
     stream = NULL;
-    dispatch_release(queue);
-    dispatch_release(observed);
+    if (queue) {
+        dispatch_release(queue);
+        queue = NULL;
+    }
+    if (observed) {
+        dispatch_release(observed);
+        observed = NULL;
+    }
     return -1;
 }
 
@@ -171,6 +181,8 @@ void monitor_stop(void) {
     monitor_FSEventStreamRelease(stream);
     dispatch_release(queue);
     dispatch_release(observed);
+    queue = NULL;
+    observed = NULL;
     stream = NULL;
     rmdir(runtime_dir);
 }
