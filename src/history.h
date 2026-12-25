@@ -27,7 +27,7 @@ typedef struct {
     source_odb odb;
     source_arena arena;
     graph_layer *layers;
-    size_t depth;
+    size_t depth, layers_cap;
     commit **table;
     size_t capacity, used;
     history_format format;
@@ -41,7 +41,7 @@ typedef struct commit_text {
     uint8_t *data;
     size_t len, body;
     const char *author, *timestamp;
-    size_t author_len;
+    size_t author_len, timestamp_len;
     uint64_t date;
 } commit_text;
 
@@ -52,6 +52,6 @@ bool source_graph_load(history *h, commit *c);
 bool source_graph_text(history *h, commit *c, commit_text *text);
 bool source_history_log(history *h, commit **rows, size_t count);
 
-enum { POSITIVE = 1, NEGATIVE = 2, STALE = 4, PUSHED = 8 };
+enum { POSITIVE = 1, NEGATIVE = 2, STALE = 4, PUSHED = 8, WANT = 16 };
 
 #endif

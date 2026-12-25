@@ -125,6 +125,44 @@ def refuse():
     broken.unlink()
     fallback("rev-list", "--count", "broken")
 
+    git("update-ref", "ORIG_HEAD", "left")
+    native("log", "-1", "--oneline", "ORIG_HEAD")
+    git("update-ref", "refs/heads/ORIG_HEAD", "right")
+    fallback("log", "-1", "--oneline", "ORIG_HEAD")
+    git("update-ref", "-d", "ORIG_HEAD")
+    git("update-ref", "-d", "refs/heads/ORIG_HEAD")
+
+    git("update-ref", "refs/remotes/origin/HEAD", "left")
+    native("log", "-1", "--oneline", "origin")
+    git("update-ref", "refs/heads/origin", "right")
+    fallback("log", "-1", "--oneline", "origin")
+    git("update-ref", "-d", "refs/remotes/origin/HEAD")
+    git("update-ref", "-d", "refs/heads/origin")
+
+    cfg = Path(".git/config")
+    orig_cfg = cfg.read_text()
+    try:
+        cfg.write_text(orig_cfg + '\n[core "sub"]\n\tabbrev = 12\n[alias]\n\tl = "a\\nb"\n')
+        native("log", "-1", "--oneline", "HEAD")
+        cfg.write_text(orig_cfg + '\n[core]\n\tabbrev = =12\n')
+        fallback("log", "-1", "--oneline", "HEAD")
+        cfg.write_text(orig_cfg + '\n[includeIf"gitdir:/"]\n\tpath = x\n')
+        fallback("log", "-1", "--oneline", "HEAD")
+        inc = Path("a#b.cfg")
+        inc.write_text("[core]\n\tabbrev = 12\n")
+        cfg.write_text(orig_cfg + f'\n[include]\n\tpath = "{inc.resolve()}"\n')
+        native("log", "-1", "--oneline", "HEAD")
+        inc.unlink()
+    finally:
+        cfg.write_text(orig_cfg)
+
+    syscfg = Path("sys.cfg")
+    syscfg.write_text("[log]\n\tdecorate = full\n")
+    want_sys = run("git", "log", "-1", "--oneline", "HEAD", GIT_CONFIG_NOSYSTEM="0", GIT_CONFIG_SYSTEM=str(syscfg.resolve()))
+    assert run(SRC, "log", "-1", "--oneline", "HEAD", PATH="", GIT_CONFIG_NOSYSTEM="0", GIT_CONFIG_SYSTEM=str(syscfg.resolve()))[0] == 127
+    assert run(SRC, "log", "-1", "--oneline", "HEAD", GIT_CONFIG_NOSYSTEM="0", GIT_CONFIG_SYSTEM=str(syscfg.resolve())) == want_sys
+    syscfg.unlink()
+
     git("replace", "x", "island")
     git("pack-refs", "--all")
     fallback("merge-base", "--is-ancestor", "left", "x")

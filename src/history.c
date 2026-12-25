@@ -36,6 +36,15 @@ typedef struct {
     uint64_t limit, after, before;
 } query;
 
+typedef struct {
+    source_hash_alg hash_alg;
+    size_t abbrev;
+    bool abbrev_full;
+    bool worktree_config;
+    bool saw_ext;
+    int repo_fmt_ver;
+} hist_cfg;
+
 static bool append(list *v, commit *c) {
     if (!source_vec_grow((void **)&v->items, &v->cap, v->len + 1, sizeof(c), 8))
         return false;
@@ -112,11 +121,30 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
     for (size_t i = 0; i < r->excluded.len; i++)
         if (!push(q, r->excluded.items[i], NEGATIVE))
             return false;
-    uint32_t level = 0;
-    while (q->len && (q->active || q->items[0].node->generation == level)) {
+    bool saw_pos = false;
+    uint64_t min_pos_date = UINT64_MAX;
+    int slop = 5;
+    while (q->len) {
+        if (!q->active) {
+            if (!q->merge && !saw_pos)
+                break;
+            if (q->items[0].node->generation < 0x3fffffff)
+                break;
+            if (q->merge) {
+                if (bases->len <= 1)
+                    break;
+            } else if (q->items[0].node->date < min_pos_date) {
+                if (!slop--)
+                    break;
+            }
+        }
         commit *c = pop(q);
-        level = c->generation;
         unsigned marks = c->marks;
+        if (!q->merge && marks == POSITIVE) {
+            saw_pos = true;
+            if (c->date < min_pos_date)
+                min_pos_date = c->date;
+        }
         if (q->merge && marks == (POSITIVE | NEGATIVE)) {
             if (!append(bases, c))
                 return false;
@@ -129,7 +157,14 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
         for (size_t i = 0; i < c->count; i++) {
             if (r->first && i && marks == POSITIVE)
                 break;
-            if (!push(q, c->parents[i], marks))
+            commit *p = c->parents[i];
+            if ((p->marks & marks) == marks)
+                continue;
+            if (!q->merge && marks == NEGATIVE && p->marks == POSITIVE)
+                slop = 5;
+            if (!p->record && !source_graph_load(h, p))
+                return false;
+            if (!push(q, p, marks))
                 return false;
         }
     }
@@ -137,21 +172,45 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
 }
 
 static bool membership(history *h, commit *tip, list *rows, queue *q) {
+    size_t need = 0;
     uint32_t min = UINT32_MAX;
-    for (size_t i = 0; i < rows->len; i++)
-        if (rows->items[i]->generation < min)
-            min = rows->items[i]->generation;
+    for (size_t i = 0; i < rows->len; i++) {
+        commit *c = rows->items[i];
+        if (!(c->marks & WANT)) {
+            c->marks |= WANT;
+            need++;
+        }
+        if (c->generation < min)
+            min = c->generation;
+    }
+    if (!need)
+        return true;
+    if (tip->marks & WANT)
+        need--;
     if (!push(q, tip, PUSHED))
         return false;
-    while (q->len && !(rows->len == 1 && (rows->items[0]->marks & PUSHED))) {
+    while (q->len && need) {
         commit *c = pop(q);
         if (c->generation < min || (c->generation == min && min < 0x3fffffff))
             break;
         if (!source_graph_load(h, c))
             return false;
-        for (size_t i = 0; i < c->count; i++)
-            if (!push(q, c->parents[i], PUSHED))
+        for (size_t i = 0; i < c->count; i++) {
+            commit *p = c->parents[i];
+            bool hit = (p->marks & (WANT | PUSHED)) == WANT;
+            if (!push(q, p, PUSHED))
                 return false;
+            if (hit) {
+                if (!--need)
+                    return true;
+                if (p->generation == min) {
+                    min = UINT32_MAX;
+                    for (size_t j = 0; j < rows->len; j++)
+                        if (!(rows->items[j]->marks & PUSHED) && rows->items[j]->generation < min)
+                            min = rows->items[j]->generation;
+                }
+            }
+        }
     }
     return true;
 }
@@ -186,7 +245,8 @@ static bool display(history *h, query *r, queue *q, list *rows) {
 static int emit_id(history *h, commit *c) {
     char hex[SOURCE_OID_MAX_HEXSZ + 1];
     source_oid_to_hex(&c->oid, hex);
-    return source_buf_appendf(&h->out, "%s\n", hex);
+    return source_buf_append(&h->out, hex, (size_t)c->oid.len * 2) ||
+           source_buf_append_ch(&h->out, '\n');
 }
 
 static int execute(history *h, query *r, list *rows) {
@@ -269,6 +329,15 @@ static bool number(const char *s, uint64_t *n) {
     return *n < UINT64_MAX;
 }
 
+static bool is_pseudoref_name(const char *s) {
+    if (!*s)
+        return false;
+    for (; *s; s++)
+        if (!((*s >= 'A' && *s <= 'Z') || *s == '_'))
+            return false;
+    return true;
+}
+
 static bool resolve_ref(history *h, const char *name, source_oid *oid) {
     source_hash_alg alg = h->odb.hash_alg;
     const char *git = h->repo.git_dir, *common = h->repo.common_dir;
@@ -280,8 +349,17 @@ static bool resolve_ref(history *h, const char *name, source_oid *oid) {
         return false;
     if (!strncmp(name, "refs/", 5))
         return !source_refs_resolve_ref(git, common, alg, name, oid);
-    const char *prefix[] = {"refs/", "refs/tags/", "refs/heads/", "refs/remotes/"};
     bool found = false;
+    if (is_pseudoref_name(name)) {
+        source_oid id;
+        int rc = source_refs_resolve_ref(git, common, alg, name, &id);
+        if (!rc) {
+            found = true;
+            *oid = id;
+        } else if (rc != SOURCE_ERR_NOTFOUND)
+            return false;
+    }
+    const char *prefix[] = {"refs/", "refs/tags/", "refs/heads/", "refs/remotes/"};
     for (size_t i = 0; i < sizeof(prefix) / sizeof(*prefix); i++) {
         char ref[SOURCE_PATH_MAX];
         source_oid id;
@@ -296,6 +374,18 @@ static bool resolve_ref(history *h, const char *name, source_oid *oid) {
         } else if (rc != SOURCE_ERR_NOTFOUND)
             return false;
     }
+    char remote_head[SOURCE_PATH_MAX];
+    source_oid id;
+    if (snprintf(remote_head, sizeof(remote_head), "refs/remotes/%s/HEAD", name) >= (int)sizeof(remote_head))
+        return false;
+    int rc = source_refs_resolve_ref(git, common, alg, remote_head, &id);
+    if (!rc) {
+        if (found)
+            return false;
+        found = true;
+        *oid = id;
+    } else if (rc != SOURCE_ERR_NOTFOUND)
+        return false;
     return found;
 }
 
@@ -351,7 +441,7 @@ static bool parse(history *h, query *r, char **args) {
             r->ancestor = true;
             args++;
         }
-        return args[0] && args[1] && !args[2] &&
+        return args[0] && args[1] && !args[2] && args[0][0] != '-' && args[1][0] != '-' &&
                tip(h, r, args[0], false) && tip(h, r, args[1], true);
     }
     bool log = !strcmp(*args, "log"), negative = false;
@@ -420,87 +510,245 @@ static bool parse(history *h, query *r, char **args) {
     return !log || h->format != IDS;
 }
 
-static bool settings(history *h, const char *path, unsigned depth, bool conditional) {
+static bool is_alpha(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool is_name_char(char c) {
+    return is_alpha(c) || (c >= '0' && c <= '9') || c == '-';
+}
+
+static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool conditional) {
     uint8_t *raw;
     size_t len;
     int rc = source_read_entire_file(path, &raw, &len);
     if (rc)
         return rc == SOURCE_ERR_NOTFOUND;
-    char *save = NULL, *section = NULL;
+    char *section = NULL;
+    bool has_sub = false;
     bool ok = depth <= 10 && !memchr(raw, 0, len);
-    for (char *p = strtok_r((char *)raw, "\n", &save); ok && p; p = strtok_r(NULL, "\n", &save)) {
-        p += strspn(p, " \t");
+    for (char *line = (char *)raw; ok && line;) {
+        char *nl = strchr(line, '\n');
+        if (nl)
+            *nl++ = 0;
+        char *p = line + strspn(line, " \t");
+        line = nl;
+        if (!*p || *p == '\r' || *p == '#' || *p == ';')
+            continue;
         if (*p == '[') {
-            section = p + 1;
-            char *end = strchr(section, ']');
-            ok = end && !end[1 + strspn(end + 1, " \t\r")];
-            section[strcspn(section, " \t]")] = 0;
+            char *sec = p + 1, *e = sec;
+            while (is_name_char(*e))
+                e++;
+            if (e == sec) {
+                ok = false;
+                break;
+            }
+            if (*e == ']') {
+                has_sub = false;
+                *e++ = 0;
+            } else if (*e == ' ' || *e == '\t') {
+                has_sub = true;
+                *e++ = 0;
+                e += strspn(e, " \t");
+                if (*e++ != '"') {
+                    ok = false;
+                    break;
+                }
+                while (*e && *e != '"' && *e != '\r') {
+                    if (*e == '\\' && (!e[1] || e[1] == '\r')) {
+                        ok = false;
+                        break;
+                    }
+                    e += *e == '\\' ? 2 : 1;
+                }
+                if (!ok || *e != '"' || e[1] != ']') {
+                    ok = false;
+                    break;
+                }
+                e += 2;
+            } else {
+                ok = false;
+                break;
+            }
+            if (e[strspn(e, " \t\r")]) {
+                ok = false;
+                break;
+            }
+            section = sec;
             continue;
         }
-        if (!section || !*p || *p == '#' || *p == ';')
+        if (!section || !is_alpha(*p)) {
+            ok = false;
+            break;
+        }
+        char *k = p, *q = p + 1;
+        while (is_name_char(*q))
+            q++;
+        char *ke = q;
+        q += strspn(q, " \t");
+        char sep = *q;
+        *ke = 0;
+        char *val = NULL;
+        if (sep == '=') {
+            q++;
+            q += strspn(q, " \t");
+            char *dst = q, *out = dst, *trim = dst;
+            bool in_q = false;
+            while (*q) {
+                if (!in_q && (*q == '#' || *q == ';' || *q == '\r'))
+                    break;
+                if (*q == '"') {
+                    in_q = !in_q;
+                    q++;
+                    trim = out;
+                    continue;
+                }
+                if (*q == '\\') {
+                    q++;
+                    char esc = *q == '\\' || *q == '"' ? *q : *q == 'n' ? '\n' : *q == 't' ? '\t' : *q == 'b' ? '\b' : 0;
+                    if (!esc) {
+                        ok = false;
+                        break;
+                    }
+                    q++;
+                    *out++ = esc;
+                    trim = out;
+                    continue;
+                }
+                char ch = *q++;
+                *out++ = ch;
+                if (in_q || (ch != ' ' && ch != '\t'))
+                    trim = out;
+            }
+            if (!ok || in_q) {
+                ok = false;
+                break;
+            }
+            *trim = 0;
+            val = dst;
+        } else if (sep && sep != '\r' && sep != '#' && sep != ';') {
+            ok = false;
+            break;
+        }
+        if (has_sub) {
+            if (source_str_eq_ci(section, "includeif") && source_str_eq_ci(k, "path")) {
+                char dir[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
+                ok = val && !source_path_dirname(path, dir, sizeof(dir)) &&
+                     source_resolve_tilde_path(val, dir, true, file, sizeof(file)) &&
+                     settings(cfg, file, depth + 1, true);
+            } else if (source_str_eq_ci(section, "color") && val && source_str_eq_ci(val, "always")) {
+                ok = false;
+            }
             continue;
-        char *value = p + strcspn(p, "= \t\r");
-        if (*value) {
-            *value++ = 0;
-            value += strspn(value, " \t=\"");
-            value[strcspn(value, "\"#;\r")] = 0;
-            source_trim_ws_end(value);
         }
         static const char keys[] =
-            "include.path\0includeif.path\0core.abbrev\0i18n.commitencoding\0i18n.logoutputencoding\0"
+            "include.path\0core.abbrev\0i18n.commitencoding\0i18n.logoutputencoding\0"
             "core.repositoryformatversion\0extensions.objectformat\0extensions.refstorage\0"
             "extensions.worktreeconfig\0extensions.relativeworktrees\0log.decorate\0log.showsignature\0";
         char key[128];
-        snprintf(key, sizeof(key), "%s.%s", section, p);
+        snprintf(key, sizeof(key), "%s.%s", section, k);
         int index = source_word_index_ci(key, keys);
-        if (index == 0 || index == 1) {
+        if (index == 0) {
             char dir[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
-            ok = !source_path_dirname(path, dir, sizeof(dir)) &&
-                 source_resolve_tilde_path(value, dir, true, file, sizeof(file)) &&
-                 settings(h, file, depth + 1, conditional || index);
-        } else if (index == 2) {
+            ok = val && !source_path_dirname(path, dir, sizeof(dir)) &&
+                 source_resolve_tilde_path(val, dir, true, file, sizeof(file)) &&
+                 settings(cfg, file, depth + 1, conditional);
+        } else if (index == 1) {
             uint64_t n = 0;
-            if (conditional || !*value || !strcmp(value, "0"))
+            if (conditional || !val || !*val || !strcmp(val, "0"))
                 ok = false;
-            else if (source_str_eq_ci(value, "auto"))
-                h->abbrev = 0;
-            else {
-                size_t full = source_oid_hexsz(h->odb.hash_alg);
-                ok = source_parse_git_bool(value, false) ? number(value, &n) && n >= 4 && n <= full : (n = full);
-                h->abbrev = n;
+            else if (source_str_eq_ci(val, "auto")) {
+                cfg->abbrev = 0;
+                cfg->abbrev_full = false;
+            } else if (source_parse_git_bool(val, false) == 0) {
+                cfg->abbrev_full = true;
+            } else if (number(val, &n) && n >= 4 && n <= SOURCE_OID_MAX_HEXSZ) {
+                cfg->abbrev = (size_t)n;
+                cfg->abbrev_full = false;
+            } else {
+                ok = false;
             }
-        } else if (index >= 3 && index <= 7) {
-            static const char *const allowed[] = {"utf-8\0utf8\0", "utf-8\0utf8\0", "0\0001\0", "sha1\0sha256\0", "files\0"};
-            ok = source_word_index_ci(value, allowed[index - 3]) >= 0;
+        } else if (index == 2 || index == 3) {
+            ok = val && source_word_index_ci(val, "utf-8\0utf8\0") >= 0;
+        } else if (index == 4) {
+            if (conditional || !val || (strcmp(val, "0") && strcmp(val, "1")))
+                ok = false;
+            else
+                cfg->repo_fmt_ver = val[0] - '0';
+        } else if (index == 5) {
+            if (conditional || !val)
+                ok = false;
+            else if (source_str_eq_ci(val, "sha1"))
+                cfg->hash_alg = SOURCE_HASH_SHA1;
+            else if (source_str_eq_ci(val, "sha256"))
+                cfg->hash_alg = SOURCE_HASH_SHA256;
+            else
+                ok = false;
+            cfg->saw_ext = true;
+        } else if (index == 6) {
+            ok = !conditional && val && source_str_eq_ci(val, "files");
+            cfg->saw_ext = true;
+        } else if (index == 7 || index == 8) {
+            int b = val ? source_parse_git_bool(val, false) : 1;
+            ok = !conditional && b >= 0;
+            if (index == 7)
+                cfg->worktree_config = b > 0;
+            cfg->saw_ext = true;
         } else if (index < 0) {
             ok = !source_str_eq_ci(section, "extensions") &&
-                 (!source_str_eq_ci(section, "color") || !source_str_eq_ci(value, "always"));
+                 (!source_str_eq_ci(section, "color") || !val || !source_str_eq_ci(val, "always"));
         } else {
-            ok = index < 10;
+            ok = false;
         }
     }
     free(raw);
     return ok;
 }
 
-static bool supported(history *h, bool worktree) {
+static bool load_config(history *h, hist_cfg *cfg) {
     char path[SOURCE_PATH_MAX];
-    const char *system = getenv("GIT_CONFIG_SYSTEM"), *global = getenv("GIT_CONFIG_GLOBAL");
-    if (!getenv("GIT_CONFIG_NOSYSTEM") && !settings(h, system ? system : "/etc/gitconfig", 0, false))
-        return false;
+    const char *nosys = source_getenv_nonempty("GIT_CONFIG_NOSYSTEM");
+    if (!nosys || !source_config_parse_bool(nosys, false)) {
+        const char *sys = getenv("GIT_CONFIG_SYSTEM");
+        if (sys) {
+            if (*sys && !settings(cfg, sys, 0, false))
+                return false;
+        } else if (!settings(cfg, "/etc/gitconfig", 0, false)) {
+            return false;
+        }
+    }
+    const char *global = getenv("GIT_CONFIG_GLOBAL");
     if (global) {
-        if (!settings(h, global, 0, false))
+        if (*global && !settings(cfg, global, 0, false))
             return false;
     } else {
-        if (source_xdg_git_path("config", path, sizeof(path)) && !settings(h, path, 0, false))
+        if (source_xdg_git_path("config", path, sizeof(path)) && !settings(cfg, path, 0, false))
             return false;
-        if (getenv("HOME") && (source_path_join(path, sizeof(path), getenv("HOME"), ".gitconfig") ||
-                               !settings(h, path, 0, false)))
+        const char *home = getenv("HOME");
+        if (home && (source_path_join(path, sizeof(path), home, ".gitconfig") || !settings(cfg, path, 0, false)))
             return false;
     }
-    return !source_path_join(path, sizeof(path), h->repo.common_dir, "config") && settings(h, path, 0, false) &&
-           (!worktree || (!source_path_join(path, sizeof(path), h->repo.git_dir, "config.worktree") &&
-                          settings(h, path, 0, false)));
+    if (source_path_join(path, sizeof(path), h->repo.common_dir, "config") || !settings(cfg, path, 0, false))
+        return false;
+    if (cfg->saw_ext && !cfg->repo_fmt_ver)
+        return false;
+    if (cfg->worktree_config &&
+        (source_path_join(path, sizeof(path), h->repo.git_dir, "config.worktree") || !settings(cfg, path, 0, false)))
+        return false;
+    size_t full = source_oid_hexsz(cfg->hash_alg);
+    if (cfg->abbrev_full)
+        h->abbrev = full;
+    else if (cfg->abbrev > full)
+        return false;
+    else
+        h->abbrev = cfg->abbrev;
+    return true;
+}
+
+static bool missing_file(const char *dir, const char *name) {
+    char path[SOURCE_PATH_MAX];
+    struct stat st;
+    return !source_path_join(path, sizeof(path), dir, name) && lstat(path, &st) && errno == ENOENT;
 }
 
 static int command(history *h, char **args) {
@@ -508,18 +756,20 @@ static int command(history *h, char **args) {
                        "GIT_CONFIG_PARAMETERS\0GIT_REPLACE_REF_BASE\0GIT_PAGER_IN_USE\0") ||
         source_repo_env() || !source_safe_config_keys(true) || source_repo_discover(NULL, &h->repo))
         return -1;
-    source_config cfg;
-    struct stat st;
     const char *common = h->repo.common_dir;
-    if (source_joined_stat(common, "shallow", &st, false) || errno != ENOENT ||
-        source_joined_stat(common, "info/grafts", &st, false) || errno != ENOENT ||
-        source_config_load(h->repo.git_dir, common, NULL, NULL, &cfg, NULL) || cfg.has_reftable ||
-        source_odb_prepare(&h->odb, common, cfg.hash_alg))
+    char reftable[SOURCE_PATH_MAX];
+    struct stat st;
+    if (!missing_file(common, "shallow") || !missing_file(common, "info/grafts") ||
+        source_path_join(reftable, sizeof(reftable), common, "reftable") ||
+        (stat(reftable, &st) ? errno != ENOENT : S_ISDIR(st.st_mode)))
+        return -1;
+    hist_cfg cfg = {.hash_alg = SOURCE_HASH_SHA1};
+    if (!load_config(h, &cfg) || source_odb_prepare(&h->odb, common, cfg.hash_alg))
         return -1;
     query r = {0};
     list rows = {0};
     int result = -1;
-    if (supported(h, cfg.worktree_config) && source_graph_open(h) && parse(h, &r, args))
+    if (source_graph_open(h) && parse(h, &r, args))
         result = execute(h, &r, &rows);
     free(rows.items);
     free(r.tips.items);

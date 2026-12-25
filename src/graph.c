@@ -43,9 +43,9 @@ static bool layer_read(history *h, graph_layer *g, const source_oid *id) {
             if (chunk[j])
                 return false;
             chunk[j] = p + start;
-            size[j] = end - start;
+            size[j] = (size_t)(end - start);
         }
-        start = end;
+        start = (size_t)end;
     }
     if (source_get_be32(entry) || start != g->len - width || size[FAN] != 1024 || !chunk[OIDS] || !chunk[DATA] ||
         size[EDGE] % 4 || size[BASES] != depth * width)
@@ -66,17 +66,25 @@ static bool layer_read(history *h, graph_layer *g, const source_oid *id) {
     g->data = chunk[DATA];
     g->edge = chunk[EDGE];
     g->edges = size[EDGE] / 4;
-    return size[OIDS] == g->count * width && size[DATA] == g->count * (width + 16);
+    return g->count <= SIZE_MAX / (width + 16) && size[OIDS] == g->count * width &&
+           size[DATA] == g->count * (width + 16);
 }
 
 static int add_layer(history *h, const char *name, const source_oid *id) {
     char path[SOURCE_PATH_MAX];
     if (source_path_join(path, sizeof(path), h->odb.objects_dir, name))
         return SOURCE_ERR_FORMAT;
-    graph_layer *g = h->layers + h->depth;
-    int rc = source_mmap_readonly(path, 8 + source_oid_rawsz(h->odb.hash_alg), &g->map, &g->len, NULL);
+    uint8_t *map = NULL;
+    size_t len = 0;
+    int rc = source_mmap_readonly(path, 8 + source_oid_rawsz(h->odb.hash_alg), &map, &len, NULL);
     if (rc)
         return rc;
+    if (!source_vec_grow((void **)&h->layers, &h->layers_cap, h->depth + 1, sizeof(graph_layer), 8)) {
+        munmap(map, len);
+        return SOURCE_ERR_NOMEM;
+    }
+    graph_layer *g = h->layers + h->depth;
+    *g = (graph_layer){.map = map, .len = len};
     if (h->depth)
         g->base = g[-1].base + g[-1].count;
     h->depth++;
@@ -84,9 +92,6 @@ static int add_layer(history *h, const char *name, const source_oid *id) {
 }
 
 bool source_graph_open(history *h) {
-    h->layers = calloc(256, sizeof(graph_layer));
-    if (!h->layers)
-        return false;
     int rc = add_layer(h, "info/commit-graph", NULL);
     if (rc != SOURCE_ERR_NOTFOUND)
         return !rc;
@@ -123,9 +128,10 @@ void source_graph_close(history *h) {
 }
 
 static commit **slot(commit **table, size_t cap, const source_oid *oid) {
-    size_t i = source_get_be32(oid->bytes) % cap;
+    size_t mask = cap - 1;
+    size_t i = source_get_be32(oid->bytes) & mask;
     while (table[i] && !source_oid_eq(&table[i]->oid, oid))
-        i = (i + 1) % cap;
+        i = (i + 1) & mask;
     return &table[i];
 }
 
@@ -237,16 +243,23 @@ static bool identity(commit_text *t, const char *p, const char *end, bool author
     const char *gt = lt ? memchr(lt, '>', (size_t)(end - lt)) : NULL;
     if (!gt || end - gt < 4 || gt[1] != ' ' || gt[2] < '0' || gt[2] > '9')
         return false;
-    char *tail;
-    uint64_t date = strtoull(gt + 2, &tail, 10);
-    if (tail >= end || *tail != ' ' || date == UINT64_MAX)
+    const char *ts = gt + 2, *q = ts;
+    uint64_t date = 0;
+    while (q < end && *q >= '0' && *q <= '9') {
+        uint64_t d = (uint64_t)(*q++ - '0');
+        if (date > (UINT64_MAX - 1 - d) / 10)
+            return false;
+        date = date * 10 + d;
+    }
+    if (q >= end || *q != ' ')
         return false;
     if (author) {
         while (lt > p && (lt[-1] == ' ' || lt[-1] == '\t'))
             lt--;
         t->author = p;
         t->author_len = (size_t)(lt - p);
-        t->timestamp = gt + 2;
+        t->timestamp = ts;
+        t->timestamp_len = (size_t)(q - ts);
     } else {
         t->date = date;
     }
