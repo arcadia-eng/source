@@ -1382,8 +1382,26 @@ SOURCE_UTIL_COLD const char *source_strip_key_prefix(const char *s, const char *
     return s;
 }
 
+SOURCE_UTIL_COLD char *source_read_ref_alloc(const char *dir, const char *name) {
+    char path[SOURCE_PATH_MAX], target[SOURCE_PATH_MAX];
+    if (source_path_join(path, sizeof(path), dir, name) == SOURCE_OK) {
+        ssize_t n = readlink(path, target, sizeof(target) - 1);
+        if (n > 5 && memcmp(target, "refs/", 5) == 0) {
+            target[n] = '\0';
+            source_buf ref = {0};
+            if (source_buf_appendf(&ref, "ref: %s", target) != SOURCE_OK) {
+                source_buf_free(&ref);
+                errno = ENOMEM;
+            }
+            return ref.data;
+        }
+    }
+    errno = 0;
+    return source_read_joined_trimmed_alloc(dir, name);
+}
+
 static SOURCE_UTIL_COLD char *read_symref_raw(const char *dir, const char *name, const char **target_out) {
-    char *raw = source_read_joined_trimmed_alloc(dir, name);
+    char *raw = source_read_ref_alloc(dir, name);
     if (raw == NULL) {
         return NULL;
     }

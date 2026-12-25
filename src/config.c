@@ -479,8 +479,9 @@ static SOURCE_CFG_COLD void parse_config_file(const char *path, cfg_parse_ctx *c
                 i++;
             }
             section[sl] = '\0';
-            i = cfg_skip_hws(raw, i, len);
-            if (i < len && raw[i] == '"') {
+            if (i < len && raw[i] != ']') {
+                i = cfg_skip_hws(raw, i, len);
+                if (i == len || raw[i] != '"') goto invalid;
                 i++;
                 while (i < len && raw[i] != '"' && raw[i] != '\n') {
                     if (raw[i] == '\\' && i + 1 < len) {
@@ -492,9 +493,10 @@ static SOURCE_CFG_COLD void parse_config_file(const char *path, cfg_parse_ctx *c
                     i++;
                 }
                 if (i == len || raw[i] != '"') goto invalid;
+                i++;
             }
-            while (i < len && raw[i] != ']' && raw[i] != '\n') i++;
-            if (i < len) i++;
+            if (i == len || raw[i] != ']') goto invalid;
+            i++;
             continue;
         }
         char key[128];
@@ -598,6 +600,10 @@ static SOURCE_CFG_COLD void apply_config_parameters(const char *params, cfg_pars
             (void)source_buf_append_ch(&tok, ch);
         }
         if (tok.len > 0) {
+            const char *eq = eq_pos == SIZE_MAX ? memchr(tok.data, '=', tok.len) : NULL;
+            if (eq != NULL) {
+                eq_pos = (size_t)(eq - tok.data);
+            }
             if (eq_pos == SIZE_MAX) {
                 apply_dotted_kv(ctx, tok.data, tok.len, NULL);
             } else {

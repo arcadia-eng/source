@@ -140,6 +140,14 @@ git -C "$REPO" config source.autoInclude false
 (cd "$REPO" && "$SRC_BIN" add -q -d "$TMP_ROOT/wt_inc_cfg_off" HEAD)
 [ ! -e "$TMP_ROOT/wt_inc_cfg_off/node_modules" ] || fail "source.autoInclude=false should disable auto-include"
 git -C "$REPO" config --unset source.autoInclude
+(cd "$REPO" && GIT_CONFIG_PARAMETERS="'source.autoInclude=false'" "$SRC_BIN" add -q -d "$TMP_ROOT/wt_inc_env_off" HEAD)
+[ ! -e "$TMP_ROOT/wt_inc_env_off/node_modules" ] || fail "quoted source.autoInclude=false should disable auto-include"
+cp "$REPO/.git/config" "$TMP_ROOT/config.orig"
+for header in '[core' '[core ]' '[remote "x"'; do
+    printf '%s\n' "$header" >> "$REPO/.git/config"
+    assert_refused "malformed config header $header" "$SRC_BIN" -C "$REPO" add -q -d "$TMP_ROOT/wt_bad_header" HEAD
+    cp "$TMP_ROOT/config.orig" "$REPO/.git/config"
+done
 rm -rf "$REPO/node_modules" "$REPO/.worktreeinclude"
 
 mkdir -p "$REPO/.custom-hooks"
@@ -517,6 +525,14 @@ git -C "$REPO_BR" branch hid HEAD
 if "$SRC_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/wt_hid_dup" hid 2>/dev/null; then
     fail "must refuse checking out branch already used by hidden dot-prefixed worktree"
 fi
+HID_HEAD="$(git -C "$TMP_ROOT/.hidden_wt" rev-parse --absolute-git-dir)/HEAD"
+HID_BEFORE="$(git -C "$REPO_BR" rev-parse hid)"
+ln -sf refs/heads/hid "$HID_HEAD"
+assert_refused "branch held by a symlink HEAD" "$SRC_BIN" -C "$REPO_BR" add -q "$TMP_ROOT/wt_hid_link" hid
+assert_refused "reset of a branch held by a symlink HEAD" "$SRC_BIN" -C "$REPO_BR" add -q -B hid "$TMP_ROOT/wt_hid_link" HEAD~1
+assert_eq "$(git -C "$REPO_BR" rev-parse hid)" "$HID_BEFORE" "held branch moved"
+rm "$HID_HEAD"
+printf 'ref: refs/heads/hid\n' > "$HID_HEAD"
 git -C "$REPO_BR" branch rebb HEAD
 mkdir -p "$REPO_BR/.git/rebase-merge"
 printf "refs/heads/rebb\n" > "$REPO_BR/.git/rebase-merge/head-name"

@@ -86,6 +86,7 @@ bool source_joined_stat(const char *dir, const char *name, struct stat *st_out, 
 int source_joined_unlink(const char *dir, const char *name);
 int source_read_joined_file(const char *dir, const char *name, uint8_t **out_data, size_t *out_len);
 char *source_read_joined_trimmed_alloc(const char *dir, const char *name);
+char *source_read_ref_alloc(const char *dir, const char *name);
 void source_oid_zero_hex(source_hash_alg alg, char *out);
 bool source_lines_contain(const char *buf, size_t buf_len, const char *item, size_t item_len);
 void source_ascii_tolower_buf(char *s, size_t len);
