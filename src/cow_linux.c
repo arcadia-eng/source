@@ -124,7 +124,7 @@ static bool probe_fiemap_shared(int fd) {
 
 static int open_beneath_dir(int root_fd, const char *rel_dir, bool *use_openat2) {
     if (rel_dir == NULL || rel_dir[0] == '\0') {
-        return dup(root_fd);
+        return fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
     }
 #if defined(SYS_openat2)
     if (*use_openat2) {
@@ -145,7 +145,7 @@ static int open_beneath_dir(int root_fd, const char *rel_dir, bool *use_openat2)
 #else
     (void)use_openat2;
 #endif
-    int cur = dup(root_fd);
+    int cur = fcntl(root_fd, F_DUPFD_CLOEXEC, 0);
     if (cur < 0) {
         return -1;
     }
@@ -154,7 +154,7 @@ static int open_beneath_dir(int root_fd, const char *rel_dir, bool *use_openat2)
         const char *slash = strchr(p, '/');
         char seg[NAME_MAX + 1];
         size_t slen = slash != NULL ? (size_t)(slash - p) : strlen(p);
-        if (slen == 0 || slen > NAME_MAX) {
+        if (slen == 0 || slen > NAME_MAX || (p[0] == '.' && (slen == 1 || (slen == 2 && p[1] == '.')))) {
             close(cur);
             return -1;
         }
@@ -280,7 +280,7 @@ static int clone_regular_at(int src_parent, const char *src_path, int dst_parent
     }
     close(dfd);
     close(sfd);
-    if (rc != SOURCE_OK && mode != NULL) {
+    if (rc != SOURCE_OK) {
         unlinkat(dst_parent, dst_path, 0);
     }
     return rc;
@@ -290,15 +290,18 @@ int source_cow_clone_file_simple(const char *src_path, const char *dst_path, mod
     return clone_regular_at(AT_FDCWD, src_path, AT_FDCWD, dst_path, &mode);
 }
 
-static int clone_tree_rec(int src_parent, const char *src_name, int dst_parent, const char *dst_name) {
+static int clone_tree_rec(int src_parent, const char *src_name, int dst_parent, const char *dst_name, size_t depth) {
+    if (depth >= 256) {
+        return SOURCE_ERR_FORMAT;
+    }
     struct stat st;
     if (fstatat(src_parent, src_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
         return SOURCE_ERR_IO;
     }
     if (S_ISLNK(st.st_mode)) {
         char target[SOURCE_PATH_MAX];
-        ssize_t n = readlinkat(src_parent, src_name, target, sizeof(target) - 1);
-        if (n < 0) {
+        ssize_t n = readlinkat(src_parent, src_name, target, sizeof(target));
+        if (n < 0 || (size_t)n >= sizeof(target)) {
             return SOURCE_ERR_IO;
         }
         target[n] = '\0';
@@ -328,7 +331,7 @@ static int clone_tree_rec(int src_parent, const char *src_name, int dst_parent, 
         if (source_is_dot_dir(ent->d_name)) {
             continue;
         }
-        rc = clone_tree_rec(dirfd(d), ent->d_name, ddir, ent->d_name);
+        rc = clone_tree_rec(dirfd(d), ent->d_name, ddir, ent->d_name, depth + 1);
         if (rc != SOURCE_OK) {
             break;
         }
@@ -343,7 +346,7 @@ int source_cow_clone_tree_simple(const char *src_path, const char *dst_path) {
     if (source_path_dirname(dst_path, dst_parent, sizeof(dst_parent)) == SOURCE_OK) {
         (void)source_mkdir_p(dst_parent, 0777);
     }
-    return clone_tree_rec(AT_FDCWD, src_path, AT_FDCWD, dst_path);
+    return clone_tree_rec(AT_FDCWD, src_path, AT_FDCWD, dst_path, 0);
 }
 
 #define DIRFD_LRU_SLOTS 64
@@ -699,7 +702,8 @@ static int process_linux_entry(
             st->zero_byte_files++;
             return SOURCE_OK;
         }
-        if (de != NULL && te->donor_wt_idx < pool->donor_count && pool->donor_root_fds[te->donor_wt_idx] >= 0) {
+        if (de != NULL && te->donor_wt_idx < pool->donor_count && pool->donor_root_fds[te->donor_wt_idx] >= 0 &&
+            source_path_is_safe(de->path, de->path_len)) {
             size_t d_dirlen = 0;
             for (size_t k = de->path_len; k > 0; k--) {
                 if (de->path[k - 1] == '/') {
@@ -1023,7 +1027,7 @@ int source_cow_materialize(
                     int dfd = openat(tdir, tbase, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
                     if (dfd >= 0) {
                         if ((me->has_stat && me->out_stat.st_size == 0 && source_oid_is_empty_blob(&te->oid)) || ioctl(dfd, FICLONE, sfd) == 0 ||
-                            (allow_copy_fallback_env() && copy_fd_all(sfd, dfd, me->out_stat.st_size) == SOURCE_OK)) {
+                            (me->has_stat && allow_copy_fallback_env() && copy_fd_all(sfd, dfd, me->out_stat.st_size) == SOURCE_OK)) {
                             if (fstat(dfd, &te->out_stat) == 0) {
                                 te->has_stat = true;
                                 ok = true;
