@@ -5,8 +5,10 @@
 #endif
 #include "history.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void extend(const char *hex, const char *other, size_t skip, size_t *width) {
     size_t i = skip;
@@ -16,8 +18,25 @@ static void extend(const char *hex, const char *other, size_t skip, size_t *widt
         *width = i + 1;
 }
 
-static void neighbors(const source_oid *id, const uint8_t *list, size_t count, const char *hex, size_t *width) {
-    size_t lo = 0, hi = count;
+static void extend_oid(const source_oid *id, const uint8_t *other, size_t *width) {
+    size_t byte = 0;
+    while (byte < id->len && id->bytes[byte] == other[byte])
+        byte++;
+    if (byte == id->len)
+        return;
+    size_t n = byte * 2 + (((id->bytes[byte] ^ other[byte]) & 0xf0u) == 0);
+    if (n >= *width)
+        *width = n + 1;
+}
+
+static void neighbors(const source_oid *id, const uint8_t *fan, const uint8_t *list, size_t count, size_t *width) {
+    size_t b = id->bytes[0];
+    size_t lo = b ? source_get_be32(fan + (b - 1) * 4) : 0;
+    size_t hi = source_get_be32(fan + b * 4);
+    if (hi > count)
+        hi = count;
+    if (lo > hi)
+        lo = hi;
     while (lo < hi) {
         size_t mid = (lo + hi) / 2;
         if (memcmp(list + mid * id->len, id->bytes, id->len) < 0)
@@ -25,13 +44,8 @@ static void neighbors(const source_oid *id, const uint8_t *list, size_t count, c
         else
             hi = mid;
     }
-    for (size_t i = lo ? lo - 1 : lo; i < count && i <= lo + 1; i++) {
-        source_oid other = {.len = id->len};
-        char name[SOURCE_OID_MAX_HEXSZ + 1];
-        memcpy(other.bytes, list + i * id->len, id->len);
-        source_oid_to_hex(&other, name);
-        extend(hex, name, 0, width);
-    }
+    for (size_t i = lo ? lo - 1 : lo; i < count && i <= lo + 1; i++)
+        extend_oid(id, list + i * id->len, width);
 }
 
 typedef struct short_name {
@@ -42,9 +56,17 @@ typedef struct short_name {
 
 static bool abbreviate(history *h, commit **rows, size_t count, short_name *names) {
     source_odb *odb = &h->odb;
+    size_t raw = source_oid_rawsz(odb->hash_alg);
+    size_t full = raw * 2;
+    if (h->abbrev == full) {
+        for (size_t i = 0; i < count; i++) {
+            source_oid_to_hex(&rows[i]->oid, names[i].hex);
+            names[i].width = full;
+        }
+        return true;
+    }
     if (source_odb_index(odb) || odb->alt_count)
         return false;
-    size_t raw = source_oid_rawsz(odb->hash_alg);
     source_midx *m = odb->midx;
     size_t indexed = m ? source_get_be32(m->oidf + 1020) : 0;
     size_t packed = indexed;
@@ -67,45 +89,55 @@ static bool abbreviate(history *h, commit **rows, size_t count, short_name *name
         short_name *n = names + i;
         source_oid_to_hex(id, n->hex);
         n->width = h->abbrev;
-        if (n->width == raw * 2)
-            continue;
         if (m)
-            neighbors(id, m->oidl, indexed, n->hex, &n->width);
+            neighbors(id, m->oidf, m->oidl, indexed, &n->width);
         for (size_t j = 0; j < odb->pack_count; j++) {
             const source_pack *p = &odb->packs[j];
             if (!p->covered)
-                neighbors(id, p->idx_map + 1032, p->obj_count, n->hex, &n->width);
+                neighbors(id, p->idx_map + 8, p->idx_map + 1032, p->obj_count, &n->width);
         }
         n->next = buckets[id->bytes[0]];
         buckets[id->bytes[0]] = n;
     }
-    for (size_t i = 0; i < 256; i++) {
+    int objfd = open(odb->objects_dir, O_RDONLY | O_DIRECTORY);
+    if (objfd < 0)
+        return false;
+    size_t rest = full - 2;
+    bool ok = true;
+    for (size_t i = 0; i < 256 && ok; i++) {
         short_name *head = buckets[i];
         if (!head)
             continue;
-        char path[SOURCE_PATH_MAX], prefix[] = {head->hex[0], head->hex[1], 0};
-        if (source_path_join(path, sizeof(path), odb->objects_dir, prefix))
-            return false;
-        DIR *dir = opendir(path);
+        char prefix[] = {head->hex[0], head->hex[1], 0};
+        DIR *dir = source_opendir_at(objfd, prefix);
         if (!dir) {
             if (errno != ENOENT)
-                return false;
+                ok = false;
             continue;
         }
         errno = 0;
         struct dirent *entry;
         while ((entry = readdir(dir))) {
             const char *s = entry->d_name;
-            if (strlen(s) != raw * 2 - 2 || strspn(s, "0123456789abcdef") != raw * 2 - 2)
+            bool hit = false;
+            for (short_name *n = head; n; n = n->next) {
+                if (s[0] == n->hex[2] && s[1] == n->hex[3]) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit || strlen(s) != rest || strspn(s, "0123456789abcdef") != rest)
                 continue;
             for (short_name *n = head; n; n = n->next)
-                extend(n->hex, s, 2, &n->width);
+                if (s[0] == n->hex[2] && s[1] == n->hex[3])
+                    extend(n->hex, s, 2, &n->width);
         }
         int error = errno;
         if (closedir(dir) || error)
-            return false;
+            ok = false;
     }
-    return true;
+    close(objfd);
+    return ok;
 }
 
 static bool message(source_buf *out, commit_text *t, bool raw) {
@@ -118,7 +150,7 @@ static bool message(source_buf *out, commit_text *t, bool raw) {
         if (!len && !started)
             continue;
         if (raw) {
-            if ((!started && source_buf_append_ch(out, '\n')) || source_buf_append_str(out, "    ") ||
+            if ((!started && source_buf_append_ch(out, '\n')) || source_buf_append(out, "    ", 4) ||
                 source_buf_append(out, line, len) || source_buf_append_ch(out, '\n'))
                 return false;
         } else {
@@ -138,20 +170,23 @@ static bool message(source_buf *out, commit_text *t, bool raw) {
 static bool render(history *h, commit *c, commit_text *t, const short_name *name) {
     source_buf *out = &h->out;
     char hex[SOURCE_OID_MAX_HEXSZ + 1];
+    size_t hex_len = (size_t)c->oid.len * 2;
     if (!name)
         source_oid_to_hex(&c->oid, hex);
     char term = h->zero ? '\0' : '\n';
     if (h->format == RAW)
         return (!out->len || !source_buf_append_ch(out, term)) &&
-               !source_buf_appendf(out, "commit %s\n", hex) &&
+               !source_buf_append(out, "commit ", 7) &&
+               !source_buf_append(out, hex, hex_len) &&
+               !source_buf_append_ch(out, '\n') &&
                !source_buf_append(out, t->data, t->body - 1) && message(out, t, true);
     bool line = h->format == ONELINE;
-    if ((name ? source_buf_append(out, name->hex, name->width) : source_buf_append_str(out, hex)) ||
+    if ((name ? source_buf_append(out, name->hex, name->width) : source_buf_append(out, hex, hex_len)) ||
         source_buf_append_ch(out, line ? ' ' : '\0') || !message(out, t, false))
         return false;
     if (!line && (source_buf_append_ch(out, 0) || source_buf_append(out, t->author, t->author_len) ||
                   source_buf_append_ch(out, 0) ||
-                  source_buf_append(out, t->timestamp, strspn(t->timestamp, "0123456789")) ||
+                  source_buf_append(out, t->timestamp, t->timestamp_len) ||
                   (h->upstream && (source_buf_append_ch(out, 0) ||
                                    source_buf_append_ch(out, c->marks & PUSHED ? '1' : '0')))))
         return false;
