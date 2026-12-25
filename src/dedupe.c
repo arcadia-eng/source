@@ -983,16 +983,16 @@ static SOURCE_DEDUPE_COLD int apply_dedupe_darwin(
     if (tfd >= 0) {
         struct stat tmp_st;
         if (fstat(tfd, &tmp_st) == 0 && S_ISREG(tmp_st.st_mode)) {
-            int cmp = compare_fds_equal(tfd, target_fd, target->size, cmp_buf);
+            bool flags_ok = (tmp_st.st_flags & (SF_IMMUTABLE | SF_APPEND)) == 0 &&
+                            ((tmp_st.st_flags & DEDUPE_APFS_CLEAR_FLAGS) == 0 ||
+                             fchflags(tfd, tmp_st.st_flags & ~(uint32_t)DEDUPE_APFS_CLEAR_FLAGS) == 0);
+            int cmp = flags_ok ? compare_fds_equal(tfd, target_fd, target->size, cmp_buf) : -1;
             if (cmp == 0) {
                 rc = 1;
             } else if (cmp == 1) {
                 mode_t want_mode = (mode_t)(target_st->st_mode & 07777u);
                 struct timespec times[2] = {target_st->st_atimespec, target_st->st_mtimespec};
-                if ((tmp_st.st_flags & (SF_IMMUTABLE | SF_APPEND)) == 0 &&
-                    ((tmp_st.st_flags & DEDUPE_APFS_CLEAR_FLAGS) == 0 ||
-                     fchflags(tfd, tmp_st.st_flags & ~(uint32_t)DEDUPE_APFS_CLEAR_FLAGS) == 0) &&
-                    ((tmp_st.st_mode & 0200u) != 0 || fchmod(tfd, (mode_t)(want_mode | 0200u)) == 0) &&
+                if (((tmp_st.st_mode & 0200u) != 0 || fchmod(tfd, (mode_t)(want_mode | 0200u)) == 0) &&
                     (tmp_st.st_gid == target_st->st_gid || fchown(tfd, (uid_t)-1, target_st->st_gid) == 0) &&
                     acl_check_or_clear(tfd, true) &&
                     source_darwin_xattrs_op(tfd, NULL, -1, true, true) &&

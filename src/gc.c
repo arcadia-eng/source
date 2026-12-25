@@ -477,49 +477,135 @@ SOURCE_GC_COLD bool source_attic_id_is_valid(const char *id) {
     return true;
 }
 
-static SOURCE_GC_COLD int entry_op(gc_ws *w, const char *src, const char *dst, bool want_link) {
-    if (lstat(src, &w->lo.rt.st) != 0) {
+static SOURCE_GC_COLD int open_rel_dir_nofollow(const char *root, const char *rel, bool create_dirs, const char **leaf_out) {
+    int dir_fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd < 0) {
+        return -1;
+    }
+    const char *p = rel;
+    const char *slash;
+    while ((slash = strchr(p, '/')) != NULL) {
+        size_t slen = (size_t)(slash - p);
+        if (slen == 0 || slen > NAME_MAX) {
+            close(dir_fd);
+            return -1;
+        }
+        char seg[NAME_MAX + 1];
+        memcpy(seg, p, slen);
+        seg[slen] = '\0';
+        int next_fd = openat(dir_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0 && create_dirs && errno == ENOENT && mkdirat(dir_fd, seg, 0755) == 0) {
+            next_fd = openat(dir_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        }
+        close(dir_fd);
+        if (next_fd < 0) {
+            return -1;
+        }
+        dir_fd = next_fd;
+        p = slash + 1;
+    }
+    if (*p == '\0') {
+        close(dir_fd);
+        return -1;
+    }
+    *leaf_out = p;
+    return dir_fd;
+}
+
+static SOURCE_GC_COLD int entry_op(
+    gc_ws *w,
+    const char *src_root,
+    const char *src_rel,
+    const char *dst_root,
+    const char *dst_rel,
+    bool want_link
+) {
+    const char *src_leaf = NULL;
+    int src_dir = open_rel_dir_nofollow(src_root, src_rel, false, &src_leaf);
+    if (src_dir < 0) {
         return SOURCE_ERR_IO;
+    }
+    int dst_dir = -1;
+    const char *dst_leaf = NULL;
+    uint8_t *owned = NULL;
+    int rc = SOURCE_ERR_IO;
+    if (fstatat(src_dir, src_leaf, &w->lo.rt.st, AT_SYMLINK_NOFOLLOW) != 0) {
+        goto out;
     }
     mode_t mode = w->lo.rt.st.st_mode;
     bool is_lnk = S_ISLNK(mode);
-    if ((dst == NULL && is_lnk != want_link) || (!is_lnk && !S_ISREG(mode))) {
-        return SOURCE_ERR_IO;
+    if ((dst_root == NULL && is_lnk != want_link) || (!is_lnk && !S_ISREG(mode))) {
+        goto out;
     }
-    if (dst != NULL &&
-        (source_path_dirname(dst, w->p[7], SOURCE_PATH_MAX) != SOURCE_OK ||
-         source_mkdir_p(w->p[7], 0755) != SOURCE_OK)) {
-        return SOURCE_ERR_IO;
+    if (dst_root != NULL && (dst_dir = open_rel_dir_nofollow(dst_root, dst_rel, true, &dst_leaf)) < 0) {
+        goto out;
     }
-    const void *hdata = NULL;
-    size_t hlen = 0;
-    uint8_t *owned = NULL;
-    int rc = SOURCE_ERR_IO;
     if (is_lnk) {
-        ssize_t n = readlink(src, w->p[7], SOURCE_PATH_MAX - 1);
-        if (n < 0) {
-            return SOURCE_ERR_IO;
+        ssize_t n = readlinkat(src_dir, src_leaf, w->p[7], SOURCE_PATH_MAX - 1);
+        if (n < 0 || (size_t)n >= SOURCE_PATH_MAX - 1) {
+            goto out;
         }
-        if (dst != NULL) {
+        if (dst_dir >= 0) {
             w->p[7][n] = '\0';
-            (void)unlink(dst);
-            return symlink(w->p[7], dst) == 0 ? 1 : SOURCE_ERR_IO;
+            rc = symlinkat(w->p[7], dst_dir, dst_leaf) == 0 ? 1 : SOURCE_ERR_IO;
+            goto out;
         }
-        hdata = w->p[7];
-        hlen = (size_t)n;
-    } else {
-        if (source_read_entire_file(src, &owned, &hlen) != SOURCE_OK) {
-            return SOURCE_ERR_IO;
-        }
-        if (dst != NULL) {
-            rc = source_write_file_atomic(dst, owned, hlen, mode & 07777);
-            free(owned);
-            return rc;
-        }
-        hdata = owned;
+        rc = source_sha256_hex(w->p[7], (size_t)n, w->lo.rt.hex);
+        goto out;
     }
-    rc = source_sha256_hex(hdata, hlen, w->lo.rt.hex);
+    int sfd = openat(src_dir, src_leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd >= 0) {
+        struct stat sst;
+        if (fstat(sfd, &sst) == 0 && S_ISREG(sst.st_mode) && sst.st_size >= 0) {
+            size_t cap = (size_t)sst.st_size;
+            owned = malloc(cap > 0 ? cap : 1);
+            if (owned != NULL) {
+                size_t got = 0;
+                bool read_ok = true;
+                while (got < cap) {
+                    ssize_t r = read(sfd, owned + got, cap - got);
+                    if (r < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        read_ok = false;
+                        break;
+                    }
+                    if (r == 0) {
+                        break;
+                    }
+                    got += (size_t)r;
+                }
+                char extra;
+                ssize_t er;
+                while ((er = read(sfd, &extra, 1)) < 0 && errno == EINTR) {
+                }
+                if (read_ok && got == cap && er == 0) {
+                    if (dst_dir >= 0) {
+                        int dfd = openat(dst_dir, dst_leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                        if (dfd >= 0) {
+                            if (source_write_all(dfd, owned, got) == SOURCE_OK && fchmod(dfd, mode & 07777) == 0) {
+                                rc = SOURCE_OK;
+                            }
+                            close(dfd);
+                            if (rc != SOURCE_OK) {
+                                (void)unlinkat(dst_dir, dst_leaf, 0);
+                            }
+                        }
+                    } else {
+                        rc = source_sha256_hex(owned, got, w->lo.rt.hex);
+                    }
+                }
+            }
+        }
+        close(sfd);
+    }
+out:
     free(owned);
+    if (dst_dir >= 0) {
+        close(dst_dir);
+    }
+    close(src_dir);
     return rc;
 }
 
@@ -775,7 +861,7 @@ static SOURCE_GC_COLD bool add_manifest(gc_ws *w, int art_idx) {
         }
     }
     bool is_link = art_idx < -1;
-    bool ok = entry_op(w, w->p[4], NULL, is_link) == SOURCE_OK &&
+    bool ok = entry_op(w, w->p[3], rel, NULL, NULL, is_link) == SOURCE_OK &&
               source_buf_appendf(&w->lo.rt.b[2], "%s %c%s\n", w->lo.rt.hex, is_link ? '@' : ' ', rel) == SOURCE_OK;
     if (art_idx >= 0) {
         w->lo.m.has[art_idx] = ok;
@@ -807,10 +893,7 @@ static SOURCE_GC_COLD bool walk_untracked(gc_ws *w, int mode, const char *snap_d
                 goto done;
             }
         } else {
-            if (!pjoin(w->p[4], wt_dir, rel) || !pjoin(w->p[5], snap_dir, w->p[6])) {
-                goto done;
-            }
-            int cr = entry_op(w, mode ? w->p[5] : w->p[4], mode ? w->p[4] : w->p[5], false);
+            int cr = entry_op(w, mode ? snap_dir : wt_dir, mode ? w->p[6] : rel, mode ? wt_dir : snap_dir, mode ? rel : w->p[6], false);
             if (cr < 0) {
                 goto done;
             }
@@ -853,8 +936,8 @@ static SOURCE_GC_COLD bool verify_snapshot(gc_ws *w, const char *snap_dir) {
         size_t rlen = llen - 66;
         memcpy(w->p[5], line + 66, rlen);
         w->p[5][rlen] = '\0';
-        if (!source_path_is_safe(w->p[5], rlen) || !pjoin(w->p[4], snap_dir, w->p[5]) ||
-            entry_op(w, w->p[4], NULL, line[65] == '@') != SOURCE_OK ||
+        if (!source_path_is_safe(w->p[5], rlen) ||
+            entry_op(w, snap_dir, w->p[5], NULL, NULL, line[65] == '@') != SOURCE_OK ||
             memcmp(w->lo.rt.hex, line, 64) != 0) {
             goto done;
         }

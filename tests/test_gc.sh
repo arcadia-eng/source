@@ -479,6 +479,61 @@ cp "$TMP_ROOT/meta8d.orig" "$SNAP8D_DIR/meta.json"
 "$SRC_BIN" -C "$REPO8D" attic restore "$SNAP8D_ID" "$WT8D_FAIL" >/dev/null
 assert_eq "$(cat "$WT8D_FAIL/f.txt")" "staged change" "8d: retry restore succeeded after rollback"
 
+echo "=== 8e: attic restore rejects symlink traversal in destination and snapshot ==="
+REPO8E="$TMP_ROOT/repo8e"
+OUTSIDE8E="$TMP_ROOT/outside8e"
+SECRET8E="$TMP_ROOT/secret8e"
+mkdir -p "$OUTSIDE8E" "$SECRET8E"
+printf "secret-data\n" >"$SECRET8E/secret.txt"
+git init -q -b main "$REPO8E"
+printf "base\n" >"$REPO8E/f.txt"
+git -C "$REPO8E" add f.txt
+ln -s "$OUTSIDE8E" "$REPO8E/linkdir"
+git -C "$REPO8E" add linkdir
+git -C "$REPO8E" commit -q -m "add linkdir"
+WT8E="$TMP_ROOT/wt8e"
+git -C "$REPO8E" worktree add -q -b feat-symlink "$WT8E"
+printf "u\n" >"$WT8E/u.txt"
+"$SRC_BIN" -C "$REPO8E" gc --attic --older-than 0 >/dev/null
+SNAP8E_ID="$(ls "$REPO8E/.git/source-attic" | head -n 1)"
+SNAP8E_DIR="$REPO8E/.git/source-attic/$SNAP8E_ID"
+python3 -B - "$SNAP8E_DIR" <<'PY'
+import hashlib, json, os, sys
+snap = sys.argv[1]
+os.makedirs(os.path.join(snap, "untracked", "linkdir"), exist_ok=True)
+open(os.path.join(snap, "untracked", "linkdir", "pwned.txt"), "wb").write(b"escaped\n")
+open(os.path.join(snap, "untracked.list"), "wb").write(b"linkdir/pwned.txt\0")
+h1 = hashlib.sha256(b"escaped\n").hexdigest()
+h2 = hashlib.sha256(b"linkdir/pwned.txt\0").hexdigest()
+m = f"{h1}  untracked/linkdir/pwned.txt\n{h2}  untracked.list\n".encode()
+open(os.path.join(snap, "manifest.sha256"), "wb").write(m)
+mp = os.path.join(snap, "meta.json")
+meta = json.load(open(mp))
+meta["manifest_sha256"] = hashlib.sha256(m).hexdigest()
+open(mp, "w").write(json.dumps(meta) + "\n")
+PY
+WT8E_RES="$TMP_ROOT/wt8e_res"
+assert_refused "8e: destination symlink escape" "$SRC_BIN" -C "$REPO8E" attic restore "$SNAP8E_ID" "$WT8E_RES"
+[ ! -e "$OUTSIDE8E/pwned.txt" ] || fail "8e: symlink escape wrote outside worktree"
+[ ! -e "$WT8E_RES" ] || fail "8e: failed symlink-escape restore left destination behind"
+
+ln -s "$SECRET8E" "$SNAP8E_DIR/untracked/exfil"
+python3 -B - "$SNAP8E_DIR" <<'PY'
+import hashlib, json, os, sys
+snap = sys.argv[1]
+open(os.path.join(snap, "untracked.list"), "wb").write(b"exfil/secret.txt\0")
+h1 = hashlib.sha256(b"secret-data\n").hexdigest()
+h2 = hashlib.sha256(b"exfil/secret.txt\0").hexdigest()
+m = f"{h1}  untracked/exfil/secret.txt\n{h2}  untracked.list\n".encode()
+open(os.path.join(snap, "manifest.sha256"), "wb").write(m)
+mp = os.path.join(snap, "meta.json")
+meta = json.load(open(mp))
+meta["manifest_sha256"] = hashlib.sha256(m).hexdigest()
+open(mp, "w").write(json.dumps(meta) + "\n")
+PY
+assert_refused "8e: snapshot symlink exfil" "$SRC_BIN" -C "$REPO8E" attic restore "$SNAP8E_ID" "$WT8E_RES"
+[ ! -e "$WT8E_RES" ] || fail "8e: snapshot symlink exfil left destination behind"
+
 python3 -B "$(dirname "$0")/test_fetch.py" "$SRC_BIN"
 bash "$(dirname "$0")/test_switch.sh" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_history.py" "$SRC_BIN"
