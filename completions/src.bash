@@ -11,7 +11,7 @@ _src_complete() {
         done < <(compgen -d -- "$cur")
         return 0
     elif (( i == COMP_CWORD )); then
-        options='-C -h --help -V --version add list lock unlock move remove repair prune include dedupe gc attic doctor help version'
+        options='-C -h --help -V --version add list remove prune lock unlock move repair doctor include dedupe gc attic fetch status diff switch rev-list log merge-base lane help version'
     else
         case "$prev" in
             --verify) options='stat hash' ;;
@@ -39,9 +39,19 @@ _src_complete() {
                            gc) options='--dry-run -n --older-than --attic --json -h --help' ;;
                            attic) options='--json -h --help' ;;
                            repair) options='--relative-paths --no-relative-paths' ;;
+                           fetch) options='-q --quiet --no-tags --no-write-fetch-head --json' ;;
+                           status) options='-s --short --porcelain --porcelain=v1 -u -uno -unormal -uall --json' ;;
+                           diff) options='--stat --name-only' ;;
+                           switch) options='-q --quiet --json -c -C -d --detach -f --force' ;;
+                           rev-list) options='--count --first-parent --reverse --not -n --max-count=' ;;
+                           log) options='--oneline --format=raw -z --first-parent --reverse --not -n --max-count= --max-age= --min-age= --upstream=' ;;
+                           merge-base) options='--is-ancestor' ;;
+                           lane) options='--base --json' ;;
                        esac ;;
                    *) if [[ "${COMP_WORDS[i]}" == attic ]] && (( COMP_CWORD == i + 1 )); then
                           options='list restore drop'
+                      elif [[ "${COMP_WORDS[i]}" == lane ]] && (( COMP_CWORD == i + 1 )); then
+                          options='snapshot'
                       fi ;;
                esac ;;
         esac

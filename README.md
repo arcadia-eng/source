@@ -9,6 +9,7 @@
   <p>
     <a href="#why-source">Why Source</a> |
     <a href="#quick-start">Quick start</a> |
+    <a href="#commands">Commands</a> |
     <a href="#benchmarks">Benchmarks</a> |
     <a href="#coding-agents">Coding agents</a> |
     <a href="#development">Development</a> |
@@ -17,7 +18,7 @@
   </p>
 </div>
 
-Arcadia Source creates Git worktrees on macOS and Linux. It works with your existing repositories and needs no background service. On filesystems without copy-on-write support, it uses `git worktree add`.
+Arcadia Source creates Git worktrees and runs native Git repository operations on macOS and Linux. It works with your existing repositories and needs no background service. On filesystems without copy-on-write support, it uses `git worktree add`.
 
 ## Why Source
 
@@ -46,21 +47,34 @@ brew install arcadia-eng/source/source
 src doctor --json
 src add -b feature/parser ../wt-parser
 src list
+src status --short
+src diff --stat
 src dedupe
 src gc --dry-run
 src attic list
 src remove ../wt-parser
 ```
 
-Run the example in a repository with at least one commit. It creates a worktree beside the repository, previews disk savings and cleanup, then removes the example worktree.
+Run the example in a repository with at least one commit. It creates a worktree beside the repository, checks status and disk savings, then removes the example worktree.
+
+Keep `src` and `src-sync` together when you install a release archive. `src` runs worktree commands directly and starts `src-sync` for fetch, status, diff, switch, history, and lane commands.
+
+## Commands
+
+| Group | Subcommands | Notes |
+| --- | --- | --- |
+| Worktrees | `add`, `list`, `remove`, `prune`, `lock`, `unlock`, `move`, `repair` | Copy-on-write `add` and Git-compatible worktree management |
+| Diagnostics and storage | `doctor`, `include`, `dedupe`, `gc`, `attic` | Environment checks, ignored-file rules, block deduplication, and cleanup snapshots |
+| Sync and working tree | `fetch`, `status`, `diff`, `switch` | Coordinated fetch, live index status and diff, and copy-on-write branch switch via `src-sync` |
+| History and lanes | `rev-list`, `log`, `merge-base`, `lane` | Native commit-graph walks and `src -C <dir> lane snapshot --base <ref> --json` via `src-sync` |
 
 - `src add --json` reports the new worktree's final commit in `checkout.head` and its hash algorithm in `checkout.algorithm`. Source omits `checkout` if it cannot verify `HEAD`.
+- `src include` previews or applies `.sourceinclude` and `.worktreeinclude` rules for a worktree path.
 - `src dedupe` reports which clean files can share disk blocks. Close editors that can write to those files on APFS before using `--apply`.
 - `src prune --dry-run` previews stale registrations. Source also prunes a missing worktree if its lock says exactly `initializing` and is over an hour old. Use `--expire=<time>` to change the cutoff. Use a different lock reason for offline worktrees.
 - `src gc --dry-run` shows which linked worktrees are eligible for cleanup. The default age is 24 hours.
-- `src gc --attic` saves eligible worktrees with local changes or unmerged commits before removal. It does not save ignored files. Restore a snapshot with `src attic restore <id>`.
-
-Keep `src` and `src-sync` together when you install a release archive.
+- `src gc --attic` saves eligible worktrees with local changes or unmerged commits before removal. It does not save ignored files. Restore a snapshot with `src attic restore <id>`, or remove it with `src attic drop <id>`.
+- `src fetch`, `src status`, `src diff`, `src switch`, `src rev-list`, `src log`, and `src merge-base` delegate unsupported flags or repository layouts to `git`.
 
 ## Benchmarks
 
