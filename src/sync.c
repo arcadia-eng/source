@@ -41,10 +41,10 @@ static char *remote, *url, *tracking, *head, *result_path;
 static char **fetch_args;
 static bool no_write, no_tags, json;
 static char *host, *port, *command, *control;
-static int lock_fd = -1, head_fd = -1;
+static int lock_fd, head_fd;
 static uint64_t start;
 
-static source_arena arena = {.default_block_size = 4096};
+static source_arena arena;
 static source_buf config_output;
 
 static uint64_t now(void) {
@@ -133,7 +133,7 @@ static bool helper_line(int fd) {
     return false;
 }
 static pid_t child;
-static int stream = -1;
+static int stream;
 static int connect_helper(void) {
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair))
@@ -880,6 +880,8 @@ static int run(int argc, char **argv) {
 }
 
 int source_fetch_main(int argc, char **argv) {
+    lock_fd = head_fd = stream = -1;
+    arena.default_block_size = 4096;
     int status = run(argc, argv);
     if (head_fd >= 0)
         close(head_fd);

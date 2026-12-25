@@ -53,7 +53,7 @@ static char untracked;
 static bool ordered, default_order, native_diff;
 static size_t buckets, count, capacity, transient;
 static unsigned pass;
-static source_arena arena = {.default_block_size = 65536};
+static source_arena arena;
 
 static Path **path_bucket(const char *name, size_t len) {
     size_t h = 0;
@@ -400,7 +400,7 @@ static bool snapshot(void) {
     return ok;
 }
 
-static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t lock;
 static source_buf pending;
 static bool lost, rebuild;
 
@@ -930,6 +930,9 @@ bool source_safe_config_keys(bool history) {
 }
 
 int main(int argc, char **argv) {
+    arena.default_block_size = 65536;
+    if (pthread_mutex_init(&lock, NULL))
+        return 128;
     int cmd = 1;
     while (cmd < argc && !strncmp(argv[cmd], "-C", 2))
         cmd += argv[cmd][2] ? 1 : 2;
