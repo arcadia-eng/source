@@ -142,6 +142,9 @@ def check(root, fmt):
     git("mv", "temp", "Tracked", cwd=lane)
     expect("unsupported")
     git("reset", "--hard", "-q", base, cwd=lane)
+    os.rename(lane / "tracked", lane / "Tracked")
+    expect("unsupported")
+    os.rename(lane / "Tracked", lane / "tracked")
 
     sub.mkdir()
     for i in range(4097):

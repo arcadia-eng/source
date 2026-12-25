@@ -7,7 +7,6 @@
 #include "hash.h"
 #include "odb.h"
 #include "util.h"
-#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -133,10 +132,11 @@ static bool heading(source_buf *out, const Text *old, int start) {
     while (start) {
         Line line = old->lines[--start];
         unsigned char c = line.data[0];
-        if (!isalpha(c) && c != '_' && c != '$')
+        if ((unsigned)((c | 32) - 'a') >= 26 && c != '_' && c != '$')
             continue;
         size_t len = line.len < 80 ? line.len : 80;
-        while (len && isspace(line.data[len - 1]))
+        while (len && (line.data[len - 1] == ' ' || line.data[len - 1] == '\t' ||
+                       line.data[len - 1] == '\r' || line.data[len - 1] == '\n'))
             len--;
         if (source_buf_append_ch(out, ' ') || source_buf_append(out, line.data, len))
             return false;

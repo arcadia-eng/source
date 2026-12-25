@@ -120,7 +120,10 @@ static const char *collect(int fd, enum stream kind) {
         } else if (kind == TYPE) {
             if (strcmp(g.record, "commit")) return bad_base;
         } else if (kind == TRACKED) {
-            if (strncmp(g.record, "H 100", 5)) return unsupported;
+            char *tab = strchr(g.record, '\t');
+            if (strncmp(g.record, "H 100", 5) || !tab) return unsupported;
+            for (size_t i = 0; i < g.count; i++)
+                if (!strcasecmp(g.name[i], tab + 1) && strcmp(g.name[i], tab + 1)) return unsupported;
         } else if (kind == RAW && !sides) {
             char *status = strrchr(g.record, ' ');
             if (n < 16 || !status || g.record[0] != ':' || g.record[2] != '0' || g.record[9] != '0')
@@ -163,7 +166,9 @@ static const char *run(enum stream kind, const char *spec, const char *a, const 
     const char *err = collect(pipefd[0], kind);
     close(pipefd[0]);
     int status;
-    if (pid < 0 || waitpid(pid, &status, 0) != pid) return unavailable;
+    pid_t done = -1;
+    if (pid > 0) do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+    if (done != pid) return unavailable;
     if (err) return err;
     if (!WIFEXITED(status) || WEXITSTATUS(status) == 127) return unavailable;
     if (kind == CHECK && WEXITSTATUS(status) == 1) return NULL;
@@ -176,21 +181,20 @@ static int cmp(const void *a, const void *b) {
 }
 
 static const char *read_set(const char *base, source_buf *out) {
-    const char *err = run(TRACKED, "ls-files\0-v\0--stage\0-z\0", NULL, NULL);
 #define DIFF "\0--raw\0-z\0--no-ext-diff\0--no-textconv\0--ignore-submodules=none\0-C\0--find-copies-harder\0"
-    if (!err) err = run(RAW, "diff-tree\0-r" DIFF, base, g.head);
+    const char *err = run(RAW, "diff-tree\0-r" DIFF, base, g.head);
     if (!err) err = run(RAW, "diff-index\0--cached" DIFF, g.head, NULL);
     if (!err) err = run(STATUS, "status\0--porcelain=v1\0--no-renames\0-z\0--untracked-files=all\0--ignored=no\0--ignore-submodules=all\0", NULL, NULL);
+    if (!err) err = run(TRACKED, "ls-files\0-v\0--stage\0-z\0", NULL, NULL);
     if (err) return err;
     qsort(g.name, g.count, sizeof(char *), cmp);
-    source_buf_appendf(out, "{\"state\":\"known\",\"base\":\"%s\",\"head\":\"%s\",\"paths\":[", base, g.head);
+    if (source_buf_appendf(out, "{\"state\":\"known\",\"base\":\"%s\",\"head\":\"%s\",\"paths\":[", base, g.head)) return unavailable;
     for (size_t i = 0; i < g.count; i++) {
-        if (i) source_buf_append_ch(out, ',');
+        if (i && source_buf_append_ch(out, ',')) return unavailable;
         source_json_append_escaped(out, g.name[i]);
         if (out->len + 3 > MAX_JSON) return limit;
     }
-    source_buf_append_str(out, "]}");
-    return out->data ? NULL : unavailable;
+    return source_buf_append_str(out, "]}") ? unavailable : NULL;
 }
 
 static const char *snapshot(const char *root, const char *base, source_buf *out) {
