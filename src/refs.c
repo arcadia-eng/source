@@ -57,8 +57,7 @@ static SOURCE_REF_COLD int resolve_ref_depth(
     int rc = SOURCE_ERR_FORMAT;
     for (int depth = 0; depth <= 16; depth++) {
         bool per_wt = is_per_wt_ref(ref);
-        errno = 0;
-        char *raw = source_read_joined_trimmed_alloc(per_wt ? git_dir : common_dir, ref);
+        char *raw = source_read_ref_alloc(per_wt ? git_dir : common_dir, ref);
         if (raw != NULL) {
             const char *target = source_strip_key_prefix(raw, "ref:");
             if (target != NULL) {
