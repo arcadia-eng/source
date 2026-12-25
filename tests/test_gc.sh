@@ -481,4 +481,5 @@ assert_eq "$(cat "$WT8D_FAIL/f.txt")" "staged change" "8d: retry restore succeed
 
 python3 -B "$(dirname "$0")/test_fetch.py" "$SRC_BIN"
 bash "$(dirname "$0")/test_switch.sh" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_history.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_lane_privacy.py" "$SRC_BIN"

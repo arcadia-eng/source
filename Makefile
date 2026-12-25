@@ -60,7 +60,7 @@ SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 
-SYNC_OBJS := src/sync.o src/switch.o src/status.o src/diff.o src/lane.o src/monitor_$(DIST_OS).o
+SYNC_OBJS := src/graph.o src/history.o src/log.o src/sync.o src/switch.o src/status.o src/diff.o src/lane.o src/monitor_$(DIST_OS).o
 
 TARGET := bin/src
 SYNC_TARGET := bin/src-sync
@@ -85,7 +85,7 @@ bin:
 	mkdir -p bin
 
 $(SYNC_TARGET): $(SYNC_OBJS) $(CORE_OBJS) | bin
-	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS) $(if $(filter Darwin,$(UNAME_S)),-framework CoreServices)
+	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
 endif

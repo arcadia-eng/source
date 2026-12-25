@@ -2,12 +2,50 @@
 #include "sync.h"
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#define MONITOR_FUNCTIONS(X) \
+    X(CFStringCreateWithFileSystemRepresentation) \
+    X(CFArrayCreate) \
+    X(CFRelease) \
+    X(FSEventStreamCreate) \
+    X(FSEventStreamSetDispatchQueue) \
+    X(FSEventStreamStart) \
+    X(FSEventStreamInvalidate) \
+    X(FSEventStreamRelease) \
+    X(FSEventStreamFlushSync) \
+    X(FSEventStreamStop)
+
+#define DECLARE(name) static typeof(&name) monitor_##name;
+MONITOR_FUNCTIONS(DECLARE)
+#undef DECLARE
+
+static const CFArrayCallBacks *array_callbacks;
+
+static bool load_monitor(void) {
+    void *lib = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY | RTLD_LOCAL);
+    if (!lib)
+        return false;
+#define SLOT(name) {#name, &monitor_##name},
+    static const struct {
+        const char *name;
+        void *slot;
+    } symbols[] = {MONITOR_FUNCTIONS(SLOT){"kCFTypeArrayCallBacks", &array_callbacks}};
+#undef SLOT
+    for (size_t i = 0; i < sizeof(symbols) / sizeof(*symbols); i++) {
+        void *symbol = dlsym(lib, symbols[i].name);
+        if (!symbol)
+            return false;
+        memcpy(symbols[i].slot, &symbol, sizeof(symbol));
+    }
+    return true;
+}
 
 static FSEventStreamRef stream;
 static dispatch_queue_t queue;
@@ -51,36 +89,36 @@ static void receive_events(ConstFSEventStreamRef source, void *context, size_t c
 }
 
 static int start_stream(const char *root) {
-    CFStringRef path = CFStringCreateWithFileSystemRepresentation(NULL, root);
+    CFStringRef path = monitor_CFStringCreateWithFileSystemRepresentation(NULL, root);
     if (!path)
         return -1;
-    CFStringRef dir = CFStringCreateWithFileSystemRepresentation(NULL, runtime_dir);
+    CFStringRef dir = monitor_CFStringCreateWithFileSystemRepresentation(NULL, runtime_dir);
     if (!dir) {
-        CFRelease(path);
+        monitor_CFRelease(path);
         return -1;
     }
     const void *values[] = {path, dir};
-    CFArrayRef paths = CFArrayCreate(NULL, values, 2, &kCFTypeArrayCallBacks);
-    CFRelease(dir);
-    CFRelease(path);
+    CFArrayRef paths = monitor_CFArrayCreate(NULL, values, 2, array_callbacks);
+    monitor_CFRelease(dir);
+    monitor_CFRelease(path);
     if (!paths)
         return -1;
     FSEventStreamContext context = {.info = (void *)root};
-    stream = FSEventStreamCreate(NULL, receive_events, &context, paths, kFSEventStreamEventIdSinceNow, 0.0,
+    stream = monitor_FSEventStreamCreate(NULL, receive_events, &context, paths, kFSEventStreamEventIdSinceNow, 0.0,
                                  kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer |
                                      kFSEventStreamCreateFlagWatchRoot);
-    CFRelease(paths);
+    monitor_CFRelease(paths);
     if (!stream)
         return -1;
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     queue = dispatch_queue_create("source.status", attr);
     observed = dispatch_semaphore_create(0);
-    FSEventStreamSetDispatchQueue(stream, queue);
-    if (FSEventStreamStart(stream))
+    monitor_FSEventStreamSetDispatchQueue(stream, queue);
+    if (monitor_FSEventStreamStart(stream))
         return 0;
-    FSEventStreamInvalidate(stream);
-    FSEventStreamRelease(stream);
+    monitor_FSEventStreamInvalidate(stream);
+    monitor_FSEventStreamRelease(stream);
     stream = NULL;
     dispatch_release(queue);
     dispatch_release(observed);
@@ -88,7 +126,7 @@ static int start_stream(const char *root) {
 }
 
 int monitor_start(const char *root, const char *runtime) {
-    if (!realpath(runtime, runtime_dir) ||
+    if (!load_monitor() || !realpath(runtime, runtime_dir) ||
         strlcat(runtime_dir, "/m-XXXXXX", sizeof(runtime_dir)) >= sizeof(runtime_dir) ||
         !mkdtemp(runtime_dir))
         return -1;
@@ -114,7 +152,7 @@ int monitor_flush(void) {
         return -1;
     dispatch_sync_f(queue, path, set_marker);
     if (touch_marker(path)) {
-        FSEventStreamFlushSync(stream);
+        monitor_FSEventStreamFlushSync(stream);
         dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC);
         if (!dispatch_semaphore_wait(observed, deadline))
             return 0;
@@ -127,10 +165,10 @@ int monitor_flush(void) {
 void monitor_stop(void) {
     if (!stream)
         return;
-    FSEventStreamStop(stream);
-    FSEventStreamInvalidate(stream);
+    monitor_FSEventStreamStop(stream);
+    monitor_FSEventStreamInvalidate(stream);
     dispatch_sync_f(queue, NULL, set_marker);
-    FSEventStreamRelease(stream);
+    monitor_FSEventStreamRelease(stream);
     dispatch_release(queue);
     dispatch_release(observed);
     stream = NULL;

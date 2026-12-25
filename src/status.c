@@ -905,10 +905,12 @@ static int run_diff(char **args, source_buf *out) {
 }
 
 static bool safe_config(void) {
-    if (getenv("GIT_OBJECT_DIRECTORY") || getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES") ||
-        getenv("GIT_ATTR_SOURCE") || getenv("GIT_CONFIG") || getenv("GIT_CONFIG_GLOBAL") ||
-        getenv("GIT_CONFIG_SYSTEM") || getenv("GIT_CONFIG_PARAMETERS"))
-        return false;
+    return !source_env_any("GIT_OBJECT_DIRECTORY\0GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0"
+                           "GIT_CONFIG_GLOBAL\0GIT_CONFIG_SYSTEM\0GIT_CONFIG_PARAMETERS\0") &&
+           source_safe_config_keys(false);
+}
+
+bool source_safe_config_keys(bool history) {
     const char *count_env = getenv("GIT_CONFIG_COUNT");
     if (!count_env)
         return true;
@@ -919,6 +921,8 @@ static bool safe_config(void) {
         char key[64];
         snprintf(key, sizeof(key), "GIT_CONFIG_KEY_%ld", i);
         const char *s = getenv(key);
+        if (history && s && (!strncmp(s, "http.", 5) || !strncmp(s, "credential.", 11)))
+            continue;
         if (!s || (strcmp(s, "gc.auto") && strcmp(s, "maintenance.auto")))
             return false;
     }
@@ -946,13 +950,23 @@ int main(int argc, char **argv) {
             dir = argv[++i];
         if (!dir)
             return 129;
-        if (*dir && chdir(dir))
+        if (*dir && chdir(dir)) {
+            fprintf(stderr, "fatal: cannot change to '%s': %s\n", dir, strerror(errno));
             return 128;
+        }
         i++;
     }
     if (i >= argc)
         return 129;
     char **args = argv + i;
+    if (source_word_index_ci(*args, "rev-list\0log\0merge-base\0") >= 0) {
+        int result = source_history_main(args);
+        if (result >= 0)
+            return result;
+        args[-1] = "git";
+        execvp("git", args - 1);
+        return 127;
+    }
     if (strcmp(*args, "status") && strcmp(*args, "diff"))
         return source_fetch_main(argc - i + 1, args - 1);
     args[-1] = "git";

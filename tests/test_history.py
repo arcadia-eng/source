@@ -1,0 +1,143 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+SRC = str(Path(sys.argv[1]).resolve())
+REVIEW = ["log", "-101", "-z", "--format=%H%x00%s%x00%an%x00%at", "--max-age=0", "--min-age=4102444800"]
+ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+ENV.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+           GIT_AUTHOR_NAME="Ada Example", GIT_AUTHOR_EMAIL="a@example.org",
+           GIT_COMMITTER_NAME="Lee", GIT_COMMITTER_EMAIL="l@example.org")
+
+
+def run(*args, data=b"", **env):
+    p = subprocess.run(args, input=data, capture_output=True, env=ENV | env)
+    return p.returncode, p.stdout
+
+
+def git(*args, **kwargs):
+    code, out = run("git", *args, **kwargs)
+    assert not code, args
+    return out
+
+
+def native(*args):
+    want, got = run("git", *args), run(SRC, *args, PATH="")
+    assert want == got, (args, want, got)
+
+
+def fallback(*args, want=None):
+    want = want or run("git", *args)
+    assert run(SRC, *args, PATH="")[0] == 127, (args, "answered without Git")
+    got = run(SRC, *args)
+    assert want == got, (args, want, got)
+
+
+def review(upstream):
+    fields = git(*REVIEW, "HEAD", "--").split(b"\0")[:-1]
+    pushed = git("rev-list", upstream).split()
+    want = []
+    for i in range(0, len(fields), 4):
+        want += [*fields[i:i + 4], b"%d" % (fields[i] in pushed)]
+    got = run(SRC, *REVIEW, "--upstream=" + upstream, "HEAD", "--", PATH="")
+    assert got == (0, b"\0".join([*want, b""])), got
+
+
+def commit(name, when, *parents):
+    args = [arg for p in parents for arg in ("-p", p)]
+    oid = git("commit-tree", TREE, *args,
+              data=(name + "  \n second line café\n\nbody\n" * 200).encode(),
+              GIT_AUTHOR_DATE=f"@{1600000000 + when} +0100",
+              GIT_COMMITTER_DATE=f"@{1700000000 + when} -0300").strip().decode()
+    git("update-ref", "refs/heads/" + name, oid)
+    return Path(".git/objects") / oid[:2] / oid[2:]
+
+
+def answers():
+    native("rev-list", "--count", "left..HEAD")
+    native("rev-list", "HEAD", "--not", "right")
+    native("rev-list", "--first-parent", "-3", "HEAD")
+    for a, b in (("x", "y"), ("HEAD", "left"), ("HEAD", "island")):
+        native("merge-base", a, b)
+        native("merge-base", "--is-ancestor", b, a)
+    native("log", "-n", "20", "--oneline")
+    native("log", "-n", "20", "--format=raw")
+    review("refs/heads/x")
+
+
+def exercise(alg):
+    global TREE
+    git("init", "-q", "-b", "main", "--object-format=" + alg)
+    TREE = git("mktree").strip().decode()
+    commit("root", 1)
+    commit("left", 4, "root")
+    commit("right", 3, "root")
+    commit("island", 2)
+    commit("x", 6, "left", "right")
+    commit("y", 7, "right", "left")
+    commit("topic", 5, "root")
+    commit("main", 8, "x", "y", "topic")
+    git("commit-graph", "write", "--reachable", "--split=no-merge")
+    commit("above", 2, "main")
+    commit("main", 9, "above", "right")
+    if alg == "sha1":
+        answers()
+        git("commit-graph", "write", "--reachable", "--split=no-merge")
+        answers()
+    git("commit-graph", "write", "--reachable")
+    git("repack", "-ad")
+    git("multi-pack-index", "write")
+    answers()
+
+
+def refuse():
+    count = ("rev-list", "--count", "HEAD")
+    want = run("git", *count)
+    graph = Path(".git/objects/info/commit-graph")
+    data = graph.read_bytes()
+    graph.chmod(0o644)
+    for bad in (data[:len(data) // 2], data[:-1], data[:8] + b"\xff" * 24 + data[32:]):
+        graph.write_bytes(bad)
+        fallback(*count, want=want)
+    graph.write_bytes(data)
+    native(*count)
+
+    for path in (".git/shallow", ".git/info/grafts"):
+        Path(path).write_bytes(git("rev-parse", "x"))
+        fallback(*count)
+        Path(path).unlink()
+
+    commit("deep", 4, "topic")
+    commit("m1", 9, "left", "deep")
+    commit("m2", 9, "deep", "left")
+    fallback("merge-base", "m1", "m2")
+    fallback("-C", ".git", "-C", "..", "log", "--graph", "--oneline")
+    assert run(SRC, "-C.git", "log", "--graph") == run("git", "-C", ".git", "log", "--graph")
+
+    broken = commit("broken", 11, "main")
+    broken.chmod(0o644)
+    data = broken.read_bytes()
+    broken.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    fallback("log", "-1", "--oneline", "broken")
+    broken.unlink()
+    fallback("rev-list", "--count", "broken")
+
+    git("replace", "x", "island")
+    git("pack-refs", "--all")
+    fallback("merge-base", "--is-ancestor", "left", "x")
+
+
+for algorithm in ("sha1", "sha256"):
+    cwd = os.getcwd()
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            os.chdir(tmp)
+            exercise(algorithm)
+            if algorithm == "sha1":
+                refuse()
+        finally:
+            os.chdir(cwd)
+print("history parity passed")

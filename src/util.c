@@ -1224,8 +1224,17 @@ copy_raw:
     return true;
 }
 
+SOURCE_UTIL_COLD bool source_env_any(const char *names) {
+    for (; *names; names += strlen(names) + 1) {
+        if (getenv(names)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool source_repo_env(void) {
-    return getenv("GIT_DIR") || getenv("GIT_COMMON_DIR") || getenv("GIT_WORK_TREE");
+    return source_env_any("GIT_DIR\0GIT_COMMON_DIR\0GIT_WORK_TREE\0");
 }
 
 const char *source_getenv_nonempty(const char *name) {
