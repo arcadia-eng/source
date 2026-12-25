@@ -7,7 +7,7 @@ done
 if (( i > CURRENT )); then
     _directories
 elif (( i == CURRENT )); then
-    compadd -- -C -h --help -V --version add list lock unlock move remove repair prune include dedupe gc attic doctor help version
+    compadd -- -C -h --help -V --version add list remove prune lock unlock move repair doctor include dedupe gc attic fetch status diff switch rev-list log merge-base lane help version
 else
     case $words[CURRENT-1] in
         --verify) compadd stat hash; return ;;
@@ -31,9 +31,19 @@ else
             gc) compadd -- --dry-run -n --older-than --attic --json -h --help ;;
             attic) compadd -- --json -h --help ;;
             repair) compadd -- --relative-paths --no-relative-paths ;;
+            fetch) compadd -- -q --quiet --no-tags --no-write-fetch-head --json ;;
+            status) compadd -- -s --short --porcelain --porcelain=v1 -u -uno -unormal -uall --json ;;
+            diff) compadd -- --stat --name-only ;;
+            switch) compadd -- -q --quiet --json -c -C -d --detach -f --force ;;
+            rev-list) compadd -- --count --first-parent --reverse --not -n --max-count= ;;
+            log) compadd -- --oneline --format=raw -z --first-parent --reverse --not -n --max-count= --max-age= --min-age= --upstream= ;;
+            merge-base) compadd -- --is-ancestor ;;
+            lane) compadd -- --base --json ;;
         esac
     elif [[ $words[i] == attic ]] && (( CURRENT == i + 1 )); then
         compadd -- list restore drop
+    elif [[ $words[i] == lane ]] && (( CURRENT == i + 1 )); then
+        compadd -- snapshot
     else
         _files
     fi

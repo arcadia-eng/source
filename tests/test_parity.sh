@@ -142,6 +142,7 @@ git -C "$REPO" config source.autoInclude false
 git -C "$REPO" config --unset source.autoInclude
 (cd "$REPO" && GIT_CONFIG_PARAMETERS="'source.autoInclude=false'" "$SRC_BIN" add -q -d "$TMP_ROOT/wt_inc_env_off" HEAD)
 [ ! -e "$TMP_ROOT/wt_inc_env_off/node_modules" ] || fail "quoted source.autoInclude=false should disable auto-include"
+assert_refused "GIT_CONFIG_COUNT without GIT_CONFIG_VALUE_0" env -u GIT_CONFIG_VALUE_0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=source.autoInclude "$SRC_BIN" -C "$REPO" add -q -d "$TMP_ROOT/wt_cnt_noval" HEAD
 cp "$REPO/.git/config" "$TMP_ROOT/config.orig"
 for header in '[core' '[core ]' '[remote "x"'; do
     printf '%s\n' "$header" >> "$REPO/.git/config"

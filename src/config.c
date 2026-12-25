@@ -733,9 +733,12 @@ SOURCE_CFG_COLD int source_config_load_target(
             for (long idx = 0; idx < cnt; idx++) {
                 snprintf(tmp_path, 48, "GIT_CONFIG_%s_%ld", "KEY", idx);
                 const char *k = source_getenv_nonempty(tmp_path);
-                if (k != NULL) {
-                    snprintf(tmp_path, 48, "GIT_CONFIG_%s_%ld", "VALUE", idx);
-                    apply_dotted_kv(&ctx, k, strlen(k), getenv(tmp_path));
+                snprintf(tmp_path, 48, "GIT_CONFIG_%s_%ld", "VALUE", idx);
+                const char *v = getenv(tmp_path);
+                if (k != NULL && v != NULL) {
+                    apply_dotted_kv(&ctx, k, strlen(k), v);
+                } else {
+                    ctx.invalid = true;
                 }
             }
         }
