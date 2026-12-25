@@ -11,11 +11,19 @@
 #include "worktree.h"
 
 #include <errno.h>
+#include <signal.h>
 #include <stdalign.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <time.h>
+
+static volatile sig_atomic_t cancelled;
+
+static void cancel_switch(int sig) {
+    cancelled = sig;
+}
 
 typedef struct directory directory;
 struct directory {
@@ -67,18 +75,23 @@ static bool distinct_targets(const source_diff *diff, const source_index *idx) {
     if (!diff->count) return true;
     const char **paths = calloc(diff->count, sizeof(*paths));
     if (!paths) return false;
-    size_t n = 0;
-    for (size_t i = 0; i < diff->count; i++)
-        if (diff->items[i].kind != SOURCE_DELETE) paths[n++] = diff->items[i].after.path;
+    size_t n = 0, end = diff->count;
+    for (size_t i = 0; i < diff->count; i++) {
+        const source_change *c = &diff->items[i];
+        paths[c->kind == SOURCE_DELETE ? --end : n++] = c->after.path;
+    }
+    size_t deleted = diff->count - n;
     qsort(paths, n, sizeof(*paths), compare_paths);
+    qsort(paths + n, deleted, sizeof(*paths), compare_paths);
     bool ok = true;
     for (size_t i = 1; ok && i < n; i++)
         ok = compare_targets(paths + i - 1, paths + i) != 0;
-    for (size_t i = 0, j = 0; ok && n && i < idx->count; i++) {
+    for (size_t i = 0, j = 0; ok && i < idx->count; i++) {
         const char *path = idx->entries[i].path;
         while (j < diff->count && strcmp(diff->items[j].after.path, path) < 0) j++;
         if (j < diff->count && !strcmp(diff->items[j].after.path, path)) continue;
-        ok = !bsearch(&path, paths, n, sizeof(*paths), compare_targets);
+        ok = !bsearch(&path, paths, n, sizeof(*paths), compare_targets) &&
+             !bsearch(&path, paths + n, deleted, sizeof(*paths), compare_targets);
     }
     free(paths);
     return ok;
@@ -88,7 +101,7 @@ typedef struct {
     char temp[64];
     const char *leaf;
     int fd, status;
-    struct stat original;
+    struct stat expected;
 } replacement;
 
 static bool matches(int parent, const char *path, const source_index_entry *entry, source_hash_alg alg,
@@ -223,7 +236,7 @@ static int prepare(const source_index *idx, source_hash_alg alg, source_change *
     if (!e || strcmp(e->path, path) || e->mode != c->before.mode ||
         !source_oid_eq(&e->oid, &c->before.oid) || (e->flags & SOURCE_CE_VALID) ||
         e->ext_flags) return SOURCE_ERR_FALLBACK;
-    if (!matches(file->fd, file->leaf, e, alg, &file->original, idx)) {
+    if (!matches(file->fd, file->leaf, e, alg, &file->expected, idx)) {
         fprintf(stderr, "local changes would be overwritten by switch: %s\n", path);
         return SOURCE_ERR_EXISTS;
     }
@@ -325,23 +338,36 @@ static int move_file(int from_fd, const char *from, int to_fd, const char *to, b
 #endif
 }
 
-static int install(const source_change *c, const replacement *file, bool undo) {
-    if (!undo && c->kind != SOURCE_ADD) {
-        struct stat st;
-        if (fstatat(file->fd, file->leaf, &st, AT_SYMLINK_NOFOLLOW) ||
-            st.st_dev != file->original.st_dev || st.st_ino != file->original.st_ino ||
-            st.st_size != file->original.st_size || st.st_mode != file->original.st_mode ||
+static bool unchanged(int fd, const char *path, const struct stat *expected, bool moved) {
+    struct stat st;
+    if (fstatat(fd, path, &st, AT_SYMLINK_NOFOLLOW) ||
+        st.st_dev != expected->st_dev || st.st_ino != expected->st_ino ||
+        st.st_size != expected->st_size || st.st_mode != expected->st_mode ||
+        st.st_mtime != expected->st_mtime || (!moved && st.st_ctime != expected->st_ctime)) return false;
 #ifdef __APPLE__
-            st.st_ctimespec.tv_nsec != file->original.st_ctimespec.tv_nsec ||
+    return st.st_mtimespec.tv_nsec == expected->st_mtimespec.tv_nsec &&
+           (moved || st.st_ctimespec.tv_nsec == expected->st_ctimespec.tv_nsec);
 #else
-            st.st_ctim.tv_nsec != file->original.st_ctim.tv_nsec ||
+    return st.st_mtim.tv_nsec == expected->st_mtim.tv_nsec &&
+           (moved || st.st_ctim.tv_nsec == expected->st_ctim.tv_nsec);
 #endif
-            st.st_ctime != file->original.st_ctime) return -1;
-    }
+}
+
+static int install(const source_change *c, const replacement *file, bool undo) {
     if (c->kind == (undo ? SOURCE_ADD : SOURCE_DELETE))
         return move_file(file->fd, file->leaf, AT_FDCWD, file->temp, false);
     return move_file(AT_FDCWD, file->temp, file->fd, file->leaf,
                      c->kind != SOURCE_ADD && c->kind != SOURCE_DELETE);
+}
+
+static bool rollback_file(const source_change *c, const replacement *file, source_hash_alg alg) {
+    if (c->kind != SOURCE_DELETE && !unchanged(file->fd, file->leaf, &file->expected, false)) {
+        fprintf(stderr, "preserving concurrent change to %s\n", c->after.path);
+        struct stat st;
+        return c->kind == SOURCE_ADD || matches(AT_FDCWD, file->temp, &c->before, alg, &st, NULL);
+    }
+    if (install(c, file, true)) return false;
+    return c->kind == SOURCE_DELETE || unchanged(AT_FDCWD, file->temp, &file->expected, true);
 }
 
 static int rebuild_index(const switch_state *state, const source_index *idx,
@@ -476,13 +502,26 @@ done:
     return check.valid ? rc : SOURCE_ERR_FORMAT;
 }
 
+static int check_branch(const switch_state *state) {
+    int rc = source_refs_check_worktrees(state->repo->common_dir, state->ref, !state->extra.common_bare, NULL, NULL, NULL);
+    if (rc == SOURCE_ERR_EXISTS) {
+        fprintf(stderr, "fatal: '%s' is already checked out in another worktree\n", state->ref + 11);
+        return 128;
+    }
+    if (rc) {
+        fprintf(stderr, "cannot verify branch ownership\n");
+        return 1;
+    }
+    return SOURCE_OK;
+}
+
 static int checkout(source_odb *odb, const source_index *idx, const source_diff *diff,
                     switch_state *state, const char *message, replacement *files) {
     int rc = SOURCE_ERR_FALLBACK;
     const source_repo *repo = state->repo;
     char head[SOURCE_PATH_MAX], log[SOURCE_PATH_MAX];
     char target_lock[SOURCE_PATH_MAX];
-    int log_fd = -1;
+    int log_fd = -1, guard = -1;
     bool locked_target = false;
     source_buf ident = {0};
     source_buf line = {0};
@@ -505,7 +544,13 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
             source_buf_appendf(&line, "%s %s %s\t%s\n", old, target, ident.data, message)) goto done;
     }
     int fd = open(target_lock, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
-    if (fd < 0) goto done;
+    if (fd < 0) {
+        if (errno == EEXIST) {
+            perror(target_lock);
+            rc = 1;
+        }
+        goto done;
+    }
     locked_target = true;
     close(fd);
     source_oid current;
@@ -516,12 +561,27 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     staged = true;
     for (size_t i = 0; i < diff->count; i++)
         snprintf(files[i].temp, sizeof(files[i].temp), "%s/%zu", stage, i);
-    if (!stage_files(odb, diff, files, NULL)) goto done;
+    if (cancelled || !stage_files(odb, diff, files, NULL)) goto done;
+    rc = 1;
+    char registration[SOURCE_PATH_MAX];
+    if (cancelled || source_path_join(registration, sizeof(registration), repo->common_dir, "source-worktree.lock"))
+        goto done;
+    guard = open(registration, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
+    struct stat lock_stat;
+    if (guard < 0 || fstat(guard, &lock_stat) || !S_ISREG(lock_stat.st_mode) || lock_stat.st_nlink != 1 ||
+        flock(guard, LOCK_EX)) {
+        fprintf(stderr, "cannot lock worktree registration at %s\n", registration);
+        goto done;
+    }
+    rc = check_branch(state);
+    if (rc) goto done;
     rc = 1;
     while (installed < diff->count) {
+        if (cancelled) goto done;
         replacement *file = &files[installed];
         source_change *c = &diff->items[installed];
-        if (install(c, file, false)) {
+        if ((c->kind != SOURCE_ADD && !unchanged(file->fd, file->leaf, &file->expected, false)) ||
+            install(c, file, false)) {
             fprintf(stderr, "cannot install %s\n", c->after.path);
             goto done;
         }
@@ -533,21 +593,24 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
                 fprintf(stderr, "cannot verify installed file: %s\n", c->after.path);
                 goto done;
             }
+            file->expected = st;
             source_index_entry_set_stat(&c->after, &st);
         }
     }
+    if (cancelled) goto done;
     if (update_index(state, idx, diff, odb->hash_alg)) {
         fprintf(stderr, "cannot write index\n");
         goto done;
     }
     int closed = close(state->index_fd);
     state->index_fd = -1;
+    if (cancelled) goto done;
     if (closed || move_file(AT_FDCWD, state->lock, AT_FDCWD, state->index, true)) {
         perror(state->index);
         goto done;
     }
-    if (rename(state->head_lock, head)) {
-        perror(head);
+    if (cancelled || rename(state->head_lock, head)) {
+        if (!cancelled) perror(head);
         if (move_file(AT_FDCWD, state->lock, AT_FDCWD, state->index, true)) {
             fprintf(stderr, "cannot restore index, original at %s\n", state->lock);
             state->lock[0] = 0;
@@ -558,18 +621,17 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     rc = SOURCE_OK;
     if (log_fd >= 0 && source_write_all(log_fd, line.data, line.len)) perror(log);
 done:
-    while (installed) {
-        size_t i = --installed;
-        const source_change *c = &diff->items[i];
-        if (rc && install(c, &files[i], true)) {
-            fprintf(stderr, "cannot restore %s (staging path %s)\n", c->after.path, files[i].temp);
-            files[i].temp[0] = 0;
-        }
-    }
+    if (guard >= 0) close(guard);
     if (staged) {
-        for (size_t i = 0; i < diff->count; i++) {
-            if (diff->items[i].kind == (rc ? SOURCE_DELETE : SOURCE_ADD)) continue;
-            if (files[i].temp[0]) unlink(files[i].temp);
+        for (size_t i = diff->count; i > 0;) {
+            i--;
+            const source_change *c = &diff->items[i];
+            replacement *file = &files[i];
+            if (rc && i < installed && !rollback_file(c, file, odb->hash_alg)) {
+                fprintf(stderr, "cannot restore %s (staging path %s)\n", c->after.path, file->temp);
+                continue;
+            }
+            if (c->kind != (rc ? SOURCE_DELETE : SOURCE_ADD)) unlink(file->temp);
         }
         if (rmdir(stage)) perror(stage);
     }
@@ -587,11 +649,13 @@ static bool eligible(const source_repo *repo, source_config *cfg, switch_state *
         extra->has_worktree || cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks || cfg->hooks_path[0] ||
         cfg->has_reftable || cfg->has_promisor || cfg->has_fsmonitor || cfg->autocrlf || cfg->attributes_file[0] ||
         !cfg->symlinks || extra->has_invalid_config || extra->has_onbranch_include || extra->has_attr_tree ||
-        source_path_join(hook, sizeof(hook), repo->common_dir, "hooks/post-checkout") || !access(hook, X_OK) ||
         (source_xdg_git_path("attributes", attrs, sizeof(attrs)) && !attributes_safe(attrs, NULL)) ||
         !attributes_safe("/etc/gitattributes", NULL) ||
         source_path_join(attrs, sizeof(attrs), repo->common_dir, "info/attributes") ||
         !attributes_safe(attrs, NULL)) return false;
+    const char *hooks[] = {"hooks/post-checkout", "hooks/reference-transaction", "hooks/post-index-change"};
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(*hooks); i++)
+        if (source_path_join(hook, sizeof(hook), repo->common_dir, hooks[i]) || !access(hook, X_OK)) return false;
     const char *states[] = {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
                             "rebase-merge", "sequencer", "BISECT_LOG"};
     for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++)
@@ -614,12 +678,8 @@ static int switch_locked(switch_state *state, source_odb *odb, const char *branc
         source_refs_resolve_ref(repo->git_dir, repo->common_dir, alg, ref, &state->target) ||
         source_refs_commit_tree(odb, &state->head, &from, NULL, NULL) ||
         source_refs_commit_tree(odb, &state->target, &to, NULL, NULL)) return SOURCE_ERR_FALLBACK;
-    int rc = source_refs_check_worktrees(repo->common_dir, ref, !state->extra.common_bare, NULL, NULL, NULL);
-    if (rc == SOURCE_ERR_EXISTS) {
-        fprintf(stderr, "fatal: '%s' is already checked out in another worktree\n", branch);
-        return 128;
-    }
-    if (rc) return SOURCE_ERR_FALLBACK;
+    int rc = check_branch(state);
+    if (rc) return rc;
     source_oid_to_hex(&state->head, hex);
     snprintf(message, sizeof(message), "checkout: moving from %s to %s",
              !strncmp(sym, "refs/heads/", 11) ? sym + 11 : hex, branch);
@@ -628,6 +688,7 @@ static int switch_locked(switch_state *state, source_odb *odb, const char *branc
     source_diff diff = {0};
     replacement *files = NULL;
     rc = preflight(state, odb, &from, &to, &idx, &diff, &files);
+    if (cancelled) rc = 1;
     if (!rc) rc = checkout(odb, &idx, &diff, state, message, files);
     free(files);
     close_parents(state, !rc);
@@ -680,6 +741,21 @@ static int native_switch(const char *branch) {
     return rc;
 }
 
+static int interruptible_switch(const char *branch) {
+    struct sigaction action = {0}, old_int, old_term;
+    action.sa_handler = cancel_switch;
+    sigemptyset(&action.sa_mask);
+    cancelled = 0;
+    if (sigaction(SIGINT, &action, &old_int)) return 1;
+    int rc = 1;
+    if (!sigaction(SIGTERM, &action, &old_term)) {
+        rc = native_switch(branch);
+        sigaction(SIGTERM, &old_term, NULL);
+    }
+    sigaction(SIGINT, &old_int, NULL);
+    return cancelled ? 128 + cancelled : rc;
+}
+
 int source_cmd_switch(int argc, char **argv) {
     bool quiet = false, json = false, delegate = false;
     const char *branch = NULL;
@@ -699,7 +775,7 @@ int source_cmd_switch(int argc, char **argv) {
     if (!delegate && branch) {
         int cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (cwd >= 0) {
-            int rc = native_switch(branch);
+            int rc = interruptible_switch(branch);
             if (rc == SOURCE_ERR_FALLBACK && fchdir(cwd)) rc = 1;
             close(cwd);
             if (rc != SOURCE_ERR_FALLBACK) {
