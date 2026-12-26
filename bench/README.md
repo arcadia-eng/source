@@ -15,9 +15,43 @@ Use the printed commit instead of `HEAD` to repeat the run. Add `--json` for the
 
 - History queries read the input repository at the selected commit. For `--upstream`, Git runs `log` and `rev-list`. The timer includes the time to combine their output into Source’s record format.
 - All writes use temporary repositories. The suite compares stdout byte for byte. It also checks fetch tips, branch state and worktree contents after quiet commands. Worktree creation uses `src add --require-cow --no-include`.
-- Cold status uses a new checkout path for each command. Warm status reuses a running daemon. Neither case flushes disk caches. Status and diff use three modified tracked files.
-- Local HTTP serves a fixed repository on loopback. Each fetch starts with a fresh client at the tip or ten commits behind it. The swarm measures ten simultaneous no-op fetches in worktrees of one client.
-- Add `--live-github` to fetch public `arcadia-eng/source` over HTTPS. The suite stops if `main` moves during the measurement.
+- Cold status uses a new checkout path for each command. Warm status reuses a running daemon. Neither case flushes disk caches. Dirty status and diff use three modified tracked files.
+- Local HTTP serves a fixed 3,033-object repository on loopback for fetch, clone, and push benchmarks. The swarm measures ten simultaneous no-op fetches in worktrees of one client. All Source network commands run with `PATH=""` to prove zero Git delegation.
+- Add `--live-github` to benchmark warm fetch and clone against public `arcadia-eng/source` over HTTPS. The suite stops if `main` moves during the measurement.
+
+### Verified native results at `ea2a7bd65ffe`
+
+Measured on macOS 27.3 arm64 (Apple Git 2.54.0, 7 shuffled pairs per operation, seed 0, dedicated 24 GiB APFS disk image with 19 GiB free) against a 16,962-file, 64,141-commit checkout (`93722d816b8a`) and public `arcadia-eng/source` at `ea2a7bd65ffe`. All 189 pairs passed output, ref, checkout, and strict `git fsck` parity checks.
+
+| Group | Operation | Git (ms) | Source (ms) | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| Worktree | `add` (16,962 files) | 2,576.5 | 557.9 | 4.62x |
+| Network | `fetch` HTTP no-op | 46.5 | 23.9 | 1.94x |
+| Network | `fetch` HTTP +10 commits | 92.9 | 43.8 | 2.12x |
+| Network | `fetch` HTTP 10-worktree swarm | 90.3 | 31.9 | 2.83x |
+| Network | `fetch` warm GitHub HTTPS no-op | 468.0 | 176.4 | 2.65x |
+| Network | `fetch` warm GitHub HTTPS +10 commits | 725.9 | 381.6 | 1.90x |
+| Network | `clone` local HTTP (3,033 objects) | 414.6 | 376.8 | 1.10x |
+| Network | `clone` live GitHub HTTPS | 1,007.8 | 551.7 | 1.83x |
+| Network | `push` local +1 commit | 42.7 | 35.6 | 1.20x |
+| Network | `push` local +10 commits | 73.9 | 67.5 | 1.10x |
+| Network | `push` HTTP +1 commit | 73.5 | 47.8 | 1.54x |
+| Network | `push` HTTP +10 commits | 101.9 | 81.2 | 1.25x |
+| Sync | `status` clean cold | 49.0 | 30.1 | 1.63x |
+| Sync | `status` clean warm | 42.8 | 11.1 | 3.85x |
+| Sync | `status` 3 modified cold | 49.1 | 29.9 | 1.64x |
+| Sync | `status` 3 modified warm | 42.8 | 11.2 | 3.81x |
+| Sync | `diff` (3 modified files) | 22.3 | 14.8 | 1.51x |
+| Sync | `diff --cached` | 10.5 | 3.3 | 3.23x |
+| Sync | `diff --stat` | 22.5 | 14.3 | 1.56x |
+| Sync | `switch` (20 changed files) | 34.1 | 10.4 | 3.29x |
+| History | `log -n 20 --oneline` | 12.5 | 5.0 | 2.51x |
+| History | `log -n 100 --oneline` | 19.0 | 8.4 | 2.25x |
+| History | `log -n 50 --upstream` | 113.1 | 29.6 | 3.82x |
+| History | `rev-list --count` | 52.6 | 16.5 | 3.18x |
+| History | `rev-list --left-right --count` | 13.4 | 4.9 | 2.74x |
+| History | `merge-base` | 12.9 | 3.1 | 4.18x |
+| History | `merge-base --is-ancestor` | 10.1 | 4.0 | 2.54x |
 
 ## Run the comparison on React
 

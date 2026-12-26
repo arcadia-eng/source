@@ -23,7 +23,7 @@ PRIVATE_MARKERS = re.compile(
     re.IGNORECASE,
 )
 SKIP_DIRS = {".git", "dist", "__pycache__"}
-SKIP_FILES = {"bin/src", "bin/src-sync", "tests/test_unit"}
+SKIP_FILES = {"bin/src", "bin/src-sync", "bin/src-net", "tests/test_unit"}
 MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HTML_HREF_RE = re.compile(r'<a\s+[^>]*href="([^"]+)"')
 
