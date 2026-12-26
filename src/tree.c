@@ -1199,7 +1199,7 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
         int cmp = i == left.count ? 1 : j == right.count ? -1 : raw_tree_item_cmp(left.items + i, right.items + j);
         raw_tree_item *a = cmp <= 0 ? &left.items[i++] : NULL;
         raw_tree_item *b = cmp >= 0 ? &right.items[j++] : NULL;
-        bool same_oid = a && b && source_oid_eq(&a->oid, &b->oid);
+        bool same_oid = !cmp && source_oid_eq(&a->oid, &b->oid);
         if (same_oid && a->mode == b->mode) continue;
         raw_tree_item *item = b ? b : a;
         size_t len = prefix + item->name_len;
@@ -1207,7 +1207,7 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
             rc = SOURCE_ERR_FORMAT;
             break;
         }
-        memcpy(path + prefix, item->name, item->name_len + 1);
+        memcpy(path + prefix, item->name, item->name_len);
         if (item->mode == 040000) {
             path[len] = '/';
             rc = diff_walk(odb, a ? &a->oid : NULL, b ? &b->oid : NULL, path, len + 1, depth + 1, diff);
@@ -1219,13 +1219,12 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
             break;
         }
         source_change *change = &diff->items[diff->count++];
-        *change = (source_change){
-            .kind = !a ? SOURCE_ADD : !b ? SOURCE_DELETE :
-                    ((a->mode ^ b->mode) & 0170000) ? SOURCE_TYPE_CHANGE :
-                    same_oid ? SOURCE_MODE_CHANGE : SOURCE_MODIFY,
-            .before = {.path = name, .path_len = (uint32_t)len},
-            .after = {.path = name, .path_len = (uint32_t)len}
-        };
+        memset(change, 0, sizeof(*change));
+        change->kind = !a ? SOURCE_ADD : !b ? SOURCE_DELETE :
+                       ((a->mode ^ b->mode) & 0170000) ? SOURCE_TYPE_CHANGE :
+                       same_oid ? SOURCE_MODE_CHANGE : SOURCE_MODIFY;
+        change->before.path = change->after.path = name;
+        change->before.path_len = change->after.path_len = (uint32_t)len;
         if (a) {
             change->before.mode = a->mode;
             change->before.oid = a->oid;
@@ -1244,7 +1243,7 @@ int source_tree_diff(source_odb *odb, const source_oid *from, const source_oid *
     char path[SOURCE_PATH_MAX];
     diff->paths = (source_arena){.default_block_size = 4096};
     int rc = diff_walk(odb, from, to, path, 0, 0, diff);
-    if (rc || !diff->count) return rc;
+    if (rc || !diff->count || !idx || !idx->count) return rc;
     oid_map map = {0};
     rc = oid_map_init(&map, diff->count);
     if (rc) return rc;

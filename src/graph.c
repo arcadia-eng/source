@@ -9,11 +9,13 @@
 #include <string.h>
 #include <sys/mman.h>
 
+enum { FAN, OIDS, DATA, EDGE, BASES, KINDS };
+
 struct graph_layer {
     uint8_t *map;
     size_t len, base, count, edges;
     commit **nodes;
-    const uint8_t *fan, *oids, *data, *edge;
+    const uint8_t *chunk[KINDS];
 };
 
 static const uint32_t none = 0x70000000u;
@@ -29,9 +31,8 @@ static bool layer_read(history *h, graph_layer *g, const source_oid *id) {
     size_t chunks = p[6], start = 8 + (chunks + 1) * 12;
     if (start > g->len - width || source_get_be64(p + 12) != start)
         return false;
-    enum { FAN, OIDS, DATA, EDGE, BASES, KINDS };
     static const char tags[] = "OIDFOIDLCDATEDGEBASE";
-    const uint8_t *chunk[KINDS] = {0};
+    const uint8_t **chunk = g->chunk;
     size_t size[KINDS] = {0};
     const uint8_t *entry = p + 8;
     for (size_t i = 0; i < chunks; i++, entry += 12) {
@@ -62,10 +63,6 @@ static bool layer_read(history *h, graph_layer *g, const source_oid *id) {
         if (memcmp(chunk[BASES] + i * width, base->map + base->len - width, width))
             return false;
     }
-    g->fan = chunk[FAN];
-    g->oids = chunk[OIDS];
-    g->data = chunk[DATA];
-    g->edge = chunk[EDGE];
     g->edges = size[EDGE] / 4;
     return g->count <= SIZE_MAX / (width + 16) && size[OIDS] == g->count * width &&
            size[DATA] == g->count * (width + 16);
@@ -149,7 +146,7 @@ size_t source_oid_lower_bound(const source_oid *id, const uint8_t *fan, const ui
     return lo;
 }
 
-static commit *allocate(history *h, commit **ptr, const source_oid *oid) {
+static commit *allocate(history *h, commit **ptr) {
     typedef struct {
         commit node;
         commit *parents[2];
@@ -157,7 +154,7 @@ static commit *allocate(history *h, commit **ptr, const source_oid *oid) {
     entry *e = source_arena_alloc(&h->arena, sizeof(*e), _Alignof(entry));
     if (!e)
         return NULL;
-    e->node = (commit){.oid = *oid, .generation = UINT32_MAX, .parents = e->parents};
+    e->node = (commit){.generation = UINT32_MAX, .parents = e->parents};
     *ptr = &e->node;
     return *ptr;
 }
@@ -172,15 +169,15 @@ static commit *indexed(history *h, graph_layer *g, size_t pos) {
     if (*ptr)
         return *ptr;
     size_t width = source_oid_rawsz(h->odb.hash_alg);
-    const uint8_t *r = g->data + pos * (width + 16) + width;
+    const uint8_t *r = g->chunk[DATA] + pos * (width + 16) + width;
     uint64_t times = source_get_be64(r + 8);
     uint32_t generation = (uint32_t)(times >> 34);
     if (!generation)
         return NULL;
-    source_oid id = {.len = (uint8_t)width};
-    memcpy(id.bytes, g->oids + pos * width, width);
-    commit *c = allocate(h, ptr, &id);
+    commit *c = allocate(h, ptr);
     if (c) {
+        c->oid.len = (uint8_t)width;
+        memcpy(c->oid.bytes, g->chunk[OIDS] + pos * width, width);
         c->record = r;
         c->layer = g;
         c->date = times & 0x3ffffffffull;
@@ -209,12 +206,14 @@ commit *source_graph_commit(history *h, const source_oid *oid) {
         return *ptr;
     for (size_t i = h->depth; i;) {
         graph_layer *g = &h->layers[--i];
-        size_t pos = source_oid_lower_bound(oid, g->fan, g->oids);
-        if (pos < g->count && !memcmp(g->oids + pos * oid->len, oid->bytes, oid->len))
+        size_t pos = source_oid_lower_bound(oid, g->chunk[FAN], g->chunk[OIDS]);
+        if (pos < g->count && !memcmp(g->chunk[OIDS] + pos * oid->len, oid->bytes, oid->len))
             return indexed(h, g, pos);
     }
     h->used++;
-    return allocate(h, ptr, oid);
+    commit *c = allocate(h, ptr);
+    if (c) c->oid = *oid;
+    return c;
 }
 
 static bool older(uint32_t generation, uint32_t child) {
@@ -262,7 +261,7 @@ static bool by_position(history *h, commit *c, uint32_t pos, positions *v) {
     if (!v)
         return parent(h, c, indexed(h, g, pos - g->base));
     size_t width = source_oid_rawsz(h->odb.hash_alg);
-    const uint8_t *r = g->data + (pos - g->base) * (width + 16) + width;
+    const uint8_t *r = g->chunk[DATA] + (pos - g->base) * (width + 16) + width;
     uint32_t generation = source_get_be32(r + 8) >> 2;
     return r != c->record && older(generation, c->generation) && visit(v, pos);
 }
@@ -277,7 +276,7 @@ static bool indexed_parents(history *h, commit *c, positions *v) {
         return b == none || by_position(h, c, b, v);
     graph_layer *g = c->layer;
     for (size_t i = b & ~last; i < g->edges; i++) {
-        uint32_t edge = source_get_be32(g->edge + i * 4);
+        uint32_t edge = source_get_be32(g->chunk[EDGE] + i * 4);
         if (!by_position(h, c, edge & ~last, v))
             return false;
         if (edge & last)
@@ -388,7 +387,7 @@ static bool schedule(counter *w, commit *c) {
     if (c->record) {
         graph_layer *g = c->layer;
         size_t width = c->oid.len;
-        size_t pos = g->base + (size_t)(c->record - g->data) / (width + 16);
+        size_t pos = g->base + (size_t)(c->record - g->chunk[DATA]) / (width + 16);
         return visit(&w->graph, (uint32_t)pos);
     }
     if (c->seen)
@@ -475,7 +474,7 @@ int source_graph_count(history *h, commit **tips, size_t count) {
         graph_layer *g = top;
         while (pos < g->base)
             g--;
-        const uint8_t *r = g->data + (pos - g->base) * (width + 16) + width;
+        const uint8_t *r = g->chunk[DATA] + (pos - g->base) * (width + 16) + width;
         commit c = {.layer = g, .record = r, .generation = source_get_be32(r + 8) >> 2};
         ok = indexed_parents(h, &c, &w.graph);
     }

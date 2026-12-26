@@ -222,11 +222,11 @@ bool source_index_entry_is_certifiable(const source_index_entry *e, const struct
 }
 
 bool source_index_entry_matches_stat_ex(const source_index_entry *e, const struct stat *st, bool trust_ctime, bool file_mode, bool check_size) {
-    bool mode_ok = e->mode == 0120000u
-        ? S_ISLNK(st->st_mode)
-        : ((e->mode == 0100644u || e->mode == 0100755u) && S_ISREG(st->st_mode) &&
-           (!file_mode || ((e->mode == 0100755u) == ((st->st_mode & 0100u) != 0))));
-    if (!mode_ok || st->st_size < 0 ||
+    if (e->mode == 0120000u) {
+        if (!S_ISLNK(st->st_mode)) return false;
+    } else if ((e->mode != 0100644u && e->mode != 0100755u) || !S_ISREG(st->st_mode) ||
+               (file_mode && ((e->mode ^ st->st_mode) & 0100u))) return false;
+    if (st->st_size < 0 ||
         (check_size ? (uint64_t)st->st_size : ce_size_from_stat(st->st_size)) != e->file_size ||
         (((uint32_t)st->st_ino ^ e->ino) | ((uint32_t)st->st_dev ^ e->dev) |
          ((uint32_t)st->st_uid ^ e->uid) | ((uint32_t)st->st_gid ^ e->gid)) != 0) {
@@ -239,10 +239,8 @@ bool source_index_entry_matches_stat_ex(const source_index_entry *e, const struc
     const struct timespec *mt = &st->st_mtim;
     const struct timespec *ct = &st->st_ctim;
 #endif
-    if (ts_cmp_u32(e->mtime_sec, e->mtime_nsec, mt) != 0) {
-        return false;
-    }
-    return !trust_ctime || ts_cmp_u32(e->ctime_sec, e->ctime_nsec, ct) == 0;
+    return e->mtime_sec == (uint32_t)mt->tv_sec && e->mtime_nsec == (uint32_t)mt->tv_nsec &&
+           (!trust_ctime || (e->ctime_sec == (uint32_t)ct->tv_sec && e->ctime_nsec == (uint32_t)ct->tv_nsec));
 }
 
 bool source_index_entry_matches_stat(const source_index_entry *e, const struct stat *st, bool trust_ctime, bool file_mode) {

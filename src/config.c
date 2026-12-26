@@ -25,7 +25,7 @@ typedef struct {
     bool invalid;
 } cfg_parse_ctx;
 
-SOURCE_COLD void source_config_init(source_config *cfg) {
+SOURCE_COLD __attribute__((noinline)) void source_config_init(source_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->index_version = 4;
     cfg->file_mode = true;
