@@ -281,7 +281,7 @@ typedef struct {
     char **specs;
     uint8_t *clean;
     Candidate *added, *deleted;
-    bool filemode, head, nul, no_renames;
+    bool filemode, head, nul, no_renames, quiet, changed, no_color, raw_utf8;
 } Diff;
 
 static bool repeat(source_buf *out, char c, int n) {
@@ -451,13 +451,41 @@ static bool binary(Side s) {
     return s.size && memchr(s.data, 0, s.size < 8000 ? s.size : 8000);
 }
 
+static const char *patch_name(Diff *d, const char *name, char side) {
+    char *result = source_arena_alloc(&d->paths, 4 * strlen(name) + 5, 1);
+    if (!result) return NULL;
+    char *p = result + 1;
+    *p++ = side;
+    *p++ = '/';
+    bool quote = false;
+    for (const unsigned char *s = (const unsigned char *)name; *s; s++) {
+        unsigned c = *s;
+        if (c == '"' || c == '\\' || (c >= 7 && c <= 13)) {
+            quote = true;
+            *p++ = '\\';
+            *p++ = c < 32 ? "abtnvfr"[c - 7] : (char)c;
+        } else if (c < 32 || c == 127 || (c >= 128 && !d->raw_utf8)) {
+            quote = true;
+            *p++ = '\\';
+            *p++ = (char)('0' + (c >> 6));
+            *p++ = (char)('0' + ((c >> 3) & 7));
+            *p++ = (char)('0' + (c & 7));
+        } else
+            *p++ = (char)c;
+    }
+    if (quote) *result = *p++ = '"';
+    *p = 0;
+    return result + !quote;
+}
+
 [[gnu::noinline]] static bool content(Diff *d, Stat *s, Side a, Side b) {
     source_buf *out = &d->out;
     const char *path = s->path;
     bool same = a.oid && b.oid && source_oid_eq(a.oid, b.oid);
     bool bin = binary(a) || binary(b);
     if (d->format == PATCH) {
-        if (source_buf_appendf(out, "diff --git a/%s b/%s\n", path, path))
+        const char *left = patch_name(d, path, 'a'), *right = patch_name(d, path, 'b');
+        if (!left || !right || source_buf_appendf(out, "diff --git %s %s\n", left, right))
             return false;
         if (a.mode != b.mode) {
             if (!a.mode || !b.mode) {
@@ -475,12 +503,12 @@ static bool binary(Side s) {
             return false;
         if (!a.size && !b.size)
             return true;
-        const char *left = a.mode ? "a/" : "/dev/null", *right = b.mode ? "b/" : "/dev/null";
-        const char *x = a.mode ? path : "", *y = b.mode ? path : "";
+        if (!a.mode) left = "/dev/null";
+        if (!b.mode) right = "/dev/null";
         if (bin)
-            return !source_buf_appendf(out, "Binary files %s%s and %s%s differ\n", left, x, right, y);
-        if (source_buf_appendf(out, "--- %s%s%s\n+++ %s%s%s\n", left, x, strchr(x, ' ') ? "\t" : "",
-                               right, y, strchr(y, ' ') ? "\t" : ""))
+            return !source_buf_appendf(out, "Binary files %s and %s differ\n", left, right);
+        if (source_buf_appendf(out, "--- %s%s\n+++ %s%s\n", left, strchr(left, ' ') ? "\t" : "",
+                               right, strchr(right, ' ') ? "\t" : ""))
             return false;
     } else if (bin) {
         s->binary = true;
@@ -500,6 +528,25 @@ static bool absent(const char *path) {
     return lstat(path, &st) && errno == ENOENT;
 }
 
+static bool merge_only(const char *path) {
+    char rules[4096];
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_size < (off_t)sizeof(rules) &&
+              read(fd, rules, sizeof(rules)) == st.st_size;
+    close(fd);
+    if (!ok || memchr(rules, 0, (size_t)st.st_size)) return false;
+    rules[st.st_size] = 0;
+    char *save;
+    for (char *line = strtok_r(rules, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+        char *attr = line + strcspn(line, " \t\r");
+        if (attr == line || strncmp(attr, " merge=", 7) || strpbrk(attr + 7, " \t\r"))
+            return false;
+    }
+    return true;
+}
+
 static bool attributes(const source_index *idx, const char *name) {
     char path[SOURCE_PATH_MAX];
     const char *p = name;
@@ -510,7 +557,8 @@ static bool attributes(const source_index *idx, const char *name) {
         memcpy(path, name, n);
         memcpy(path + n, ".gitattributes", sizeof(".gitattributes"));
         size_t pos = source_index_lower_bound(idx, path, n + sizeof(".gitattributes") - 1);
-        if ((pos < idx->count && !strcmp(path, idx->entries[pos].path)) || !absent(path))
+        bool tracked = pos < idx->count && !strcmp(path, idx->entries[pos].path);
+        if (absent(path) ? tracked : !merge_only(path))
             return false;
         p = strchr(p, '/');
         if (!p)
@@ -544,6 +592,10 @@ static size_t shared_bytes(Side file, uint8_t *seen, bool record) {
 static bool compare(Diff *d, const char *name, Side a, Side b) {
     if (a.mode == b.mode && a.oid && b.oid && source_oid_eq(a.oid, b.oid))
         return true;
+    if (d->quiet) {
+        d->changed = true;
+        return false;
+    }
     if (!d->no_renames && (!a.mode || !b.mode)) {
         Side file = a.mode ? a : b;
         Candidate **list = a.mode ? &d->deleted : &d->added;
@@ -560,7 +612,7 @@ static bool compare(Diff *d, const char *name, Side a, Side b) {
         *list = item;
     }
     bool type = a.mode && b.mode && ((a.mode ^ b.mode) & 0170000u);
-    if ((!d->nul && !plain_name(name)) || !source_path_is_safe(name, strlen(name)))
+    if ((!d->nul && d->format != PATCH && !plain_name(name)) || !source_path_is_safe(name, strlen(name)))
         return false;
     char end = d->nul ? 0 : '\n';
     if (d->format == STATUS && source_buf_appendf(&d->out, "%c%c", !a.mode ? 'A' : !b.mode ? 'D' : type ? 'T' : 'M',
@@ -661,7 +713,9 @@ static bool work_file(Diff *d, const source_index_entry *e, Side before) {
         mode = (d->filemode ? (st.st_mode & 0100) != 0 : e->mode == 0100755) ? 0100755 : 0100644;
     else
         return false;
-    if ((d->format == NAMES || d->format == STATUS) && before.mode &&
+    if (d->quiet && !before.mode)
+        return compare(d, e->path, before, (Side){.mode = mode});
+    if ((d->quiet || d->format == NAMES || d->format == STATUS) && before.mode &&
         (mode != before.mode || (st.st_size >= 0 && (uint64_t)st.st_size != e->file_size &&
          (e->file_size || source_oid_is_empty_blob(&e->oid)) && source_oid_eq(before.oid, &e->oid) &&
          attributes(&d->index, e->path))))
@@ -863,7 +917,7 @@ static bool staged(Diff *d, const source_repo *repo) {
     return walk(d, &tree, cached_root(d), path, 0, &pos, 0) && additions(d, &pos, NULL);
 }
 
-static bool config_file(const char *path, source_hash_alg *alg, bool *filemode) {
+static bool config_file(const char *path, source_hash_alg *alg, Diff *d) {
     uint8_t *raw;
     size_t size;
     int rc = source_read_entire_file(path, &raw, &size);
@@ -890,6 +944,7 @@ static bool config_file(const char *path, source_hash_alg *alg, bool *filemode) 
             }
             p[n] = 0;
             section = source_word_index_ci(p, "core\0extensions\0diff\0color\0include\0includeif\0filter\0");
+            if (section == 3 && d->no_color) section = -1;
             ok = section < 2;
         } else if (section >= 0) {
             char *value = strchr(p, '=');
@@ -907,7 +962,11 @@ static bool config_file(const char *path, source_hash_alg *alg, bool *filemode) 
             } else if (source_str_eq_ci(p, "filemode")) {
                 int b = source_parse_git_bool(value, false);
                 ok = b >= 0;
-                *filemode = b > 0;
+                d->filemode = b > 0;
+            } else if (source_str_eq_ci(p, "quotepath")) {
+                int b = source_parse_git_bool(value, false);
+                ok = b >= 0;
+                d->raw_utf8 = b == 0;
             } else if (source_str_eq_ci(p, "repositoryformatversion"))
                 ok = !strcmp(value, "0") || !strcmp(value, "1");
             else if (source_word_index_ci(p, "bare\0autocrlf\0sparsecheckout\0") >= 0)
@@ -925,11 +984,11 @@ static bool settings(Diff *d, const source_repo *repo, source_hash_alg *alg) {
     char path[SOURCE_PATH_MAX];
     const char *home = getenv("HOME"), *nosys = getenv("GIT_CONFIG_NOSYSTEM"), *global = getenv("GIT_CONFIG_GLOBAL");
     d->filemode = true;
-    return ((nosys && source_parse_git_bool(nosys, false) == 1) || config_file("/etc/gitconfig", alg, &d->filemode)) &&
-           (global ? config_file(global, alg, &d->filemode) :
-            ((!source_xdg_git_path("config", path, sizeof(path)) || config_file(path, alg, &d->filemode)) &&
-             (!home || (!source_path_join(path, sizeof(path), home, ".gitconfig") && config_file(path, alg, &d->filemode))))) &&
-           !source_path_join(path, sizeof(path), repo->common_dir, "config") && config_file(path, alg, &d->filemode) &&
+    return ((nosys && source_parse_git_bool(nosys, false) == 1) || config_file("/etc/gitconfig", alg, d)) &&
+           (global ? config_file(global, alg, d) :
+            ((!source_xdg_git_path("config", path, sizeof(path)) || config_file(path, alg, d)) &&
+             (!home || (!source_path_join(path, sizeof(path), home, ".gitconfig") && config_file(path, alg, d))))) &&
+           !source_path_join(path, sizeof(path), repo->common_dir, "config") && config_file(path, alg, d) &&
            absent("/etc/gitattributes") && (!source_xdg_git_path("attributes", path, sizeof(path)) || absent(path)) &&
            !source_path_join(path, sizeof(path), repo->common_dir, "info/attributes") && absent(path);
 }
@@ -939,10 +998,11 @@ typedef struct {
     _Atomic size_t next;
 } Scan;
 
+enum { CHUNK = 128, JOBS = 16 };
+
 static void *preload(void *arg) {
     Scan *scan = arg;
     Diff *d = scan->diff;
-    enum { CHUNK = 128 };
     for (;;) {
         size_t start = atomic_fetch_add_explicit(&scan->next, CHUNK, memory_order_relaxed);
         if (start >= d->index.count) return NULL;
@@ -954,11 +1014,13 @@ static void *preload(void *arg) {
             struct stat st;
             d->clean[i] = source_path_is_safe(e->path, e->path_len) && !lstat(e->path, &st) &&
                           certified(d, e, &st);
+            if (d->quiet && !d->clean[i]) {
+                atomic_store_explicit(&scan->next, d->index.count, memory_order_relaxed);
+                return NULL;
+            }
         }
     }
 }
-
-enum { JOBS = 16 };
 
 static bool monitored(Diff *d, source_query *query) {
     size_t count = d->index.count;
@@ -993,7 +1055,7 @@ static bool scan_index(Diff *d, source_query *query) {
     Scan scan = {.diff = d};
     size_t count = d->index.count, started = 0;
     if (!count || (!d->specs && count <= DIRECT)) return true;
-    d->clean = malloc(count);
+    d->clean = calloc(count, 1);
     if (!d->clean) return false;
     if (d->specs) {
         memset(d->clean, 1, count);
@@ -1012,7 +1074,11 @@ static bool scan_index(Diff *d, source_query *query) {
         }
         if (matches <= DIRECT) return true;
         count = matches;
-    } else if (monitored(d, query))
+    } else if (d->quiet && !d->head) {
+        if (!range_diff(d, 0, CHUNK)) return false;
+        memset(d->clean, 1, CHUNK);
+        scan.next = CHUNK;
+    } else if (!d->quiet && monitored(d, query))
         return true;
     size_t jobs = count / 1024 < JOBS ? count / 1024 : JOBS;
     while (started + 1 < jobs && !pthread_create(&workers[started], NULL, preload, &scan))
@@ -1025,16 +1091,22 @@ static bool scan_index(Diff *d, source_query *query) {
 
 int source_diff_main(char **args, source_query *query) {
     Diff d = {.paths.default_block_size = 32768};
-    bool cached = false, explicit_paths = false, all = false;
+    bool cached = false, explicit_paths = false, all = false, no_ext = false, ignore_dirty = false;
     for (int i = 1; args[i]; i++) {
-        int opt = source_word_index(args[i], "--cached\0--staged\0--stat\0--name-only\0--numstat\0--name-status\0");
+        const char *arg = args[i];
+        int opt = source_word_index(arg, "--cached\0--staged\0--stat\0--name-only\0--numstat\0--name-status\0");
         if (opt >= 0 && opt < 2) cached = true;
         else if (opt >= 2 && d.format == PATCH) d.format = opt - 1;
-        else if (!strcmp(args[i], "--no-renames")) d.no_renames = true;
-        else if (!strcmp(args[i], "-z")) d.nul = true;
-        else if (!strcmp(args[i], "HEAD") && !d.head) d.head = true;
+        else if (!strcmp(arg, "--no-renames")) d.no_renames = true;
+        else if (!strcmp(arg, "-z")) d.nul = true;
+        else if (!strcmp(arg, "HEAD") && !d.head) d.head = true;
+        else if (!strcmp(arg, "--quiet")) d.quiet = true;
+        else if (!strcmp(arg, "--no-ext-diff")) no_ext = true;
+        else if (!strcmp(arg, "--no-color") || !strcmp(arg, "--color=never")) d.no_color = true;
+        else if (!strcmp(arg, "--ignore-submodules=dirty")) ignore_dirty = true;
+        else if (!strcmp(arg, "--no-textconv") || !strcmp(arg, "--relative")) continue;
         else {
-            explicit_paths = !strcmp(args[i], "--");
+            explicit_paths = !strcmp(arg, "--");
             if (explicit_paths) i++;
             if (args[i]) d.specs = args + i;
             break;
@@ -1044,11 +1116,13 @@ int source_diff_main(char **args, source_query *query) {
     if (cached) d.head = false;
     else if (!d.head) d.no_renames = true;
     if (d.format == PATCH || d.format == STAT) d.nul = false;
+    if (d.quiet || d.nul) d.no_color = true;
     source_repo repo;
     source_hash_alg alg = SOURCE_HASH_SHA1;
     char index[SOURCE_PATH_MAX];
-    if (isatty(STDOUT_FILENO) || source_repo_env() || !source_safe_config_keys(false) ||
-        source_env_any("GIT_EXTERNAL_DIFF\0GIT_DIFF_OPTS\0GIT_PAGER_IN_USE\0GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0"
+    if ((!d.no_color && isatty(STDOUT_FILENO)) || source_repo_env() || !source_safe_config_keys(false) ||
+        (!no_ext && getenv("GIT_EXTERNAL_DIFF")) || (ignore_dirty && !absent(".gitmodules")) ||
+        source_env_any("GIT_DIFF_OPTS\0GIT_PAGER_IN_USE\0GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0"
                        "GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0GIT_ICASE_PATHSPECS\0"
                        "GIT_CONFIG_SYSTEM\0GIT_CONFIG_PARAMETERS\0GIT_GLOB_PATHSPECS\0") || access(".git", F_OK) ||
         source_repo_discover(NULL, &repo) || repo.is_bare ||
@@ -1056,6 +1130,13 @@ int source_diff_main(char **args, source_query *query) {
         return -1;
     if (!settings(&d, &repo, &alg))
         return -1;
+    const char *count = getenv("GIT_CONFIG_COUNT");
+    int keys = count && !d.quiet && d.format == PATCH ? atoi(count) : 0;
+    for (int i = 0; i < keys; i++) {
+        char key[32];
+        snprintf(key, sizeof(key), "GIT_CONFIG_KEY_%d", i);
+        if (source_str_eq_ci(getenv(key), "core.quotepath")) d.raw_utf8 = true;
+    }
     for (char **s = d.specs; s && *s; s++) {
         const char *path = literal(*s);
         size_t len = strlen(path);
@@ -1089,17 +1170,19 @@ int source_diff_main(char **args, source_query *query) {
     }
     for (size_t i = 0; ok && i < d.index.count; i++) {
         const source_index_entry *e = d.index.entries + i;
-        ok = !e->ext_flags && !(e->flags & SOURCE_CE_VALID) &&
+        ok = !e->ext_flags && !(e->flags & SOURCE_CE_VALID) && (!ignore_dirty || strcmp(e->path, ".gitmodules")) &&
              (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000);
     }
     if (ok && !source_odb_prepare(&d.odb, repo.common_dir, alg)) {
-        ok = !source_odb_index(&d.odb) && !d.odb.alt_count && (cached || scan_index(&d, query)) &&
+        ok = ((d.quiet && !cached && !d.head) || (!source_odb_index(&d.odb) && !d.odb.alt_count)) &&
+             (cached || scan_index(&d, query)) &&
              (cached || d.head ? staged(&d, &repo) : d.out.len || range_diff(&d, 0, d.index.count)) &&
              no_rename_pairs(&d) && (d.format != STAT || table(&d));
         source_odb_close(&d.odb);
     } else
         ok = false;
-    int result = !ok ? -1 : d.out.len && source_write_all(STDOUT_FILENO, d.out.data, d.out.len) ? 1 : 0;
+    int result = ok ? 0 : -1;
+    if (d.changed || (ok && d.out.len && source_write_all(STDOUT_FILENO, d.out.data, d.out.len))) result = 1;
     free(d.clean);
     source_buf_free(&d.work);
     source_buf_free(&d.out);
