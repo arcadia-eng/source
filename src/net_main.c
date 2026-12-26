@@ -232,16 +232,85 @@ static bool custom_ssh;
 typedef struct {
     source_arena *storage;
     source_hash_ctx *fetch_key;
-    const char *name, *branch;
+    const char *name, *branch, *git_dir;
     char *address;
     source_hash_alg format;
-    bool local_clone, collect;
+    bool local_clone, collect, has_include;
     int global_prune, remote_prune;
     char **names;
     size_t len, cap;
 } remote_config;
 
-static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *out) {
+static bool config_file(remote_config *cfg, const char *path, FILE *out, unsigned level);
+
+static bool gitdir_condition(const char *condition, const char *path, const char *git_dir, bool *active) {
+    if (!condition) return false;
+    bool fold = source_str_prefix_ci(condition, "gitdir/i:");
+    if (!fold && !source_str_prefix_ci(condition, "gitdir:")) return false;
+    const char *match = condition + (fold ? 9 : 7);
+    if (!*match || strpbrk(match, "\\[") || (*match == '~' && match[1] != '/') || !strncmp(match, "%(", 2)) return false;
+    char base[SOURCE_PATH_MAX], glob[SOURCE_PATH_MAX];
+    const char *prefix = "**";
+    if (!strncmp(match, "./", 2)) {
+        if (source_path_realpath(path, base, sizeof base) || source_path_dirname(base, base, sizeof base) ||
+            strpbrk(base, "*?[\\")) return false;
+        prefix = base;
+        match += 2;
+    }
+    if (!source_resolve_tilde_path(match, prefix, true, glob, sizeof glob)) return false;
+    size_t n = strlen(glob);
+    if (!n || source_has_complex_wildmatch(glob, n, fold)) return false;
+    if (glob[n - 1] == '/') {
+        if (n + 3 > sizeof glob) return false;
+        memcpy(glob + n, "**", 3);
+    }
+    if (fold) {
+        source_ascii_tolower_buf(glob, n);
+        source_copy_cstr(base, sizeof base, git_dir);
+        source_ascii_tolower_buf(base, strlen(base));
+        git_dir = base;
+    }
+    *active = source_gitignore_match_path(glob, git_dir, true, false, false);
+    return true;
+}
+
+static char *config_string(char *value) {
+    if (*value == '"') {
+        char *end = strchr(++value, '"');
+        if (!end) return NULL;
+        char tail = end[1 + strspn(end + 1, " \t")];
+        if (tail && tail != '#' && tail != ';') return NULL;
+        *end = 0;
+    } else {
+        value[strcspn(value, "#;")] = 0;
+        source_trim_ws_end(value);
+        if (strchr(value, '"')) return NULL;
+    }
+    return *value && !strchr(value, '\\') ? value : NULL;
+}
+
+static bool include_config(remote_config *cfg, const char *path, char *value, unsigned level) {
+    value = config_string(value);
+    if (level >= 8 || !value || (*value == '~' && value[1] != '/') || !strncmp(value, "%(", 2)) return false;
+    char base[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
+    return !source_path_dirname(path, base, sizeof base) &&
+           source_resolve_tilde_path(value, base, true, file, sizeof file) && config_file(cfg, file, NULL, level + 1);
+}
+
+static const char *included_keys(const char *section, const char *subsection) {
+    if (source_str_eq_ci(section, "credential")) return "helper\0username\0usehttppath\0";
+    if (subsection) return NULL;
+    if (source_str_eq_ci(section, "user")) return "name\0email\0signingkey\0";
+    if (source_str_eq_ci(section, "core")) return "editor\0pager\0quotepath\0";
+    if (source_str_eq_ci(section, "init")) return "defaultbranch\0";
+    if (source_str_eq_ci(section, "pull")) return "ff\0rebase\0";
+    if (source_str_eq_ci(section, "fetch")) return "prune\0";
+    return NULL;
+}
+
+static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *out, const char *path, unsigned level) {
+    bool include = false, active = true;
+    const char *keys = NULL;
     char *section = "", *subsection = NULL, *rest = data;
     const char *keep = raw;
     while (rest && *rest) {
@@ -272,16 +341,34 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
                 if (!quote || quote[1]) return false;
                 *quote = 0;
             }
-            if (source_word_index_ci(section, "include\0includeif\0url\0http\0protocol\0submodule\0") >= 0 ||
+            include = source_str_eq_ci(section, "includeif");
+            active = true;
+            if (include) {
+                if (!out && !gitdir_condition(subsection, path, cfg->git_dir, &active)) return false;
+            } else if (source_str_eq_ci(section, "include")) {
+                if (subsection) return false;
+                include = true;
+            } else if (level) {
+                keys = included_keys(section, subsection);
+                if (!keys) return false;
+            } else if (source_word_index_ci(section, "url\0http\0protocol\0submodule\0") >= 0 ||
                 (!cfg->fetch_key && source_word_index_ci(section, "hook\0push\0") >= 0)) return false;
             continue;
         }
         char *value = strchr(p, '=');
+        if (!value && (include || source_str_eq_ci(section, "branch"))) return false;
         if (value) {
             *value++ = 0;
             source_trim_ws_end(p);
             value += strspn(value, " \t");
         } else value = "true";
+        if (include) {
+            cfg->has_include = true;
+            if (!source_str_eq_ci(p, "path") ||
+                (!out && active && !include_config(cfg, path, value, level))) return false;
+            continue;
+        }
+        if (level && (!keys || source_word_index_ci(p, keys) < 0)) return false;
         if (cfg->collect) {
             if (source_str_eq_ci(section, "remote") && subsection && source_str_eq_ci(p, "url")) {
                 if (!source_refs_is_valid_branch_name(subsection) ||
@@ -322,8 +409,12 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
                 size_t n = (size_t)(raw + (start_line - data) - keep);
                 if (fwrite(keep, 1, n, out) != n) return false;
                 keep = raw + (rest ? rest - data : (ptrdiff_t)strlen(raw));
-            } else if (k == 0) branch_remote = value;
-            else if (k == 1) merge_ref = value;
+            } else if (k >= 0) {
+                value = config_string(value);
+                if (!value || (k == 1 && !cfg->fetch_key && merge_ref)) return false;
+                if (k == 0) branch_remote = value;
+                else merge_ref = value;
+            }
         } else if (source_str_eq_ci(section, "extensions")) {
             if (source_str_eq_ci(p, "objectformat") && eq(value, "sha256")) cfg->format = SOURCE_HASH_SHA256;
             else if (!source_str_eq_ci(p, "refstorage") || !eq(value, "files")) return false;
@@ -341,14 +432,14 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
     return !out || fputs(keep, out) >= 0;
 }
 
-static bool config_file(remote_config *cfg, const char *path, FILE *out) {
+static bool config_file(remote_config *cfg, const char *path, FILE *out, unsigned level) {
     uint8_t *raw;
     size_t len;
     int rc = source_read_entire_file(path, &raw, &len);
     if (rc) return !out && rc == SOURCE_ERR_NOTFOUND;
     if (cfg->fetch_key) hash_text(cfg->fetch_key, (char *)raw);
     char *data = out ? source_strdup_n((char *)raw, len) : source_arena_strndup(cfg->storage, (char *)raw, len);
-    bool ok = data && strlen(data) == len && config_lines(cfg, data, (char *)raw, out);
+    bool ok = data && strlen(data) == len && config_lines(cfg, data, (char *)raw, out, path, level);
     if (out) free(data);
     free(raw);
     return ok;
@@ -360,18 +451,18 @@ static bool read_config(remote_config *cfg, const char *dir) {
     char buf[SOURCE_PATH_MAX];
     cfg->format = SOURCE_HASH_SHA1;
     if ((!nosys || !source_config_parse_bool(nosys, false)) &&
-        !config_file(cfg, system ? system : "/etc/gitconfig", NULL)) return false;
+        !config_file(cfg, system ? system : "/etc/gitconfig", NULL, 0)) return false;
     if (global) {
-        if (!config_file(cfg, global, NULL)) return false;
-    } else if ((source_xdg_git_path("config", buf, sizeof buf) && !config_file(cfg, buf, NULL)) ||
-               (home && (source_path_join(buf, sizeof buf, home, ".gitconfig") || !config_file(cfg, buf, NULL)))) return false;
-    return !source_path_join(buf, sizeof buf, dir, "config") && config_file(cfg, buf, NULL);
+        if (!config_file(cfg, global, NULL, 0)) return false;
+    } else if ((source_xdg_git_path("config", buf, sizeof buf) && !config_file(cfg, buf, NULL, 0)) ||
+               (home && (source_path_join(buf, sizeof buf, home, ".gitconfig") || !config_file(cfg, buf, NULL, 0)))) return false;
+    return !dir || (!source_path_join(buf, sizeof buf, dir, "config") && config_file(cfg, buf, NULL, 0));
 }
 
 bool source_push_prepare(source_push_remote *target) {
     source_repo *r = &target->repo;
     char path[SOURCE_PATH_MAX];
-    remote_config cfg = {.storage = &target->storage, .name = target->name};
+    remote_config cfg = {.storage = &target->storage, .name = target->name, .git_dir = r->git_dir};
     if (!read_config(&cfg, r->common_dir)) return false;
     target->alg = cfg.format;
     if (cfg.address) {
@@ -429,7 +520,7 @@ static bool rewrite(const char *dir, const stale_ref *drop, size_t n, const char
     bool ok = out && !lstat(lock.path, &st) && S_ISREG(st.st_mode) && !fchmod(fileno(out), st.st_mode & 0777);
     if (ok && branch) {
         remote_config cfg = {.branch = branch};
-        ok = config_file(&cfg, lock.path, out) && fputs(config, out) >= 0;
+        ok = config_file(&cfg, lock.path, out, 0) && fputs(config, out) >= 0;
     } else if (ok) ok = prune_tracking(out, lock.path, drop, n);
     if (ok && (fflush(out) || fsync(fileno(out)))) ok = false;
     if (out && fclose(out)) ok = false;
@@ -487,9 +578,9 @@ static bool configure(char *key) {
     hash_text(&ctx, repo.common_dir);
     char current[512] = {0};
     source_read_head_symref(repo.git_dir, current, sizeof current, NULL, 0);
-    remote_config cfg = {.storage = &arena, .fetch_key = &ctx, .name = remote, .branch = current};
+    remote_config cfg = {.storage = &arena, .fetch_key = &ctx, .name = remote, .branch = current, .git_dir = repo.git_dir};
     if (!remote) {
-        if (*current && !config_file(&cfg, str("%s/config", repo.common_dir), NULL)) return false;
+        if (*current && !config_file(&cfg, str("%s/config", repo.common_dir), NULL, 0)) return false;
         remote = branch_remote ? branch_remote : "origin";
         if (!source_refs_is_valid_branch_name(remote)) return false;
         cfg.name = remote;
@@ -1226,9 +1317,10 @@ int source_clone_fetch(source_clone *c) {
             }
             if (eq(p, "refs") ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) return SOURCE_ERR_FALLBACK;
         }
-        remote_config cfg = {.storage = &arena, .format = SOURCE_HASH_SHA1, .local_clone = true};
+        if (source_path_realpath(git, repo.git_dir, sizeof repo.git_dir)) return SOURCE_ERR_FALLBACK;
+        remote_config cfg = {.storage = &arena, .format = SOURCE_HASH_SHA1, .local_clone = true, .git_dir = repo.git_dir};
         if (!source_joined_stat(git, "config", &st, false) || !S_ISREG(st.st_mode) ||
-            !config_file(&cfg, str("%s/config", git), NULL)) return SOURCE_ERR_FALLBACK;
+            !config_file(&cfg, str("%s/config", git), NULL, 0)) return SOURCE_ERR_FALLBACK;
         c->odb = &odb;
         int rc = source_clone_local(c, git, repo.common_dir, cfg.format);
         updates = c->refs;
@@ -1334,7 +1426,7 @@ static int coordinate(const char *common) {
 static int fetch_all(void) {
     source_hash_ctx ctx;
     source_hash_init(&ctx, SOURCE_HASH_SHA256, false);
-    remote_config cfg = {.storage = &arena, .fetch_key = &ctx, .collect = true};
+    remote_config cfg = {.storage = &arena, .fetch_key = &ctx, .collect = true, .git_dir = repo.git_dir};
     if (!read_config(&cfg, repo.common_dir)) {
         free(cfg.names);
         return delegate();
@@ -1370,6 +1462,51 @@ static int fetch_all(void) {
     }
     free(cfg.names);
     return rc;
+}
+
+static bool clone_config(const char *dest, bool bare) {
+    if (!dest) {
+        const char *p = endpoint.path;
+        size_t n = source_path_trim_len(p);
+        if (n >= 4 && !memcmp(p + n - 4, ".git", 4)) n -= 4;
+        while (n && p[n - 1] == '/') n--;
+        size_t pos = n;
+        while (pos && p[pos - 1] != '/') pos--;
+        if (pos == n) return false;
+        dest = str("%.*s%s", (int)(n - pos), p + pos, bare ? ".git" : "");
+    }
+    char absolute[SOURCE_PATH_MAX];
+    if (!*dest || source_path_make_abs(dest, absolute, sizeof absolute)) return false;
+    source_canonicalize_path_best(absolute, repo.git_dir, sizeof repo.git_dir);
+    if (!bare && source_path_join(repo.git_dir, sizeof repo.git_dir, repo.git_dir, ".git")) return false;
+    remote_config cfg = {.storage = &arena, .git_dir = repo.git_dir};
+    return read_config(&cfg, NULL);
+}
+
+static int push_command(int argc, char **argv) {
+    char *name = NULL;
+    bool group = false;
+    for (int i = 1; i < argc; i++) {
+        char *arg = argv[i];
+        if (eq(arg, "--all") || eq(arg, "--tags")) group = true;
+        else if (*arg != '-' && !name) name = arg;
+        else if (source_word_index(arg, "--quiet\0-q\0--dry-run\0-n\0--force\0-f\0--atomic\0--porcelain\0") < 0)
+            return source_cmd_push(argc, argv, json);
+    }
+    char branch[512], ref[sizeof branch + 11];
+    remote_config cfg = {.storage = &arena, .git_dir = repo.git_dir, .branch = branch};
+    if (!(group && name) && !source_repo_env() && !source_repo_discover(NULL, &repo) &&
+        source_read_head_symref(repo.git_dir, branch, sizeof branch, ref, sizeof ref) &&
+        read_config(&cfg, repo.common_dir) && cfg.has_include && source_refs_is_valid_branch_name(branch_remote) &&
+        !strpbrk(branch_remote, "/\"#;") && (!name || eq(name, branch_remote)) && (group || eq(ref, merge_ref))) {
+        char **args = source_arena_alloc(&arena, ((size_t)argc + 2) * sizeof *args, _Alignof(char *));
+        if (!args) return SOURCE_ERR_FALLBACK;
+        memcpy(args, argv, (size_t)argc * sizeof *args);
+        if (!name) args[argc++] = branch_remote;
+        if (!group) args[argc++] = ref;
+        argv = args;
+    }
+    return source_cmd_push(argc, argv, json);
 }
 
 static int run(int argc, char **argv) {
@@ -1451,14 +1588,14 @@ static int run(int argc, char **argv) {
         else unsupported = true;
     }
     git_args[out] = NULL;
-    if (!cloning && (getenv("GIT_CONFIG") || !safe_config())) return delegate();
+    if (getenv("GIT_CONFIG") || !safe_config()) return delegate();
     if (pushing) {
-        int rc = source_cmd_push(out - 1, argv + 1, json);
+        int rc = push_command(out - 1, argv + 1);
         return rc == SOURCE_ERR_FALLBACK ? delegate() : rc;
     }
     signal(SIGPIPE, SIG_IGN);
     if (cloning) {
-        if (unsupported || !remote || !parse_endpoint(remote)) return delegate();
+        if (unsupported || !remote || !parse_endpoint(remote) || !clone_config(dest, c.bare)) return delegate();
         c.json = json;
         c.tracking = str("refs/remotes/%s/", c.origin);
         int rc = source_cmd_clone(&c, &endpoint, dest, repo.common_dir);

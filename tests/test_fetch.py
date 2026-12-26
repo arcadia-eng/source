@@ -132,6 +132,48 @@ def act_fetch(fmt):
     denied.unlink()
 
 
+def config_includes(client):
+    dot = (client / ".git").resolve()
+    global_config = client / ".gitconfig"
+    nested = client / "settings"
+    nested.mkdir()
+    included = nested / "included"
+    (nested / "entry").write_text('[include]\n path = "included"\n')
+    env = dict(os.environ, HOME=str(client.resolve()), PATH="", GIT_EXEC_PATH="")
+    del env["GIT_CONFIG_GLOBAL"]
+    args = [src, "-C", client, "fetch", "origin"]
+    with (dot / "config").open("a") as config:
+        config.write(f'[includeIf "gitdir:{dot}"]\n path = act-hooks/config\n')
+    global_config.write_text('[include]\n path = missing\n[credential "https://github.com"]\n helper = store\n'
+                             '[init]\n defaultBranch = main\n[pull]\n rebase = true\n')
+    subprocess.check_call(args, env=env, timeout=20)
+    global_config.write_text("[include]\n path = ~/settings/entry\n")
+    included.write_text("[user]\n name = Test\n[fetch]\n prune = true\n")
+    stale = "refs/remotes/origin/obsolete"
+    git(client, "update-ref", stale, "HEAD")
+    subprocess.check_call(args, env=env, timeout=20)
+    assert not git(client, "for-each-ref", stale)
+
+    def delegated():
+        p = subprocess.run(args, env=dict(env, PATH=tmp), timeout=20)
+        assert p.returncode == 99 and denied.read_text().endswith("git fetch\n"), p
+        denied.unlink()
+
+    for setting in ('[url "file:///wrong/"]\n insteadOf = http://', '[http]\n sslVerify = false',
+                    '[hook "check"]\n event = pre-push', '[core]\n hooksPath = hooks', '[include]\n path = entry'):
+        included.write_text(setting + "\n")
+        delegated()
+    included.write_text("[http]\n sslVerify = false\n")
+    global_config.write_text(f'[includeIf "gitdir:{dot}-other"]\n path = settings/included\n')
+    subprocess.check_call(args, env=env, timeout=20)
+    for condition in (f"gitdir:{dot}", f"gitdir/i:{str(dot).upper()}", "gitdir:~/", "gitdir:./.git"):
+        global_config.write_text(f'[includeIf "{condition}"]\n path = settings/included\n')
+        delegated()
+    for condition in ("onbranch:main", "hasconfig:remote.*.url:*"):
+        global_config.write_text(f'[includeIf "{condition}"]\n path = missing\n')
+        delegated()
+
+
 def remote_sync(fmt):
     client = Path(tmp, "sync-" + fmt)
     git(tmp, "clone", "-q", source, client)
@@ -146,6 +188,8 @@ def remote_sync(fmt):
                            timeout=20, capture_output=True)
         assert p.returncode == status, (fmt, args, p)
 
+    if fmt == "sha1":
+        config_includes(client)
     git(client, "update-ref", prefix + "packed", tip)
     git(client, "tag", "-am", "local", "local")
     git(client, "pack-refs", "--all")

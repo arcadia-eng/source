@@ -18,6 +18,23 @@ def config(repo):
 
 
 def local_clones(source, fmt):
+    if fmt == "sha1":
+        dest = root / "conditional"
+        config_file = root / "global"
+        settings = root / "local-settings"
+        settings.write_text('[url "file:///wrong/"]\n insteadOf = file:///\n')
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=str(config_file), PATH=str(guard))
+        args = [src, "clone", source, dest]
+        for section in ("include", f'includeIf "gitdir:{dest}/.git"', 'includeIf "onbranch:main"'):
+            config_file.write_text(f'[{section}]\n path = local-settings\n')
+            p = subprocess.run(args, env=env, timeout=20)
+            assert p.returncode == 91 and not dest.exists(), p
+            denied.unlink()
+        settings.write_text('[user]\n email = test@example.org\n')
+        config_file.write_text(f'[include]\n path = missing\n path = local-settings\n'
+                               f'[includeIf "gitdir:{dest}-other/"]\n path = global\n')
+        subprocess.check_call(args, env=dict(env, PATH=""), timeout=20)
+        assert git(dest, "rev-parse", "HEAD") == git(source, "rev-parse", "HEAD")
     empty = root / f"empty-{fmt}"
     git(root, "init", "-q", "--bare", "-b", "trunk", "--object-format=" + fmt, empty)
     git(source, "repack", "-ad")
