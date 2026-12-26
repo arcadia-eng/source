@@ -535,6 +535,7 @@ assert_refused "8e: snapshot symlink exfil" "$SRC_BIN" -C "$REPO8E" attic restor
 [ ! -e "$WT8E_RES" ] || fail "8e: snapshot symlink exfil left destination behind"
 
 python3 -B "$(dirname "$0")/test_fetch.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_ls_remote.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_clone.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_push.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_push_edges.py" "$SRC_BIN"

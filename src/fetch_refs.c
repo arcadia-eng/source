@@ -5,7 +5,7 @@
 #endif
 
 #include "fetch_refs.h"
-#include "config.h"
+#include "hash.h"
 #include "util.h"
 
 #include <errno.h>
@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 extern bool source_fetch_append;
+const char *source_fetch_user[2];
 extern const char *source_clone_filter;
 bool source_net_ref(const char *name);
 bool source_fetch_is_shallow(const source_oid *oid);
@@ -256,17 +257,13 @@ int source_fetch_verify_connectivity(source_odb *odb, const source_fetch_ref_upd
     return rc;
 }
 
-static int log_message(const source_repo *repo, const char *remote, source_buf *msg) {
-    source_config cfg;
-    source_config_extra extra;
+static int log_message(const char *remote, source_buf *msg) {
     const char *name = source_getenv_nonempty("GIT_COMMITTER_NAME");
     const char *email = source_getenv_nonempty("GIT_COMMITTER_EMAIL");
-    if (!name || !email) {
-        source_config_load(repo->git_dir, repo->common_dir, NULL, NULL, &cfg, &extra);
-        if (!name) name = extra.user_name;
-        if (!email) email = extra.user_email[0] ? extra.user_email : source_getenv_nonempty("EMAIL");
-    }
-    if (!*name || strpbrk(name, "<>\r\n\t")) name = "source";
+    if (!name) name = source_fetch_user[0];
+    if (!email) email = source_fetch_user[1];
+    if (!email) email = source_getenv_nonempty("EMAIL");
+    if (!name || strpbrk(name, "<>\r\n\t")) name = "source";
     if (!email || strpbrk(email, "<>\r\n\t")) email = "source@localhost";
     return source_buf_appendf(msg, "%s <%s> %lld +0000\tfetch %s\n", name, email, (long long)time(NULL), remote);
 }
@@ -382,7 +379,7 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
         if (!ref->update) continue;
         if (!matches(dir, ref->update, ref->lock.path, alg)) rc = SOURCE_ERR_EXISTS;
         else rc = open_log(ref, dir, log_all_ref_updates);
-        if (!rc && ref->log_fd >= 0 && !msg.len) rc = log_message(repo, remote, &msg);
+        if (!rc && ref->log_fd >= 0 && !msg.len) rc = log_message(remote, &msg);
     }
     if (!rc && !source_fetch_publish_shallow()) rc = SOURCE_ERR_IO;
     for (pending_ref *ref = locks; ref < end; ref++) {

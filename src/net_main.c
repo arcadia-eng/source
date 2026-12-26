@@ -13,6 +13,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <poll.h>
 #include <signal.h>
@@ -79,8 +80,10 @@ static const char *mapping, *pattern, *tracking_map;
 static bool force, map_force, tag_pattern, prune_tags, prune;
 static enum { DEFAULT, ENABLE, DISABLE } prune_option;
 bool source_fetch_append;
+extern const char *source_fetch_user[2];
 const char *source_clone_filter;
-static char **git_args;
+static char **git_args, **patterns;
+static bool list_heads, list_tags, refs_only, symref, exit_code;
 static enum { FOLLOW_TAGS, NO_TAGS, ALL_TAGS } tag_mode;
 bool source_hooks_disabled;
 static bool empty_refmap, no_write, json, quiet, log_refs, unshallow, supports_shallow;
@@ -250,6 +253,12 @@ static bool shell_entry(const char *entry) {
     return !strncmp(entry, "PWD=", 4) || !strncmp(entry, "OLDPWD=", 7) || !strncmp(entry, "_=", 2);
 }
 
+typedef struct url_rule {
+    struct url_rule *next;
+    const char *prefix, *base;
+} url_rule;
+
+static url_rule *rules;
 static char *branch_remote, *spec;
 static bool custom_ssh;
 
@@ -439,9 +448,12 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             }
             active = true;
             if (section == INCLUDE_IF) {
-                if (!out && !gitdir_condition(subsection, path, cfg->git_dir, &active)) return false;
+                if (patterns && !*cfg->git_dir) active = false;
+                else if (!out && !gitdir_condition(subsection, path, cfg->git_dir, &active)) return false;
             } else if (section == INCLUDE) {
                 if (subsection) return false;
+            } else if (patterns) {
+                if (section > URL) return false;
             } else if (level) {
                 keys = included_keys(section, subsection);
                 if (!keys) return false;
@@ -461,7 +473,17 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
                 (!out && active && !include_config(cfg, path, value, level))) return false;
             continue;
         }
-        if (level && (!keys || source_word_index_ci(p, keys) < 0)) return false;
+        if (patterns && section == URL) {
+            if (source_str_eq_ci(p, "insteadof")) {
+                url_rule *rule = source_arena_alloc(&arena, sizeof(*rule), _Alignof(url_rule));
+                value = config_string(value);
+                if (!rule || !subsection || !value) return false;
+                *rule = (url_rule){rules, value, subsection};
+                rules = rule;
+            }
+            continue;
+        }
+        if (level && !patterns && (!keys || source_word_index_ci(p, keys) < 0)) return false;
         if (cfg->collect) {
             if (section == REMOTE && subsection && source_str_eq_ci(p, "url")) {
                 if (!source_refs_is_valid_branch_name(subsection) ||
@@ -471,11 +493,12 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             continue;
         }
         if (cfg->local_clone && section != EXTENSIONS) {
-            if (section == UPLOADPACK || section == TRANSFER || source_str_eq_ci(p, "promisor") ||
+            if (((section == UPLOADPACK || section == TRANSFER) && (!patterns || source_str_eq_ci(p, "hiderefs"))) ||
+                source_str_eq_ci(p, "promisor") ||
                 (source_str_eq_ci(p, "repositoryformatversion") && !eq(value, "0") && !eq(value, "1"))) return false;
             continue;
         }
-        if (!cfg->fetch_key && !cfg->local_clone) {
+        if (!cfg->fetch_key && !cfg->local_clone && !patterns) {
             if (section == CORE && !source_push_core(p, value)) return false;
             int k = source_word_index_ci(p, "refstorage\0worktreeconfig\0pushurl\0receivepack\0mirror\0"
                                             "push\0pushdefault\0pushremote\0sshcommand\0");
@@ -486,8 +509,13 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             }
         }
         if (section == REMOTE && eq(subsection, cfg->name)) {
-            if (strpbrk(value, "\\\"#;")) return false;
-            int k = source_word_index_ci(p, "url\0fetch\0prune\0tagopt\0pushurl\0");
+            int k = source_word_index_ci(p, "url\0fetch\0prune\0tagopt\0pushurl\0uploadpack\0serveroption\0");
+            if (patterns) {
+                if (k >= 5) return false;
+                if (k || cfg->address) continue;
+                value = config_string(value);
+                if (!value) return false;
+            } else if (strpbrk(value, "\\\"#;")) return false;
             if (!k) {
                 if (cfg->address || !*value) return false;
                 cfg->address = value;
@@ -506,6 +534,7 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             } else if (k != 4) return false;
         } else if (section == BRANCH && eq(subsection, cfg->branch)) {
             int k = source_word_index_ci(p, "remote\0merge\0");
+            if (patterns && k == 1) continue;
             if (out && k >= 0) {
                 size_t n = (size_t)(raw + (start_line - data) - keep);
                 if (fwrite(keep, 1, n, out) != n) return false;
@@ -520,8 +549,17 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             int k = source_word_index_ci(p, "objectformat\0refstorage\0");
             if (!k && eq(value, "sha256")) cfg->format = SOURCE_HASH_SHA256;
             else if (k != 1 || !eq(value, "files")) return false;
+        } else if (patterns) {
+            if (section == CORE && source_str_eq_ci(p, "sshcommand")) custom_ssh = true;
         } else if (!cfg->fetch_key) continue;
-        else if (section == FETCH) {
+        else if (section == USER && !subsection) {
+            int k = source_word_index_ci(p, "name\0email\0");
+            if (k >= 0) {
+                value = config_string(value);
+                if (!value || strlen(value) >= 256) return false;
+                source_fetch_user[k] = value;
+            }
+        } else if (section == FETCH) {
             int flag = source_parse_git_bool(value, false);
             if (source_str_eq_ci(p, "prune") && flag >= 0) cfg->global_prune = flag ? ENABLE : DISABLE;
             else if (flag) return false;
@@ -706,6 +744,27 @@ static const char *wildcard_prefix(char *dst) {
     return dst;
 }
 
+static bool resolve_remote(remote_config *cfg, const char *dir) {
+    static char current[512];
+    if (dir && (!patterns || !remote)) source_read_head_symref(repo.git_dir, current, sizeof current, NULL, 0);
+    cfg->branch = current;
+    if (!remote) {
+        if (*current && !(patterns ? read_config(cfg, dir) : config_file(cfg, str("%s/config", dir), NULL, 0))) return false;
+        remote = branch_remote ? branch_remote : "origin";
+        if (!patterns && !source_refs_is_valid_branch_name(remote)) return false;
+        cfg->name = remote;
+    }
+    if (cfg->fetch_key) hash_text(cfg->fetch_key, remote);
+    if (!read_config(cfg, dir)) return false;
+    url = cfg->address;
+    return true;
+}
+
+static bool remote_endpoint(void) {
+    return parse_endpoint(url) && (endpoint.scheme != SOURCE_NET_SSH ||
+           (!custom_ssh && !source_env_any("GIT_SSH\0GIT_SSH_COMMAND\0GIT_SSH_VARIANT\0")));
+}
+
 static bool configure(char *key) {
     if (source_env_any("GIT_OBJECT_DIRECTORY\0"
                        "GIT_ALLOW_PROTOCOL\0GIT_PROTOCOL_FROM_USER\0GIT_SHALLOW_FILE\0") ||
@@ -714,19 +773,9 @@ static bool configure(char *key) {
     source_hash_ctx ctx;
     hash_environment(&ctx);
     hash_text(&ctx, repo.common_dir);
-    char current[512] = {0};
-    source_read_head_symref(repo.git_dir, current, sizeof current, NULL, 0);
-    remote_config cfg = {.storage = &arena, .fetch_key = &ctx, .name = remote, .branch = current, .git_dir = repo.git_dir};
-    if (!remote) {
-        if (*current && !config_file(&cfg, str("%s/config", repo.common_dir), NULL, 0)) return false;
-        remote = branch_remote ? branch_remote : "origin";
-        if (!source_refs_is_valid_branch_name(remote)) return false;
-        cfg.name = remote;
-    }
-    hash_text(&ctx, remote);
-    if (!read_config(&cfg, repo.common_dir)) return false;
+    remote_config cfg = {.storage = &arena, .fetch_key = &ctx, .name = remote, .git_dir = repo.git_dir};
+    if (!resolve_remote(&cfg, repo.common_dir)) return false;
     alg = cfg.format;
-    url = cfg.address;
     if (!eq(branch_remote, remote)) merge_ref = NULL;
     prune = prune_option == ENABLE || (prune_option == DEFAULT &&
             (cfg.remote_prune ? cfg.remote_prune : cfg.global_prune) == ENABLE);
@@ -757,10 +806,7 @@ static bool configure(char *key) {
         mapping = pattern;
         spec = NULL;
     }
-    if (!parse_endpoint(url)) return false;
-    if (endpoint.scheme == SOURCE_NET_SSH && (custom_ssh || source_env_any("GIT_SSH\0GIT_SSH_COMMAND\0GIT_SSH_VARIANT\0")))
-        return false;
-    return hash_end(&ctx, key);
+    return remote_endpoint() && hash_end(&ctx, key);
 }
 
 enum { TIMEOUT = 60000 };
@@ -981,9 +1027,13 @@ static int packet(bool binary) {
 }
 
 static bool format_advertised;
-static int capabilities(bool cloning) {
+static int advertisement(void) {
     int n = packet(true);
     if (n == 30 && !memcmp(line, "# service=git-upload-pack\n", 26) && !packet(false)) n = packet(true);
+    return n;
+}
+
+static int capabilities(int n, bool cloning) {
     if (n < 0) return ERROR;
     if (n != 14 || memcmp(line, "version 2\n", 10)) return DELEGATE;
     bool refs = false, fetch = false, filter = false, match = alg == SOURCE_HASH_SHA1;
@@ -1008,7 +1058,7 @@ static int capabilities(bool cloning) {
     if (n || !response_end()) return ERROR;
     if ((depth || shallow.len) && !supports_shallow) return DELEGATE;
     if (source_clone_filter && !filter) return DELEGATE;
-    return refs && fetch && match ? UNCHANGED : DELEGATE;
+    return refs && (fetch || patterns) && match ? UNCHANGED : DELEGATE;
 }
 
 static void emit(const char *prefix, const char *value) {
@@ -1025,8 +1075,68 @@ static void command(const char *name) {
 
 static bool send_command(void) {
     if (source_buf_append_str(&request, "0000")) return false;
+    if (reader.body.data) return source_receive_request(&reader, &request, TIMEOUT);
     if (reader.conn) return !source_net_stream_write(reader.conn, request.data, request.len, TIMEOUT);
     return !frame(&reader.peer, (uint8_t *)request.data, request.len);
+}
+
+static char *split_ref(int n, bool v2, char **attr) {
+    char *name = strchr(line, ' ');
+    if (!name) return NULL;
+    *name++ = 0;
+    char *p = v2 ? strchr(name, ' ') : memchr(name, 0, (size_t)(line + n - 4 - name));
+    if (p) *p++ = 0;
+    *attr = p;
+    if (!v2) source_trim_ws_end(name);
+    return name;
+}
+
+static bool matches(const char *name) {
+    if ((list_heads || list_tags) && !(list_heads && source_net_branch_ref(name)) &&
+        !(list_tags && source_net_tag_ref(name))) return false;
+    if (refs_only && (!source_net_ref(name) || strstr(name, "^{}"))) return false;
+    for (char **p = patterns; *p; p++) {
+        const char *part = name;
+        do {
+            if (!fnmatch(*p, part, 0)) return true;
+            part = strchr(part, '/');
+            if (!part) break;
+            part++;
+        } while (*part);
+    }
+    return !*patterns;
+}
+
+static void print_ref(const char *name, const char *hex, const char *target) {
+    if (!matches(name)) return;
+    if (symref && target) printf("ref: %s\t%s\n", target, name);
+    printf("%s\t%s\n", hex, name);
+    count++;
+}
+
+static bool print_remote_refs(int n, bool v2) {
+    if (!v2 && n == 14 && eq(line, "version 1\n")) n = packet(true);
+    for (; n > 4; n = packet(false)) {
+        char *attr, *name = split_ref(n, v2, &attr);
+        if (!name) return false;
+        if (eq(line, "shallow")) continue;
+        if (!v2) alg = strlen(line) == 64 ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
+        if (source_oid_from_hex(line, strlen(line), alg, NULL)) return false;
+        if (eq(name, "capabilities^{}")) continue;
+        const char *target = NULL, *peel = NULL;
+        while (attr) {
+            char *field = strsep(&attr, " \n");
+            if (!strncmp(field, "peeled:", 7)) peel = field + 7;
+            if (!strncmp(field, "symref-target:", 14)) target = field + 14;
+            if (!strncmp(field, "symref=HEAD:", 12)) target = field + 12;
+        }
+        print_ref(name, line, target);
+        if (peel && !refs_only) {
+            if (source_oid_from_hex(peel, strlen(peel), alg, NULL)) return false;
+            print_ref(str("%s^{}", name), peel, NULL);
+        }
+    }
+    return !n && response_end();
 }
 
 static bool listed(const advertised *ref, bool store_tag, const char *destination) {
@@ -1067,12 +1177,17 @@ static bool list_tracking(advertised *ref, const char *prefix, const char *exist
 static bool list_refs(source_clone *c) {
     command("ls-refs");
     bool single = c && c->single && c->branch;
+    if (patterns || (c && !single)) emit("symrefs", "");
     if (c && !single) {
-        emit("symrefs", "");
         emit("unborn", "");
         emit("ref-prefix ", "HEAD");
     }
     emit("peel", "");
+    if (patterns) {
+        if (list_heads) emit("ref-prefix ", "refs/heads/");
+        if (list_tags) emit("ref-prefix ", "refs/tags/");
+        return send_command() && print_remote_refs(packet(false), true);
+    }
     bool follow = tag_mode == ALL_TAGS || (mapping && !nwanted && tag_mode == FOLLOW_TAGS);
     if (follow) emit("ref-prefix ", "refs/tags/");
     bool bare_head = !c && !mapping && !nwanted;
@@ -1085,11 +1200,8 @@ static bool list_refs(source_clone *c) {
     advertised **tail = &tags, *heads = NULL, **last = &heads;
     int n;
     while ((n = packet(false)) > 4) {
-        char *name = strchr(line, ' ');
+        char *attr, *name = split_ref(n, true, &attr);
         if (!name) return false;
-        *name++ = 0;
-        char *attr = strchr(name, ' ');
-        if (attr) *attr++ = 0;
         if (c && eq(name, "HEAD") && attr) {
             attr[strcspn(attr, " ")] = 0;
             const char *target = source_strip_key_prefix(attr, "symref-target:refs/heads/");
@@ -1158,6 +1270,168 @@ static bool list_refs(source_clone *c) {
         return false;
     }
     return true;
+}
+
+typedef struct {
+    const char *name, *target;
+    source_oid oid;
+    bool packed;
+} local_ref;
+
+typedef struct {
+    local_ref *refs;
+    size_t len, cap;
+} local_list;
+
+static bool collect_ref(void *ctx, const char *name, const source_oid *packed) {
+    local_list *list = ctx;
+    if (!source_vec_grow((void **)&list->refs, &list->cap, list->len + 1, sizeof(local_ref), 16)) return false;
+    local_ref *r = list->refs + list->len;
+    *r = (local_ref){.name = str("%s", name), .packed = packed != NULL};
+    if (packed) r->oid = *packed;
+    else {
+        char target[SOURCE_PATH_MAX];
+        int rc;
+        if (eq(name, "HEAD")) {
+            rc = source_refs_read_head(repo.git_dir, repo.common_dir, alg, &r->oid, target, sizeof target);
+            if (rc == SOURCE_ERR_NOTFOUND) return true;
+        } else {
+            rc = source_refs_resolve_ref(repo.git_dir, repo.common_dir, alg, name, &r->oid);
+            if (!symref || !source_read_symref_joined(repo.common_dir, name, target, sizeof target)) *target = 0;
+        }
+        if (rc) return false;
+        if (*target) r->target = str("%s", target);
+    }
+    list->len++;
+    return true;
+}
+
+static int local_order(const void *a, const void *b) {
+    const local_ref *x = a, *y = b;
+    int order = strcmp(x->name, y->name);
+    return order ? order : x->packed - y->packed;
+}
+
+static bool peel_local(source_oid *oid) {
+    if (!*odb.objects_dir && source_odb_open(&odb, repo.common_dir, alg)) return false;
+    for (unsigned i = 0; i < 32; i++) {
+        source_obj_type type;
+        if (source_odb_read_header(&odb, oid, &type)) return false;
+        if (type != SOURCE_OBJ_TAG) return i != 0;
+        uint8_t *raw;
+        size_t len;
+        if (source_odb_read(&odb, oid, &type, &raw, &len)) return false;
+        const uint8_t *p = raw;
+        bool ok = source_refs_take_oid(&odb, &p, &len, "object ", oid);
+        free(raw);
+        if (!ok) return false;
+    }
+    return false;
+}
+
+static bool local_listing(void) {
+    char path[SOURCE_PATH_MAX];
+    struct stat st;
+    if (source_path_realpath(endpoint.path, path, sizeof path) || source_repo_discover(path, &repo) ||
+        !eq(path, repo.is_bare ? repo.git_dir : repo.top_level) || !eq(repo.git_dir, repo.common_dir) ||
+        stat(repo.git_dir, &st) || st.st_uid != geteuid() ||
+        !source_joined_stat(repo.git_dir, "objects", &st, false) || !S_ISDIR(st.st_mode) ||
+        !source_joined_stat(repo.git_dir, "refs", &st, false) || !S_ISDIR(st.st_mode) ||
+        source_joined_stat(repo.git_dir, "reftable", NULL, false)) return false;
+    remote_config cfg = {.storage = &arena, .local_clone = true, .git_dir = repo.git_dir};
+    if (!read_config(&cfg, repo.common_dir)) return false;
+    alg = cfg.format;
+    local_list list = {0};
+    bool ok = collect_ref(&list, "HEAD", NULL) && source_visit_refs(&repo, alg, "refs/", collect_ref, &list);
+    if (ok && list.len) {
+        qsort(list.refs, list.len, sizeof(local_ref), local_order);
+        for (size_t i = 0; i < list.len; i++) {
+            local_ref *r = list.refs + i;
+            if (i && eq(r->name, r[-1].name)) continue;
+            char hex[65];
+            source_oid_to_hex(&r->oid, hex);
+            print_ref(r->name, hex, r->target);
+            if (refs_only) continue;
+            const char *peeled = str("%s^{}", r->name);
+            if (matches(peeled) && peel_local(&r->oid)) {
+                source_oid_to_hex(&r->oid, hex);
+                print_ref(peeled, hex, NULL);
+            }
+        }
+    }
+    free(list.refs);
+    return ok;
+}
+
+static int ls_remote(char **args) {
+    while (*args && **args == '-') {
+        int k = source_word_index(*args++, "--\0--heads\0-h\0--tags\0-t\0--refs\0--symref\0--exit-code\0-q\0--quiet\0");
+        if (k < 0) return delegate();
+        if (!k) break;
+        if (k <= 2) list_heads = true;
+        else if (k <= 4) list_tags = true;
+        else if (k == 5) refs_only = true;
+        else if (k == 6) symref = true;
+        else if (k == 7) exit_code = true;
+        else quiet = true;
+    }
+    bool implicit = !*args;
+    if (!implicit) remote = *args++;
+    patterns = args;
+    if (source_repo_env() || source_env_any("GIT_ALLOW_PROTOCOL\0GIT_PROTOCOL_FROM_USER\0GIT_NAMESPACE\0")) return delegate();
+    int rc = source_repo_discover(NULL, &repo);
+    if (rc && rc != SOURCE_ERR_NOTFOUND) return delegate();
+    remote_config cfg = {.storage = &arena, .name = remote, .git_dir = rc ? "" : repo.git_dir};
+    if (!resolve_remote(&cfg, rc ? NULL : repo.common_dir) || (implicit && !url)) return delegate();
+    if (!url) url = remote;
+    size_t best = 0;
+    const char *base = NULL;
+    for (url_rule *r = rules; r; r = r->next) {
+        size_t len = strlen(r->prefix);
+        if (len >= best && !strncmp(url, r->prefix, len)) {
+            best = len;
+            base = r->base;
+        }
+    }
+    if (base) url = str("%s%s", base, url + best);
+    if (!remote_endpoint()) return delegate();
+    if (endpoint.scheme == SOURCE_NET_LOCAL) {
+        if (endpoint.path != url && strchr(endpoint.path, '%')) {
+            char *path = str("%s", endpoint.path), *dst = path;
+            for (const char *p = path; *p; p++) {
+                if (*p == '%' && p[1] && p[2]) {
+                    char pair[3] = {p[1], p[2]};
+                    if (strspn(pair, "0123456789abcdefABCDEF") == 2) {
+                        *dst++ = (char)strtol(pair, NULL, 16);
+                        p += 2;
+                        continue;
+                    }
+                }
+                *dst++ = *p;
+            }
+            *dst = 0;
+            endpoint.path = path;
+        }
+        if (local_listing()) goto done;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    bool http = endpoint.scheme <= SOURCE_NET_HTTPS;
+    if (source_net_connect(&reader.conn, &endpoint, NULL, TIMEOUT) ||
+        (http && !source_receive_request(&reader, NULL, TIMEOUT))) return 128;
+    alg = SOURCE_HASH_SHA1;
+    int n = advertisement();
+    if (n < 0 && endpoint.scheme == SOURCE_NET_LOCAL) {
+        fputs("fatal: Could not read from remote repository.\n\nPlease make sure you have the correct access rights\n"
+              "and the repository exists.\n", stderr);
+        return 128;
+    }
+    bool v2 = n == 14 && eq(line, "version 2\n");
+    if (v2) {
+        if (capabilities(n, true) != UNCHANGED || !list_refs(NULL)) return 128;
+    } else if (!print_remote_refs(n, false)) return 128;
+done:
+    if (implicit && !quiet) fprintf(stderr, "From %s\n", url);
+    return exit_code && !count ? 2 : 0;
 }
 
 static void emit_oid(const char *prefix, const source_oid *oid) {
@@ -1412,7 +1686,7 @@ static bool finish_prune(prune_plan *plan, bool ok) {
 
 static int transfer_refs(Result *r, const char *key, source_clone *c) {
     if (!read_shallow() || !connect_remote(key)) return 1;
-    r->outcome = capabilities(c != NULL);
+    r->outcome = capabilities(advertisement(), c != NULL);
     if (r->outcome == DELEGATE) return 0;
     if (r->outcome == ERROR || (c && source_odb_open(&odb, repo.common_dir, alg)) || !list_refs(c)) return 1;
     size_t branches = count;
@@ -1664,11 +1938,12 @@ static int push_command(int argc, char **argv) {
 
 static int run(int argc, char **argv) {
     start = now();
-    int cmd = source_word_index(argv[1], "clone\0push\0fetch\0");
+    int cmd = source_word_index(argv[1], "clone\0push\0fetch\0ls-remote\0");
     if (cmd < 0) return 129;
     bool cloning = !cmd, pushing = cmd == 1;
     git_args = argv;
     argv[0] = "git";
+    if (cmd == 3) return getenv("GIT_CONFIG") || !safe_config() ? delegate() : ls_remote(argv + 2);
     int out = 2;
     source_clone c = {.origin = "origin"};
     const char *dest = NULL;
@@ -1866,6 +2141,7 @@ int main(int argc, char **argv) {
     if (odb.objects_dir[0]) source_odb_close(&odb);
     source_buf_free(&request);
     source_buf_free(&result);
+    source_buf_free(&reader.body);
     free(wanted);
     free(updates);
     free(shallow.ids);
