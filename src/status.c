@@ -36,13 +36,21 @@
 static source_repo repo;
 static source_config cfg;
 static source_index idx;
+static source_index_entry absent;
+static source_oid head_oid;
+static char branch[SOURCE_PATH_MAX];
+static bool upstream, copies, quote_path, detect_renames, raw_paths;
 static char root[SOURCE_PATH_MAX];
+
+enum { UNTRACKED_NO = 1, UNTRACKED_ALL, UNTRACKED_NORMAL, V2, BRANCH = 8, NUL = 16, NO_RENAMES = 32 };
 
 typedef struct Path Path;
 struct Path {
     Path *next, *modified, **link, *recheck;
     const source_index_entry *entry;
+    source_index_entry *before;
     size_t slot;
+    unsigned work_mode;
     unsigned refreshed;
     unsigned children;
     char x, y;
@@ -225,7 +233,11 @@ static SOURCE_COLD bool remember_origin(const char *origin, const char *key, con
 
 static SOURCE_COLD bool parse_config(source_buf *list) {
     source_config_init(&cfg);
-    untracked = 'm';
+    untracked = UNTRACKED_NORMAL;
+    quote_path = true;
+    upstream = copies = false;
+    char merge_key[SOURCE_PATH_MAX + 16];
+    snprintf(merge_key, sizeof(merge_key), "branch.%s.merge", branch);
     default_order = true;
     const char *excludes = NULL;
     bool attributes = false;
@@ -251,6 +263,11 @@ static SOURCE_COLD bool parse_config(source_buf *list) {
             if (!strncmp(key, "filter.", 7) && value && *value &&
                 source_word_index(strrchr(key, '.') + 1, "clean\0smudge\0process\0") >= 0)
                 return false;
+            if (!strcmp(key, merge_key))
+                upstream = true;
+            if ((!strcmp(key, "diff.renames") || !strcmp(key, "status.renames")) && value &&
+                source_word_index_ci(value, "copy\0copies\0") >= 0)
+                copies = true;
             if (!strncmp(key, "diff.", 5))
                 native_diff = false;
             break;
@@ -266,12 +283,12 @@ static SOURCE_COLD bool parse_config(source_buf *list) {
         }
         case 9:
             if (value && !strcmp(value, "all"))
-                untracked = 'a';
+                untracked = UNTRACKED_ALL;
             else if (value && !strcmp(value, "normal"))
-                untracked = 'm';
+                untracked = UNTRACKED_NORMAL;
             else {
                 int show = source_parse_git_bool(value, false);
-                untracked = show < 0 ? 0 : show ? 'm' : 'n';
+                untracked = show < 0 ? 0 : show ? UNTRACKED_NORMAL : UNTRACKED_NO;
             }
             break;
         case 10: default_order = native_diff = false; break;
@@ -287,7 +304,7 @@ static SOURCE_COLD bool parse_config(source_buf *list) {
             break;
         case 15: native_diff = false; break;
         case 16: native_diff &= value && source_str_eq_ci(value, "auto"); break;
-        case 17: native_diff &= source_config_parse_bool(value, false); break;
+        case 17: quote_path = source_config_parse_bool(value, false); native_diff &= quote_path; break;
         case 18: cfg.symlinks = source_config_parse_bool(value, true); break;
         default: return false;
         }
@@ -316,8 +333,8 @@ static SOURCE_COLD bool metadata(void) {
         !remember_files(root, ".git\0.gitignore\0") || (home && !remember(home, ".gitconfig")) ||
         (source_joined_stat(common, "reftable", &st, true) && S_ISDIR(st.st_mode)))
         return false;
-    if (source_read_symref_joined(git, "HEAD", ref, sizeof(ref)) &&
-        !strncmp(ref, "refs/heads/", 11) && ref[11] && !remember(common, ref))
+    if (source_read_head_symref(git, branch, sizeof(branch), ref, sizeof(ref)) ?
+        !remember(common, ref) : *ref != 0)
         return false;
     static const char *const names[] = {"ignore", "attributes", "config"};
     for (size_t i = 0; i < 3; i++)
@@ -327,7 +344,11 @@ static SOURCE_COLD bool metadata(void) {
     return true;
 }
 
-static char worktree_status(const source_index_entry *e, const struct stat *st) {
+static char worktree_status(Path *p, const struct stat *st) {
+    const source_index_entry *e = p->entry;
+    p->work_mode = S_ISLNK(st->st_mode) ? 0120000 :
+                   (!cfg.file_mode && S_ISREG(e->mode)) || (!cfg.symlinks && S_ISLNK(e->mode)) ? e->mode :
+                   st->st_mode & 0100 ? 0100755 : 0100644;
     if (source_index_entry_is_certifiable(e, &idx.index_mtime) &&
         source_index_entry_matches_stat(e, st, true, true))
         return ' ';
@@ -387,12 +408,17 @@ static bool directory_matches(const Path *p) {
 }
 
 static bool read_head(source_diff *diff) {
-    source_oid head, tree;
+    source_oid tree;
     source_odb odb;
-    if (source_refs_read_head(repo.git_dir, repo.common_dir, cfg.hash_alg, &head, NULL, 0) ||
-        source_odb_prepare(&odb, repo.common_dir, cfg.hash_alg))
+    int rc = source_refs_read_head(repo.git_dir, repo.common_dir, cfg.hash_alg, &head_oid, NULL, 0);
+    if (rc == SOURCE_ERR_NOTFOUND && *branch) {
+        head_oid.len = 0;
+        idx.has_root_tree = false;
+        return true;
+    }
+    if (rc || source_odb_prepare(&odb, repo.common_dir, cfg.hash_alg))
         return false;
-    bool ok = !source_refs_commit_tree(&odb, &head, &tree, NULL, NULL) &&
+    bool ok = !source_refs_commit_tree(&odb, &head_oid, &tree, NULL, NULL) &&
               !source_tree_diff(&odb, &tree, idx.has_root_tree ? &idx.root_tree_oid : NULL, NULL, diff);
     source_odb_close(&odb);
     return ok;
@@ -425,7 +451,7 @@ static void *scan_paths(void *arg) {
                 y = 'D';
             } else {
                 track_links(p, &st);
-                y = worktree_status(p->entry, &st);
+                y = worktree_status(p, &st);
                 if (!y)
                     return arg;
                 if (y == ' ')
@@ -468,14 +494,21 @@ static bool staged(const source_diff *diff) {
             continue;
         added |= !a;
         deleted |= !b;
-        if ((added && deleted) || (a && a->mode == 0160000))
+        if (a && a->mode == 0160000)
             return false;
         const char *name = a ? a->path : b->path;
         Path *p = lookup(name);
         char x = !a ? 'A' : !b ? 'D' : ((a->mode ^ b->mode) & 0170000) ? 'T' : 'M';
         if (!p || strcmp(p->name, name) || p->x == '?' || !mark(p, x, p->y))
             return false;
+        if (a) {
+            p->before = source_arena_alloc(&arena, sizeof(*a), _Alignof(source_index_entry));
+            if (!p->before)
+                return false;
+            *p->before = *a;
+        }
     }
+    detect_renames = added && (deleted || copies);
     return true;
 }
 
@@ -559,20 +592,34 @@ static bool collect(Scan *scan, source_buf *unknown) {
         return false;
     for (size_t i = 0; i < count; i++) {
         Path *p = dirty[i];
-        if (p->x == '?' && p->name[strlen(p->name) - 1] == '/') {
-            source_repo nested;
-            if (source_repo_discover(p->name, &nested) || nested.is_bare ||
-                !strcmp(nested.top_level, root) || !remember(p->name, ".git"))
+        if (p->x != '?' || p->name[strlen(p->name) - 1] != '/')
+            continue;
+        for (size_t j = count; j; j--)
+            if (dirty[j - 1]->x == '?')
+                mark(dirty[j - 1], ' ', ' ');
+        source_buf_reset(unknown);
+        const char *args[] = {"ls-files", "--others", "--exclude-standard", "-z", NULL};
+        if (source_run_git_capture(NULL, args, true, unknown))
+            return false;
+        for (size_t j = 0; j < unknown->len;) {
+            const char *name = unknown->data + j;
+            size_t n = strlen(name);
+            if (!mark(lookup(name), '?', '?') || (name[n - 1] == '/' && !remember(name, ".git")))
                 return false;
+            j += n + 1;
         }
+        break;
     }
     return staged(&scan->diff);
 }
 
 static bool preload(const char *index_path, source_buf *list) {
     Stamp *before = stamps;
-    if (!source_config_list(list) || !parse_config(list) || source_index_read(index_path, cfg.hash_alg, &idx) ||
-        idx.has_split_or_sparse || idx.has_unmerged)
+    if (!source_config_list(list) || !parse_config(list))
+        return false;
+    absent.oid.len = (uint8_t)source_oid_rawsz(cfg.hash_alg);
+    int rc = source_index_read(index_path, cfg.hash_alg, &idx);
+    if ((rc && rc != SOURCE_ERR_NOTFOUND) || idx.has_split_or_sparse || idx.has_unmerged)
         return false;
     buckets = idx.count * 2 + 1021;
     table = calloc(buckets, sizeof(*table));
@@ -622,15 +669,8 @@ static bool preload(const char *index_path, source_buf *list) {
             ok = false;
     }
     source_buf_reset(list);
-    bool native = ok && scan.have_head && collect(&scan, list);
+    ok = ok && scan.have_head && collect(&scan, list);
     source_diff_free(&scan.diff);
-    source_buf_reset(list);
-    if (ok && !native) {
-        while (count)
-            mark(dirty[count - 1], ' ', ' ');
-        const char *args[] = {"--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", NULL};
-        ok = !source_run_git_capture(NULL, args, true, list);
-    }
     return ok;
 }
 
@@ -645,19 +685,6 @@ static SOURCE_COLD bool snapshot(void) {
         return false;
     source_buf b = {0};
     bool ok = preload(index_path, &b);
-    for (size_t i = 0; ok && i < b.len;) {
-        char *r = b.data + i;
-        size_t n = strlen(r);
-        if (n < 4 || strchr("RC", r[0]) || strchr("RC", r[1])) {
-            ok = false;
-            break;
-        }
-        Path *p = lookup(r + 3);
-        ok = p && !p->slot && mark(p, r[0], r[1]);
-        if (ok && r[0] == '?' && r[n - 1] == '/')
-            ok = remember(p->name, ".git") != NULL;
-        i += n + 1;
-    }
     transient = pass = 0;
     source_buf_free(&b);
     return ok;
@@ -706,7 +733,7 @@ static bool refresh(Path *p, source_buf *unknown) {
         return add_unknown(p, unknown);
     }
     track_links(p, &st);
-    char y = worktree_status(p->entry, &st);
+    char y = worktree_status(p, &st);
     return y && mark(p, p->x, y);
 }
 
@@ -739,8 +766,6 @@ static bool check_ignored(const source_buf *unknown) {
 }
 
 static bool reconcile(void) {
-    if (table && monitor_flush())
-        return false;
     pthread_mutex_lock(&lock);
     source_buf events = pending;
     pending = (source_buf){0};
@@ -789,6 +814,47 @@ static bool patch(source_buf *out) {
     return source_diff_patch(out, repo.common_dir, cfg.hash_alg, entries, n);
 }
 
+static bool record_v2(source_buf *out, const Path *p, const char *name, char end) {
+    if (p->x == '?') {
+        if (source_buf_append(out, "? ", 2))
+            return false;
+    } else {
+        const source_index_entry *index = p->entry ? p->entry : &absent;
+        const source_index_entry *head = p->before ? p->before : p->x == 'A' ? &absent : index;
+        char h[65], i[65];
+        source_oid_to_hex(&head->oid, h);
+        source_oid_to_hex(&index->oid, i);
+        if (source_buf_appendf(out, "1 %c%c N... %06o %06o %06o %s %s ",
+                               p->x == ' ' ? '.' : p->x, p->y == ' ' ? '.' : p->y,
+                               head->mode, index->mode, p->y == 'D' ? 0 : p->work_mode, h, i))
+            return false;
+    }
+    if (!end)
+        return !append_name(out, name);
+    size_t n = strlen(name);
+    if (source_buf_reserve(out, 4 * n + 3))
+        return false;
+    char *start = out->data + out->len, *q = start + 1;
+    for (const unsigned char *s = (const unsigned char *)name; *s; s++) {
+        unsigned c = *s;
+        if (c == '"' || c == '\\' || (c >= 7 && c <= 13)) {
+            *q++ = '\\';
+            *q++ = c < 32 ? "abtnvfr"[c - 7] : (char)c;
+        } else if (c < 32 || c == 127 || (quote_path && c >= 128)) {
+            q += snprintf(q, 5, "\\%03o", c);
+        } else
+            *q++ = (char)c;
+    }
+    if (q == start + n + 1) {
+        memcpy(start, name, n);
+        q--;
+    } else
+        *start = *q++ = '"';
+    *q++ = end;
+    out->len = (size_t)(q - out->data);
+    return true;
+}
+
 static bool render(char mode, source_buf *out) {
     if (mode == 'u') {
         if (!modified || (native_diff && patch(out)))
@@ -804,6 +870,20 @@ static bool render(char mode, source_buf *out) {
             if (append_name(out, p->name))
                 return false;
         return true;
+    }
+    bool v2 = !names && (mode & V2);
+    char end = mode & NUL ? 0 : '\n';
+    if (!names) {
+        if (detect_renames && !(mode & NO_RENAMES))
+            return false;
+        if (mode & BRANCH) {
+            char hex[65];
+            source_oid_to_hex(&head_oid, hex);
+            if (upstream || source_buf_appendf(out, "# branch.oid %s%c# branch.head %s%c",
+                *hex ? hex : "(initial)", end, *branch ? branch : "(detached)", end))
+                return false;
+        }
+        mode &= 3;
     }
     if (!ordered && count > 1) {
         qsort(dirty, count, sizeof(*dirty), compare);
@@ -822,9 +902,9 @@ static bool render(char mode, source_buf *out) {
         if (p->x == '?') {
             if (!mode)
                 mode = untracked;
-            if (mode == 'n')
+            if (mode == UNTRACKED_NO)
                 continue;
-            if (mode != 'a') {
+            if (mode != UNTRACKED_ALL) {
                 for (const char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
                     Path *dir = lookup_n(p->name, (size_t)(s + 1 - p->name), true);
                     if (!dir)
@@ -838,6 +918,11 @@ static bool render(char mode, source_buf *out) {
                     continue;
                 previous = p;
             }
+        }
+        if (v2) {
+            if (!record_v2(out, dirty[i], p->name, end))
+                return false;
+            continue;
         }
         for (const unsigned char *s = (const unsigned char *)p->name; *s; s++)
             if (*s <= 32 || *s >= 127 || *s == '"' || *s == '\\')
@@ -933,7 +1018,12 @@ _Noreturn static void serve_status(const char *runtime, const char *socket_path,
         timeout.tv_sec = 5;
         if (timed && !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) &&
             peer_ok(fd) && read(fd, &mode, 1) == 1) {
-            ready = reconcile();
+            ready = !table || !monitor_flush();
+#ifdef __APPLE__
+            if (!ready && !cleanup)
+                ready = monitor_start(root, runtime, &cleanup);
+#endif
+            ready = ready && reconcile();
             if (ready && render(mode, &out) && !source_write_all(fd, &out.len, sizeof(out.len)))
                 source_write_all(fd, out.data, out.len);
         }
@@ -1044,7 +1134,7 @@ static bool query(char mode, source_buf *out) {
     source_oid key;
     source_hash_ctx hash;
     source_hash_init(&hash, SOURCE_HASH_SHA256, false);
-    const char *identity[] = {"status-v4", root, getenv("HOME"), getenv("XDG_CONFIG_HOME"),
+    const char *identity[] = {raw_paths ? "status-v5-raw" : "status-v5", root, getenv("HOME"), getenv("XDG_CONFIG_HOME"),
                               getenv("GIT_CONFIG_NOSYSTEM")};
     for (size_t i = 0; i < sizeof(identity) / sizeof(*identity); i++) {
         const char *s = identity[i] ? identity[i] : "";
@@ -1066,7 +1156,7 @@ static bool query(char mode, source_buf *out) {
               recv(fd, &n, sizeof(n), MSG_WAITALL) == sizeof(n) && n < 67108864;
     if (ok && n)
         ok = !source_buf_reserve(out, n) && recv(fd, out->data, n, MSG_WAITALL) == (ssize_t)n &&
-             (!out->data[n - 1] || (mode == 'u' && out->data[n - 1] == '\n'));
+             (!out->data[n - 1] || ((mode == 'u' || (mode < 64 && (mode & V2))) && out->data[n - 1] == '\n'));
     close(fd);
     if (ok)
         out->len = n;
@@ -1186,8 +1276,10 @@ SOURCE_COLD bool source_safe_config_keys(bool) {
     for (int i = 0; i < n; i++) {
         char key[32], value[32];
         config_names(i, key, value);
-        if (!safe_pair(getenv(key), getenv(value)))
+        const char *name = getenv(key);
+        if (!safe_pair(name, getenv(value)))
             return false;
+        raw_paths |= source_str_eq_ci(name, "core.quotepath");
     }
     return n >= 0;
 }
@@ -1272,7 +1364,8 @@ SOURCE_COLD int main(int argc, char **argv) {
             return diff_result;
     }
 
-    char mode = 0;
+    char mode = 0, flags = 0;
+    bool short_form = false;
     const char *untracked_arg = NULL;
     if (diff) {
         if (getenv("GIT_GLOB_PATHSPECS"))
@@ -1288,16 +1381,26 @@ SOURCE_COLD int main(int argc, char **argv) {
     } else {
         for (int j = 1; args[j]; j++) {
             int opt = source_word_index(args[j], "--json\0-uno\0-uall\0-u\0-unormal\0"
-                                                "--short\0-s\0--porcelain\0--porcelain=v1\0");
+                                                "--short\0-s\0--porcelain\0--porcelain=v1\0"
+                                                "--porcelain=v2\0--porcelain=2\0-b\0--branch\0-z\0--no-renames\0");
             if (opt < 0)
                 fast = false;
             else if (!opt)
                 json = true;
             else if (opt <= 4) {
-                mode = "naam"[opt - 1];
+                static const char modes[] = {UNTRACKED_NO, UNTRACKED_ALL, UNTRACKED_ALL, UNTRACKED_NORMAL};
+                mode = modes[opt - 1];
                 untracked_arg = args[j];
+            } else if (opt <= 8)
+                short_form = true;
+            else {
+                static const char bits[] = {V2, V2, BRANCH, BRANCH, NUL, NO_RENAMES};
+                flags |= bits[opt - 9];
             }
         }
+        if (flags && (!(flags & V2) || short_form || json))
+            fast = false;
+        mode |= flags;
     }
     source_buf out = {0};
     if (json && !fast) {
@@ -1306,7 +1409,7 @@ SOURCE_COLD int main(int argc, char **argv) {
     }
     int result = -1;
     if (fast && !source_repo_env() && safe_config() && query(mode, &out)) {
-        if (mode == 'u' && out.len && out.data[out.len - 1] == '\n')
+        if (flags || (mode == 'u' && out.len && out.data[out.len - 1] == '\n'))
             result = source_write_all(STDOUT_FILENO, out.data, out.len) ? 1 : 0;
         else
             result = diff ? run_diff(args, &out, mode == 'l') : show_status(&out, json);
