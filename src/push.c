@@ -25,7 +25,7 @@ typedef struct {
     char src[512], dst[512], tracking[1024];
 } update;
 
-enum { LOCAL, REMOTE, SKIP = 2, TREE = 4 };
+enum { LOCAL, REMOTE, SKIP = 2, TREE = 4, PACKED = 8 };
 enum { BUCKETS = 16384 };
 
 typedef struct object object;
@@ -165,6 +165,140 @@ static bool children(push *p, graph *g, source_obj_type type, const uint8_t *s, 
     return true;
 }
 
+typedef struct {
+    source_hash_ctx hash;
+    size_t pos;
+} pack_writer;
+
+static bool send_buffer(push *p) {
+    if (source_net_stream_write(p->reader.conn, p->request.data, p->request.len, TIMEOUT)) return false;
+    source_buf_reset(&p->request);
+    return true;
+}
+
+static unsigned reverse_code(unsigned code, unsigned width) {
+    code = ((code & 0x5555) << 1) | ((code >> 1) & 0x5555);
+    code = ((code & 0x3333) << 2) | ((code >> 2) & 0x3333);
+    code = ((code & 0x0f0f) << 4) | ((code >> 4) & 0x0f0f);
+    return (unsigned)__builtin_bswap16((uint16_t)code) >> (16 - width);
+}
+
+typedef struct {
+    uint64_t bits;
+    unsigned used;
+} bit_writer;
+
+static inline __attribute__((always_inline)) void emit(bit_writer *w, unsigned value, unsigned width) {
+    w->bits |= (uint64_t)value << w->used;
+    w->used += width;
+}
+
+static size_t fixed_block(uint8_t *dst, const uint8_t *data, size_t n, bool last) {
+    uint16_t positions[4096] = {0};
+    size_t written = 0;
+    bit_writer w = {.bits = 2u | last, .used = 3};
+    for (size_t i = 0; i < n;) {
+        if (written + 8 >= n || (i >= 1024 && written >= i)) return 0;
+        size_t prev = i;
+        if (n - i >= 4) {
+            uint32_t word;
+            memcpy(&word, data + i, 4);
+            unsigned slot = (word * 2654435761u) >> 20;
+            prev = positions[slot];
+            positions[slot] = (uint16_t)i;
+            if (i - prev > 32768 || memcmp(data + prev, data + i, 4)) prev = i;
+        }
+        if (prev == i) {
+            unsigned byte = data[i++];
+            unsigned width = byte < 144 ? 8 : 9;
+            emit(&w, reverse_code(byte + (byte < 144 ? 48 : 256), width), width);
+        } else {
+            size_t end = n - i < 258 ? n - i : 258;
+            unsigned len = 4;
+            while (len < end && data[i + len] == data[prev + len]) len++;
+            unsigned offset = len - 3;
+            unsigned extra = offset < 8 || len == 258 ? 0 : 29u - (unsigned)__builtin_clz(offset);
+            unsigned symbol = len == 258 ? 285 : 257 + (offset >> extra) + 4 * extra;
+            unsigned width = symbol < 280 ? 7 : 8;
+            unsigned code = symbol < 280 ? symbol - 256 : symbol - 88;
+            emit(&w, reverse_code(code, width), width);
+            emit(&w, offset & ((1u << extra) - 1), extra);
+            unsigned distance = (unsigned)(i - prev - 1);
+            extra = distance < 4 ? 0 : 30u - (unsigned)__builtin_clz(distance);
+            emit(&w, reverse_code((distance >> extra) + 2 * extra, 5), 5);
+            emit(&w, distance & ((1u << extra) - 1), extra);
+            i += len;
+        }
+        while (w.used >= 8) {
+            dst[written++] = (uint8_t)w.bits;
+            w.bits >>= 8;
+            w.used -= 8;
+        }
+    }
+    if (written + 7 >= n) return 0;
+    emit(&w, 0, 7);
+    if (!last) emit(&w, 0, 3);
+    for (unsigned i = 0; i < w.used; i += 8) dst[written++] = (uint8_t)(w.bits >> i);
+    if (!last) {
+        memcpy(dst + written, "\0\0\xff\xff", 4);
+        written += 4;
+    }
+    return written;
+}
+
+static bool entry(push *p, pack_writer *out, source_obj_type type, const uint8_t *data, size_t len) {
+    source_buf *b = &p->request;
+    uint8_t header[12];
+    size_t n = 0;
+    uint8_t byte = (uint8_t)(((unsigned)type << 4) | (len & 15));
+    for (size_t size = len >> 4; size; size >>= 7) {
+        header[n++] = byte | 128;
+        byte = (uint8_t)(size & 127);
+    }
+    header[n++] = byte;
+    header[n++] = 0x78;
+    header[n++] = 1;
+    if (source_buf_append(b, header, n)) return false;
+    uint32_t a = 1;
+    uint64_t sum = 0;
+    do {
+        size_t k = len > 65535 ? 65535 : len;
+        if (source_buf_reserve(b, k + 5)) return false;
+        uint8_t *dst = (uint8_t *)b->data + b->len;
+        size_t size = k >= 128 ? fixed_block(dst, data, k, k == len) : 0;
+        if (size) b->len += size;
+        else {
+            dst[0] = k == len;
+            dst[1] = (uint8_t)k;
+            dst[2] = (uint8_t)(k >> 8);
+            dst[3] = (uint8_t)~k;
+            dst[4] = (uint8_t)(~k >> 8);
+            if (k) memcpy(dst + 5, data, k);
+            b->len += k + 5;
+        }
+        if (out && !p->http && b->len >= 65536) {
+            source_hash_update(&out->hash, b->data + out->pos, b->len - out->pos);
+            if (!send_buffer(p)) return false;
+            out->pos = 0;
+        }
+        size_t i = 0;
+        for (; i + 4 <= k; i += 4) {
+            sum += 4 * a + 4u * data[0] + 3u * data[1] + 2u * data[2] + data[3];
+            a += (uint32_t)data[0] + data[1] + data[2] + data[3];
+            data += 4;
+        }
+        for (; i < k; i++) {
+            a += *data++;
+            sum += a;
+        }
+        a %= 65521;
+        sum %= 65521;
+        len -= k;
+    } while (len);
+    source_put_be32(header, (uint32_t)sum << 16 | a);
+    return !source_buf_append(b, header, 4);
+}
+
 static bool walk(push *p, graph *g, const source_oid *ancestor) {
     for (object *o = g->first; o; o = o->next) {
         if (ancestor && source_oid_eq(ancestor, &o->oid)) return true;
@@ -179,6 +313,11 @@ static bool walk(push *p, graph *g, const source_oid *ancestor) {
             return false;
         }
         bool ok = children(p, g, type, data, len, ancestor != NULL, remote);
+        if (ok && !ancestor && !remote && !p->opt[DRY] &&
+            (p->http || (len <= 65536 && p->request.len < 65536))) {
+            ok = entry(p, NULL, type, data, len);
+            o->flags |= PACKED;
+        }
         free(data);
         if (!ok) return false;
     }
@@ -220,72 +359,26 @@ static const char *check(push *p, update *u) {
     return ff ? NULL : "Rejected: non-fast-forward";
 }
 
-static bool entry(source_buf *b, source_obj_type type, const uint8_t *data, size_t len) {
-    uint8_t header[17];
-    size_t n = 0;
-    uint8_t byte = (uint8_t)(((unsigned)type << 4) | (len & 15));
-    for (size_t size = len >> 4; size; size >>= 7) {
-        header[n++] = byte | 128;
-        byte = (uint8_t)(size & 127);
-    }
-    header[n++] = byte;
-    header[n++] = 0x78;
-    header[n++] = 1;
-    uint32_t a = 1;
-    uint64_t sum = 0;
-    do {
-        size_t k = len > 65535 ? 65535 : len;
-        header[n++] = k == len;
-        header[n++] = (uint8_t)k;
-        header[n++] = (uint8_t)(k >> 8);
-        header[n++] = (uint8_t)~k;
-        header[n++] = (uint8_t)(~k >> 8);
-        if (source_buf_append(b, header, n) || source_buf_append(b, data, k)) return false;
-        n = 0;
-        for (size_t i = 0; i < k; i++) {
-            a += *data++;
-            sum += a;
-        }
-        a %= 65521;
-        sum %= 65521;
-        len -= k;
-    } while (len);
-    source_put_be32(header, (uint32_t)sum << 16 | a);
-    return !source_buf_append(b, header, 4);
-}
-
-static bool send_buffer(push *p) {
-    if (source_net_stream_write(p->reader.conn, p->request.data, p->request.len, TIMEOUT)) return false;
-    source_buf_reset(&p->request);
-    return true;
-}
-
 static bool pack(push *p) {
     source_buf *b = &p->request;
-    source_hash_ctx hash;
-    source_hash_init(&hash, p->target.alg, false);
-    uint8_t hdr[12] = "PACK\0\0\0\2";
-    source_put_be32(hdr + 8, p->objects.pending);
-    size_t pos = b->len;
-    if (source_buf_append(b, hdr, sizeof hdr)) return false;
+    pack_writer out = {.pos = b->len};
+    uint8_t header[12] = "PACK\0\0\0\2";
+    if (source_buf_append(b, header, sizeof header) || !walk(p, &p->objects, NULL)) return false;
+    source_put_be32((uint8_t *)b->data + out.pos + 8, p->objects.pending);
+    source_hash_init(&out.hash, p->target.alg, false);
     for (object *o = p->objects.first; o; o = o->next) {
-        if (o->flags & REMOTE) continue;
+        if (o->flags & (REMOTE | PACKED)) continue;
         uint8_t *data;
         size_t len;
         source_obj_type type;
         if (source_odb_read(&p->odb, &o->oid, &type, &data, &len)) return false;
-        bool ok = entry(b, type, data, len);
+        bool ok = entry(p, &out, type, data, len);
         free(data);
         if (!ok) return false;
-        if (!p->http && b->len >= 65536) {
-            source_hash_update(&hash, b->data + pos, b->len - pos);
-            if (!send_buffer(p)) return false;
-            pos = 0;
-        }
     }
     source_oid digest;
-    source_hash_update(&hash, b->data + pos, b->len - pos);
-    return !source_hash_final(&hash, &digest) && !source_buf_append(b, digest.bytes, digest.len);
+    source_hash_update(&out.hash, b->data + out.pos, b->len - out.pos);
+    return !source_hash_final(&out.hash, &digest) && !source_buf_append(b, digest.bytes, digest.len);
 }
 
 static update *lookup(push *p, const char *name) {
@@ -377,7 +470,7 @@ static int execute(push *p, bool atomic) {
         if (g->full_history && !walk(p, g, NULL)) return SOURCE_ERR_FALLBACK;
         for (update *u = p->refs; u < p->end; u++)
             if (!u->ok && !source_oid_is_zero(&u->tip) && !enqueue(g, &u->tip, LOCAL)) return 1;
-        if (!walk(p, g, NULL)) return source_error(p->json, "Cannot read local objects", 1);
+        if (p->opt[DRY] && !walk(p, g, NULL)) return source_error(p->json, "Cannot read local objects", 1);
     }
     if (!b->len || p->opt[DRY]) {
         if (!p->http && source_net_stream_write(p->reader.conn, "0000", 4, TIMEOUT)) return 1;

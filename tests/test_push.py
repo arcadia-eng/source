@@ -2,6 +2,7 @@ import base64
 import http.server
 import os
 from pathlib import Path
+import random
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,7 @@ class Receive(http.server.BaseHTTPRequestHandler):
         assert self.path.endswith(suffix)
         route = self.path.removesuffix(suffix)
         auth = self.headers.get("Authorization")
+        self.server.clients.append(self.client_address)
         self.server.requests.append((route, post, auth))
         data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if route in ("/private", "/move") and auth != basic("right"):
@@ -42,6 +44,11 @@ class Receive(http.server.BaseHTTPRequestHandler):
         body = subprocess.check_output([*args, self.server.repo], input=data, stderr=subprocess.PIPE)
         if not post:
             body = b"001f# service=git-receive-pack\n0000" + body
+        if route == "/lost" and post:
+            self.close_connection = True
+            return
+        if route == "/idle" and not post:
+            self.close_connection = True
         kind = "result" if post else "advertisement"
         self.reply(200, "Content-Type", "application/x-git-receive-pack-" + kind, body)
 
@@ -62,6 +69,7 @@ def basic(password):
 def start(server, repo):
     server.repo = repo
     server.requests = []
+    server.clients = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return f"http://127.0.0.1:{server.server_port}"
 
@@ -91,7 +99,8 @@ def exercise(src, root, fmt, server=None, other=None):
     git(repo, "config", "branch.main.merge", "refs/heads/old")
     config = repo / ".git/config"
     config.chmod(0o600)
-    (repo / "data").write_bytes(bytes(range(256)) * 300)
+    block = random.Random(3316).randbytes(65535)
+    (repo / "data").write_bytes(block + bytes(range(256)) * 300 + block)
     (repo / "shared").mkdir()
     (repo / "shared/empty").touch()
     git(repo, "add", "data", "shared")
@@ -102,6 +111,13 @@ def exercise(src, root, fmt, server=None, other=None):
     assert config.read_bytes() == before and not git(remote, "for-each-ref")
     push("-u", "origin", "main")
     assert tip(remote) == tip(repo, "origin/main") == base
+    if server:
+        assert server.clients[-2] == server.clients[-1]
+        push(url + "/idle", "main:idle")
+        assert server.clients[-2] != server.clients[-1] and tip(remote, "idle") == base
+        push(url + "/lost", "main:lost", status=1)
+        assert tip(remote, "lost") == base
+        assert server.requests.count(("/lost", True, None)) == 1, server.requests
     assert config.stat().st_mode & 0o777 == 0o600
     for key, value in (("remote", "origin"), ("merge", "refs/heads/main"), ("description", "preserve me")):
         assert git(repo, "config", "--get-all", "branch.main." + key) == value
