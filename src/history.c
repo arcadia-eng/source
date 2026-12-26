@@ -39,7 +39,6 @@ typedef struct {
 typedef struct {
     source_hash_alg hash_alg;
     size_t abbrev;
-    bool abbrev_full;
     bool worktree_config;
     bool requires_v1;
     int repo_fmt_ver;
@@ -125,12 +124,11 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
     for (size_t i = 0; i < r->excluded.len; i++)
         if (!push(q, r->excluded.items[i], NEGATIVE))
             return false;
-    bool saw_pos = false;
     uint64_t min_pos_date = UINT64_MAX;
     int slop = 5;
     while (q->len) {
         if (!q->active) {
-            if (!q->merge && !saw_pos)
+            if (!q->merge && min_pos_date == UINT64_MAX)
                 break;
             if (q->items[0].node->generation < 0x3fffffff)
                 break;
@@ -144,11 +142,8 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
         }
         commit *c = pop(q);
         unsigned marks = c->marks;
-        if (!q->merge && marks == POSITIVE) {
-            saw_pos = true;
-            if (c->date < min_pos_date)
-                min_pos_date = c->date;
-        }
+        if (!q->merge && marks == POSITIVE && c->date < min_pos_date)
+            min_pos_date = c->date;
         if (q->merge && marks == (POSITIVE | NEGATIVE)) {
             bool tip = c == r->tips.items[0] || c == r->excluded.items[0];
             if (tip)
@@ -517,10 +512,7 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
     bool has_sub = false;
     bool ok = depth <= 10 && !memchr(raw, 0, len);
     for (char *line = (char *)raw; ok && line;) {
-        char *p = skip_space(line);
-        line = strchr(p, '\n');
-        if (line)
-            *line++ = 0;
+        char *p = skip_space(strsep(&line, "\n"));
         if (!*p || *p == '\r' || *p == '#' || *p == ';')
             continue;
         ok = false;
@@ -588,12 +580,10 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
                 ok = false;
             else if (source_str_eq_ci(val, "auto")) {
                 cfg->abbrev = 0;
-                cfg->abbrev_full = false;
             } else if (source_parse_git_bool(val, false) == 0) {
-                cfg->abbrev_full = true;
+                cfg->abbrev = SIZE_MAX;
             } else if (number(val, &n) && n >= 4 && n <= SOURCE_OID_MAX_HEXSZ) {
                 cfg->abbrev = (size_t)n;
-                cfg->abbrev_full = false;
             } else {
                 ok = false;
             }
@@ -657,13 +647,8 @@ static bool load_config(history *h, hist_cfg *cfg) {
         (source_path_join(path, sizeof(path), h->repo.git_dir, "config.worktree") || !settings(cfg, path, 0, false)))
         return false;
     size_t full = source_oid_hexsz(cfg->hash_alg);
-    if (cfg->abbrev_full)
-        h->abbrev = full;
-    else if (cfg->abbrev > full)
-        return false;
-    else
-        h->abbrev = cfg->abbrev;
-    return true;
+    h->abbrev = cfg->abbrev == SIZE_MAX ? full : cfg->abbrev;
+    return h->abbrev <= full;
 }
 
 static bool missing_file(const char *dir, const char *name) {
@@ -678,12 +663,9 @@ static int command(history *h, char **args) {
         source_repo_env() || !source_safe_config_keys(true) || source_repo_discover(NULL, &h->repo))
         return -1;
     const char *common = h->repo.common_dir;
-    char reftable[SOURCE_PATH_MAX];
-    struct stat st;
-    if (!missing_file(common, "shallow") || !missing_file(common, "info/grafts") ||
-        source_path_join(reftable, sizeof(reftable), common, "reftable") ||
-        (stat(reftable, &st) ? errno != ENOENT : S_ISDIR(st.st_mode)))
-        return -1;
+    for (const char *name = "shallow\0info/grafts\0reftable\0"; *name; name += strlen(name) + 1)
+        if (!missing_file(common, name))
+            return -1;
     hist_cfg cfg = {.hash_alg = SOURCE_HASH_SHA1};
     if (!load_config(h, &cfg) || source_odb_prepare(&h->odb, common, cfg.hash_alg))
         return -1;

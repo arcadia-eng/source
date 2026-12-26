@@ -101,17 +101,14 @@ bool source_graph_open(history *h) {
         return true;
     bool ok = true;
     for (char *s = chain; s && ok;) {
-        char *next = strchr(s, '\n');
-        if (next)
-            *next++ = 0;
+        char *name_part = strsep(&s, "\n");
         source_oid id;
         char name[128];
-        ok = h->depth < 256 && !source_oid_from_hex(s, strlen(s), h->odb.hash_alg, &id);
+        ok = h->depth < 256 && !source_oid_from_hex(name_part, strlen(name_part), h->odb.hash_alg, &id);
         if (ok) {
-            snprintf(name, sizeof(name), "info/commit-graphs/graph-%.*s.graph", SOURCE_OID_MAX_HEXSZ, s);
+            snprintf(name, sizeof(name), "info/commit-graphs/graph-%.*s.graph", SOURCE_OID_MAX_HEXSZ, name_part);
             ok = !add_layer(h, name, &id);
         }
-        s = next;
     }
     free(chain);
     return ok;

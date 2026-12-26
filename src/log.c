@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "history.h"
+#include "sync.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -34,10 +35,8 @@ typedef struct short_name {
 } short_name;
 
 static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t count,
-                       commit **rows, const source_oid **pair) {
+                       commit **rows, const source_oid *ids) {
     size_t full = source_oid_hexsz(odb->hash_alg);
-    if (source_odb_index(odb) || odb->alt_count)
-        return false;
     source_midx *m = odb->midx;
     size_t indexed = m ? source_get_be32(m->oidf + 1020) : 0;
     size_t packed = indexed;
@@ -57,7 +56,7 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
     short_name *buckets[256] = {0};
     for (size_t i = 0; i < count; i++) {
         short_name *n = names + i;
-        const source_oid *id = rows ? &rows[i]->oid : pair[i];
+        const source_oid *id = rows ? &rows[i]->oid : &ids[i];
         source_oid_to_hex(id, n->hex);
         n->width = width;
         if (m)
@@ -69,6 +68,8 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
             const uint8_t *fan = p->idx_map + 8;
             neighbors(id, fan, fan + 1024, p->obj_count, &n->width);
         }
+        if (n->width == full)
+            continue;
         n->next = buckets[id->bytes[0]];
         buckets[id->bytes[0]] = n;
     }
@@ -108,19 +109,39 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
     return ok;
 }
 
-bool source_diff_ids(source_odb *odb, const source_oid *old, const source_oid *new, char *ids);
+bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
+                       source_buf *work, source_oid *oid);
 
-bool source_diff_ids(source_odb *odb, const source_oid *old, const source_oid *new, char *ids) {
-    const source_oid *pair[] = {old, new};
-    short_name names[2];
-    if (!abbreviate(odb, 0, names, 2, NULL, pair))
+bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg alg,
+                       const source_index_entry *const *entries, size_t count) {
+    enum { MAX_FILES = 16 };
+    short_name names[2 * MAX_FILES];
+    source_oid ids[2 * MAX_FILES];
+    source_buf patches[MAX_FILES] = {0}, work = {0};
+    source_odb odb;
+    if (count > MAX_FILES || source_odb_prepare(&odb, common_dir, alg))
         return false;
-    size_t n = names[0].width;
-    memcpy(ids, names[0].hex, n);
-    memcpy(ids + n, "..", 2);
-    memcpy(ids + n + 2, names[1].hex, names[1].width);
-    ids[n + 2 + names[1].width] = 0;
-    return true;
+    bool ok = !source_odb_index(&odb) && !odb.alt_count && !odb.midx;
+    for (size_t i = 0; ok && i < count; i++) {
+        ids[2 * i] = entries[i]->oid;
+        ok = source_file_patch(&patches[i], &odb, entries[i], &work, &ids[2 * i + 1]);
+    }
+    source_buf_free(&work);
+    ok = ok && abbreviate(&odb, 0, names, count * 2, NULL, ids);
+    for (size_t i = 0; i < count; i++) {
+        const char *name = entries[i]->path;
+        const char *tab = strchr(name, ' ') ? "\t" : "";
+        short_name *a = &names[i * 2], *b = a + 1;
+        if (ok) {
+            a->hex[a->width] = b->hex[b->width] = 0;
+            ok = !source_buf_appendf(out, "diff --git a/%s b/%s\nindex %s..%s %o\n--- a/%s%s\n+++ b/%s%s\n",
+                                     name, name, a->hex, b->hex, entries[i]->mode, name, tab, name, tab) &&
+                 !source_buf_append(out, patches[i].data, patches[i].len);
+        }
+        source_buf_free(&patches[i]);
+    }
+    source_odb_close(&odb);
+    return ok;
 }
 
 static bool message(source_buf *out, commit_text *t, bool raw) {
@@ -150,7 +171,7 @@ static bool message(source_buf *out, commit_text *t, bool raw) {
     return true;
 }
 
-static bool render(history *h, commit *c, commit_text *t, const short_name *name) {
+static bool render(history *h, commit *c, commit_text *t, short_name *name) {
     source_buf *out = &h->out;
     short_name full;
     if (!name) {
@@ -162,8 +183,8 @@ static bool render(history *h, commit *c, commit_text *t, const short_name *name
     bool raw = h->format == RAW, line = h->format == ONELINE;
     if (raw && ((out->len && source_buf_append_ch(out, term)) || source_buf_append(out, "commit ", 7)))
         return false;
-    if (source_buf_append(out, name->hex, name->width) ||
-        source_buf_append_ch(out, raw ? '\n' : line ? ' ' : '\0') ||
+    name->hex[name->width] = raw ? '\n' : line ? ' ' : '\0';
+    if (source_buf_append(out, name->hex, name->width + 1) ||
         (raw && source_buf_append(out, t->data, t->body - 1)) || !message(out, t, raw))
         return false;
     if (raw)
@@ -183,7 +204,8 @@ bool source_history_log(history *h, commit **rows, size_t count) {
         if (count > SIZE_MAX / sizeof(*names))
             return false;
         names = source_arena_alloc(&h->arena, count * sizeof(*names), _Alignof(short_name));
-        if (!names || !abbreviate(&h->odb, h->abbrev, names, count, rows, NULL))
+        if (!names || source_odb_index(&h->odb) || h->odb.alt_count ||
+            !abbreviate(&h->odb, h->abbrev, names, count, rows, NULL))
             return false;
     }
     for (size_t i = 0; i < count; i++) {
