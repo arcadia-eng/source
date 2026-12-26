@@ -281,11 +281,12 @@ typedef struct {
     source_arena paths;
     Stat rows[LIMIT];
     int format, count;
+    size_t abbrev;
     char **specs;
-    const char *filter;
+    const char *filter, *git_dir;
     uint8_t *clean;
     Candidate *added, *deleted;
-    bool filemode, tree_to_work, nul, no_renames, quiet, changed, no_color, raw_utf8;
+    bool filemode, tree_to_work, nul, no_renames, quiet, changed, no_color, raw_utf8, worktree_config, renames_off;
 } Diff;
 
 static bool repeat(source_buf *out, char c, int n) {
@@ -386,14 +387,39 @@ static bool table(Diff *d) {
            !source_buf_append_ch(out, '\n');
 }
 
-static bool short_id(source_odb *odb, const source_oid *oid, char *hex) {
+static size_t abbrev_width(source_odb *odb) {
     const source_midx *m = odb->midx;
     size_t width = 7, packed = m ? source_get_be32(m->oidf + 1020) : 0;
     for (size_t i = 0; i < odb->pack_count; i++)
         if (!odb->packs[i].covered)
             packed += odb->packs[i].obj_count;
+    for (size_t i = 0; packed >= 16384 && i < odb->alt_count; i++) {
+        const char *dir = odb->alt_dirs[i];
+        char common[SOURCE_PATH_MAX];
+        if (!source_joined_stat(dir, "pack/multi-pack-index", NULL, true)) continue;
+        source_odb alt;
+        if (source_path_dirname(dir, common, sizeof(common)) || source_odb_prepare(&alt, common, odb->hash_alg))
+            return 0;
+        bool ok = !strcmp(dir, alt.objects_dir) && !source_odb_index(&alt) && alt.midx;
+        if (ok) {
+            packed += source_get_be32(alt.midx->oidf + 1020);
+            for (size_t j = 0; j < alt.midx->pack_count; j++)
+                packed -= alt.packs[alt.midx->pack_map_idx[j]].obj_count;
+        }
+        source_odb_close(&alt);
+        if (!ok) return 0;
+    }
     for (; packed >= 16384; packed >>= 2)
         width++;
+    return width;
+}
+
+static bool short_id(Diff *d, const source_oid *oid, char *hex) {
+    source_odb *odb = &d->odb;
+    const source_midx *m = odb->midx;
+    if (!d->abbrev) d->abbrev = abbrev_width(odb);
+    size_t width = d->abbrev;
+    if (!width) return false;
     if (!oid) {
         memset(hex, '0', width);
     } else {
@@ -421,10 +447,14 @@ static bool short_id(source_odb *odb, const source_oid *oid, char *hex) {
             }
         }
         char dir[SOURCE_PATH_MAX], prefix[] = {hex[0], hex[1], 0};
-        if (source_path_join(dir, sizeof(dir), odb->objects_dir, prefix))
-            return false;
-        DIR *loose = opendir(dir);
-        if (loose) {
+        for (size_t i = 0; i <= odb->alt_count; i++) {
+            const char *base = i ? odb->alt_dirs[i - 1] : odb->objects_dir;
+            if (source_path_join(dir, sizeof(dir), base, prefix)) return false;
+            DIR *loose = opendir(dir);
+            if (!loose) {
+                if (errno == ENOENT) continue;
+                return false;
+            }
             size_t full = (size_t)oid->len * 2;
             errno = 0;
             struct dirent *e;
@@ -440,8 +470,7 @@ static bool short_id(source_odb *odb, const source_oid *oid, char *hex) {
             int error = errno;
             if (closedir(loose) || error)
                 return false;
-        } else if (errno != ENOENT)
-            return false;
+        }
     }
     hex[width] = 0;
     return true;
@@ -515,7 +544,7 @@ static const char *quoted_name(Diff *d, const char *name, char side) {
         if (same)
             return true;
         char old[65], new[65];
-        if (!short_id(&d->odb, a.oid, old) || !short_id(&d->odb, b.oid, new) ||
+        if (!short_id(d, a.oid, old) || !short_id(d, b.oid, new) ||
             source_buf_appendf(out, "index %s..%s", old, new) ||
             (a.mode == b.mode && source_buf_appendf(out, " %o", a.mode)) || source_buf_append_ch(out, '\n'))
             return false;
@@ -1017,63 +1046,126 @@ static bool trees(Diff *d, const source_repo *repo, source_oid *ids, int count) 
     return walk(d, &from, NULL, cached_root(d), path, 0, &pos, 0) && additions(d, &pos, NULL);
 }
 
-static bool config_file(const char *path, source_hash_alg *alg, Diff *d) {
+static int gitdir_section(const char *file, char *sub, const char *git_dir) {
+    sub += strspn(sub, " \t");
+    if (*sub++ != '"') return -1;
+    bool fold = source_str_prefix_ci(sub, "gitdir/i:");
+    if (!fold && !source_str_prefix_ci(sub, "gitdir:")) return -1;
+    sub += fold ? 9 : 7;
+    size_t n = strcspn(sub, "\"\\");
+    if (!n || strcmp(sub + n, "\"")) return -1;
+    sub[n] = 0;
+    char pattern[SOURCE_PATH_MAX], target[SOURCE_PATH_MAX];
+    const char *base = "**";
+    if (!strncmp(sub, "./", 2)) {
+        if (source_path_realpath(file, target, sizeof(target)) ||
+            source_path_dirname(target, target, sizeof(target))) return -1;
+        base = target;
+        sub += 2;
+    }
+    if (!source_resolve_tilde_path(sub, base, true, pattern, sizeof(pattern) - 2)) return -1;
+    n = strlen(pattern);
+    if (source_has_complex_wildmatch(pattern, n, fold)) return -1;
+    if (pattern[n - 1] == '/') strcpy(pattern + n, "**");
+    if (fold) {
+        strcpy(target, git_dir);
+        source_ascii_tolower_buf(target, strlen(target));
+        source_ascii_tolower_buf(pattern, n);
+        git_dir = target;
+    }
+    return source_gitignore_match_path(pattern, git_dir, true, false, false);
+}
+
+static bool config_file(const char *path, source_hash_alg *alg, Diff *d, unsigned depth) {
+    if (depth > 8) return false;
     uint8_t *raw;
     size_t size;
     int rc = source_read_entire_file(path, &raw, &size);
-    if (rc)
-        return rc == SOURCE_ERR_NOTFOUND;
+    if (rc) return rc == SOURCE_ERR_NOTFOUND;
+    enum { CORE, EXTENSIONS, DIFF, INCLUDE, CONDITIONAL, COLOR, FILTER };
     int section = -1;
-    bool ok = !memchr(raw, 0, size);
+    bool ok = !memchr(raw, 0, size) && (size < 3 || memcmp(raw, "\xef\xbb\xbf", 3));
     char *save;
     for (char *p = strtok_r((char *)raw, "\n", &save); ok && p; p = strtok_r(NULL, "\n", &save)) {
         p += strspn(p, " \t");
         source_trim_ws_end(p);
-        if (!*p || *p == '#' || *p == ';')
-            continue;
+        if (!*p || *p == '#' || *p == ';') continue;
         if (p[strlen(p) - 1] == '\\') {
             ok = false;
             break;
         }
         if (*p == '[') {
-            p++;
-            size_t n = strcspn(p, " \t.]");
-            if (!n || !strchr(p, ']')) {
+            char *end = strrchr(++p, ']');
+            if (!end || !strchr("#;", end[1 + strspn(end + 1, " \t")])) {
                 ok = false;
                 break;
             }
-            p[n] = 0;
-            section = source_word_index_ci(p, "core\0extensions\0diff\0color\0include\0includeif\0filter\0");
-            if (section == 3 && d->no_color) section = -1;
-            ok = section < 2;
+            *end = 0;
+            char *sub = p + strcspn(p, " \t.");
+            if (*sub) *sub++ = 0;
+            section = source_word_index_ci(p, "core\0extensions\0diff\0include\0includeif\0color\0filter\0");
+            if (section == CONDITIONAL) {
+                int match = gitdir_section(path, sub, d->git_dir);
+                ok = match >= 0;
+                section = match ? INCLUDE : -1;
+            } else if (section == COLOR && d->no_color) section = -1;
+            else ok = section < COLOR && (section < 0 || !*sub);
         } else if (section >= 0) {
             char *value = strchr(p, '=');
             if (!value) {
-                ok = false;
+                ok = section == CORE && source_str_eq_ci(p, "lockfilepid");
+                if (ok) continue;
                 break;
             }
             *value++ = 0;
             value += strspn(value, " \t");
             source_trim_ws_end(p);
-            if (section == 1) {
+            if (*value == '"') {
+                char *end = ++value;
+                end += strcspn(value, "\"\\");
+                if (strcmp(end, "\"")) {
+                    ok = false;
+                    break;
+                }
+                *end = 0;
+            } else {
+                value[strcspn(value, "#;")] = 0;
+                source_trim_ws_end(value);
+            }
+            if (section == INCLUDE) {
+                char base[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
+                ok = source_str_eq_ci(p, "path") && !strpbrk(value, "\"\\") && strncmp(value, "%(prefix)", 9) &&
+                     (*value != '~' || value[1] == '/') && !source_path_dirname(path, base, sizeof(base)) &&
+                     source_resolve_tilde_path(value, base, true, file, sizeof(file)) &&
+                     config_file(file, alg, d, depth + 1);
+            } else if (section == DIFF) {
+                int key = source_word_index_ci(p, "colormoved\0colormovedws\0algorithm\0renames\0");
+                if (key == 3) {
+                    ok = d->no_renames || source_word_index_ci(value, "0\0false\0no\0off\0") >= 0;
+                    d->renames_off = true;
+                } else if (key == 2) ok = source_word_index_ci(value, "default\0myers\0") >= 0;
+                else ok = key >= 0;
+            } else if (section == EXTENSIONS && source_str_eq_ci(p, "objectformat")) {
                 int hash = source_word_index_ci(value, "sha1\0sha256\0");
-                ok = source_str_eq_ci(p, "objectformat") && hash >= 0;
+                ok = hash >= 0;
                 *alg = hash ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
-            } else if (source_str_eq_ci(p, "filemode")) {
+            } else if (section == EXTENSIONS) {
                 int b = source_parse_git_bool(value, false);
-                ok = b >= 0;
-                d->filemode = b > 0;
-            } else if (source_str_eq_ci(p, "quotepath")) {
-                int b = source_parse_git_bool(value, false);
-                ok = b >= 0;
-                d->raw_utf8 = b == 0;
-            } else if (source_str_eq_ci(p, "repositoryformatversion"))
-                ok = !strcmp(value, "0") || !strcmp(value, "1");
-            else if (source_word_index_ci(p, "bare\0autocrlf\0sparsecheckout\0") >= 0)
-                ok = !source_parse_git_bool(value, false);
-            else
-                ok = source_word_index_ci(p, "logallrefupdates\0ignorecase\0precomposeunicode\0pager\0editor\0"
-                                             "hooksPath\0excludesfile\0compression\0untrackedcache\0") >= 0;
+                ok = source_str_eq_ci(p, "worktreeconfig") && b >= 0;
+                d->worktree_config = b > 0;
+            } else {
+                enum { FILEMODE, QUOTEPATH, LOCKFILEPID, BARE, AUTOCRLF, SPARSE, FSMONITOR, VERSION };
+                int key = source_word_index_ci(p, "filemode\0quotepath\0lockfilepid\0bare\0autocrlf\0sparsecheckout\0fsmonitor\0"
+                                                  "repositoryformatversion\0logallrefupdates\0ignorecase\0precomposeunicode\0"
+                                                  "pager\0editor\0hookspath\0excludesfile\0compression\0untrackedcache\0");
+                if (key == VERSION) ok = !strcmp(value, "0") || !strcmp(value, "1");
+                else if (key < VERSION) {
+                    int b = source_parse_git_bool(value, false);
+                    ok = key >= 0 && b >= 0 && (key < BARE || !b);
+                    if (key == FILEMODE) d->filemode = b > 0;
+                    if (key == QUOTEPATH) d->raw_utf8 = !b;
+                }
+            }
         }
     }
     free(raw);
@@ -1084,11 +1176,14 @@ static bool settings(Diff *d, const source_repo *repo, source_hash_alg *alg) {
     char path[SOURCE_PATH_MAX];
     const char *home = getenv("HOME"), *nosys = getenv("GIT_CONFIG_NOSYSTEM"), *global = getenv("GIT_CONFIG_GLOBAL");
     d->filemode = true;
-    return ((nosys && source_parse_git_bool(nosys, false) == 1) || config_file("/etc/gitconfig", alg, d)) &&
-           (global ? config_file(global, alg, d) :
-            ((!source_xdg_git_path("config", path, sizeof(path)) || config_file(path, alg, d)) &&
-             (!home || (!source_path_join(path, sizeof(path), home, ".gitconfig") && config_file(path, alg, d))))) &&
-           !source_path_join(path, sizeof(path), repo->common_dir, "config") && config_file(path, alg, d) &&
+    d->git_dir = repo->git_dir;
+    return ((nosys && source_parse_git_bool(nosys, false) == 1) || config_file("/etc/gitconfig", alg, d, 0)) &&
+           (global ? config_file(global, alg, d, 0) :
+            ((!source_xdg_git_path("config", path, sizeof(path)) || config_file(path, alg, d, 0)) &&
+             (!home || (!source_path_join(path, sizeof(path), home, ".gitconfig") && config_file(path, alg, d, 0))))) &&
+           !source_path_join(path, sizeof(path), repo->common_dir, "config") && config_file(path, alg, d, 0) &&
+           (!d->worktree_config || (!source_path_join(path, sizeof(path), repo->git_dir, "config.worktree") &&
+                                    config_file(path, alg, d, 0))) &&
            absent("/etc/gitattributes") && (!source_xdg_git_path("attributes", path, sizeof(path)) || absent(path)) &&
            !source_path_join(path, sizeof(path), repo->common_dir, "info/attributes") && absent(path);
 }
@@ -1150,11 +1245,15 @@ static bool monitored(Diff *d, source_query *query) {
     return ok;
 }
 
+static bool index_objects(Diff *d) {
+    return (d->quiet && !d->tree_to_work) || !source_odb_index(&d->odb);
+}
+
 static bool scan_index(Diff *d, source_query *query) {
     pthread_t workers[JOBS];
     Scan scan = {.diff = d};
     size_t count = d->index.count, started = 0;
-    if (!count || (!d->specs && count <= DIRECT)) return true;
+    if (!count || (!d->specs && count <= DIRECT)) return index_objects(d);
     d->clean = calloc(count, 1);
     if (!d->clean) return false;
     if (d->specs) {
@@ -1172,21 +1271,22 @@ static bool scan_index(Diff *d, source_query *query) {
                 }
             }
         }
-        if (matches <= DIRECT) return true;
+        if (matches <= DIRECT) return index_objects(d);
         count = matches;
     } else if (d->quiet && !d->tree_to_work) {
         if (!range_diff(d, 0, CHUNK)) return false;
         memset(d->clean, 1, CHUNK);
         scan.next = CHUNK;
     } else if (!d->quiet && monitored(d, query))
-        return true;
+        return index_objects(d);
     size_t jobs = count / 1024 < JOBS ? count / 1024 : JOBS;
     while (started + 1 < jobs && !pthread_create(&workers[started], NULL, preload, &scan))
         started++;
+    bool ok = index_objects(d);
     preload(&scan);
     while (started)
         pthread_join(workers[--started], NULL);
-    return true;
+    return ok;
 }
 
 int source_diff_main(char **args, source_query *query) {
@@ -1201,21 +1301,28 @@ int source_diff_main(char **args, source_query *query) {
     int count = 0;
     for (char **it = args + 1; it != end; it++) {
         const char *arg = *it;
-        int opt = source_word_index(arg, "--cached\0--staged\0--stat\0--name-only\0--numstat\0--name-status\0-p\0--patch\0");
-        if (opt >= 0 && opt < 2) cached = true;
-        else if (opt >= 6) patch = true;
-        else if (opt >= 2 && d.format == PATCH) d.format = opt - 1;
-        else if (!strcmp(arg, "--no-renames")) d.no_renames = true;
-        else if (!strcmp(arg, "-z")) d.nul = true;
-        else if (!d.filter && !strncmp(arg, "--diff-filter=", 14)) {
+        int opt = source_word_index(arg, "--cached\0--staged\0--stat\0--name-only\0--numstat\0--name-status\0-p\0--patch\0"
+                                         "--no-renames\0-z\0--quiet\0--no-ext-diff\0--no-color\0--color=never\0"
+                                         "--ignore-submodules=dirty\0--no-textconv\0--relative\0");
+        if (opt >= 0) {
+            switch (opt) {
+            case 0: case 1: cached = true; break;
+            case 2: case 3: case 4: case 5:
+                if (d.format != PATCH) return -1;
+                d.format = opt - 1;
+                break;
+            case 6: case 7: patch = true; break;
+            case 8: d.no_renames = true; break;
+            case 9: d.nul = true; break;
+            case 10: d.quiet = true; break;
+            case 11: no_ext = true; break;
+            case 12: case 13: d.no_color = true; break;
+            case 14: ignore_dirty = true; break;
+            }
+        } else if (!d.filter && !strncmp(arg, "--diff-filter=", 14)) {
             d.filter = arg + 14;
             if (!*d.filter || d.filter[strspn(d.filter, "AMDT")]) return -1;
-        } else if (!strcmp(arg, "--quiet")) d.quiet = true;
-        else if (!strcmp(arg, "--no-ext-diff")) no_ext = true;
-        else if (!strcmp(arg, "--no-color") || !strcmp(arg, "--color=never")) d.no_color = true;
-        else if (!strcmp(arg, "--ignore-submodules=dirty")) ignore_dirty = true;
-        else if (!strcmp(arg, "--no-textconv") || !strcmp(arg, "--relative")) continue;
-        else if (*arg == '-') return -1;
+        } else if (*arg == '-') return -1;
         else if (!explicit_paths && !absent(arg)) {
             d.specs = it;
             break;
@@ -1252,6 +1359,7 @@ int source_diff_main(char **args, source_query *query) {
         return -1;
     if (!settings(&d, &repo, &alg))
         return -1;
+    d.no_renames |= d.renames_off;
     source_oid ids[2];
     for (int i = 0; i < count; i++)
         if (revision(&repo, alg, revs[i], ids + i)) return -1;
@@ -1288,8 +1396,7 @@ int source_diff_main(char **args, source_query *query) {
              (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000);
     }
     if (ok && !source_odb_prepare(&d.odb, repo.common_dir, alg)) {
-        ok = ((d.quiet && !cached && !count) || (!source_odb_index(&d.odb) && !d.odb.alt_count)) &&
-             (cached || count == 2 || scan_index(&d, query)) &&
+        ok = (cached || count == 2 ? !source_odb_index(&d.odb) : scan_index(&d, query)) &&
              (cached || count ? trees(&d, &repo, ids, count) : d.out.len || range_diff(&d, 0, d.index.count)) &&
              no_rename_pairs(&d) && (d.format != STAT || table(&d));
         source_odb_close(&d.odb);
