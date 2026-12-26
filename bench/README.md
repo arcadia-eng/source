@@ -1,10 +1,27 @@
 # Arcadia Source benchmarks
 
-Use [bench.py](bench.py) to compare worktree creation, first status and disk usage. [bench_arcadia.py](bench_arcadia.py) also measures status, diff and switch on a temporary copy of HEAD. Add `--with-network` to measure fetches from `origin/main`.
+Use [bench.py](bench.py) to compare worktree creation, first status and disk usage. Use [bench_arcadia.py](bench_arcadia.py) to compare native commands with `/usr/bin/git`.
+
+## Run the native suite
+
+Choose a repository with at least 11 commits on the first-parent chain and 20 regular files. Use a separate APFS volume with at least 4 GiB free.
+
+```sh
+make -j2 all
+python3 -B bench/bench_arcadia.py --repo "$repo" --rev HEAD --scratch "$scratch" --trials 5 --seed 0
+```
+
+Use the printed commit instead of `HEAD` to repeat the run. Add `--json` for the individual pairs. The runner shuffles the command order in each pair. Speedup is the Git median divided by the Source median. A value below 1 means Git was faster.
+
+- History queries read the input repository at the selected commit. For `--upstream`, Git runs `log` and `rev-list`. The timer includes the time to combine their output into Source’s record format.
+- All writes use temporary repositories. The suite compares stdout byte for byte. It also checks fetch tips, branch state and worktree contents after quiet commands. Worktree creation uses `src add --require-cow --no-include`.
+- Cold status uses a new checkout path for each command. Warm status reuses a running daemon. Neither case flushes disk caches. Status and diff use three modified tracked files.
+- Local HTTP serves a fixed repository on loopback. Each fetch starts with a fresh client at the tip or ten commits behind it. The swarm measures ten simultaneous no-op fetches in worktrees of one client.
+- Add `--live-github` to fetch public `arcadia-eng/source` over HTTPS. The suite stops if `main` moves during the measurement.
 
 ## Run the comparison on React
 
-Use a disposable clone on a [dedicated volume](#volume-isolation-and-fairness-rules). Check free space first. Keep the donor and worktrees on that volume. If Git refuses removal, both runners stop and print the scratch path. Inspect the retained checkout before you retry.
+Use a disposable clone on a [dedicated volume](#volume-isolation-and-fairness-rules). Check free space first. Keep the donor and worktrees on that volume. If Git refuses removal, `bench.py` stops and prints the scratch path. Inspect the retained checkout before you retry.
 
 Build the current checkout with `make bin/src`. For the [published React results](https://stack.arcadia.is/source/docs/benchmarks#worktree-setup), build tag `v0.2.1` with `make` and copy its binary to `tools/src`. Use that path instead of `bin/src` below. Run the current benchmark script in both cases.
 
