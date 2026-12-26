@@ -8,7 +8,7 @@ import tempfile
 import threading
 
 src = Path(sys.argv[1]).resolve()
-requests = 0
+requests = packs = 0
 broken = False
 gate = threading.Event()
 gate.set()
@@ -32,7 +32,7 @@ class Upload(http.server.BaseHTTPRequestHandler):
         self.reply(self.pack("--advertise-refs"), "advertisement")
 
     def do_POST(self):
-        global requests
+        global requests, packs
         data = self.rfile.read(int(self.headers["Content-Length"]))
         if b"command=ls-refs" in data:
             requests += 1
@@ -42,6 +42,8 @@ class Upload(http.server.BaseHTTPRequestHandler):
                 self.reply(b"zzzz", "result")
                 return
             assert gate.wait(10)
+        else:
+            packs += 1
         self.reply(self.pack("--stateless-rpc", data), "result")
 
     def pack(self, option, data=b""):
@@ -52,8 +54,13 @@ class Upload(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def native(repo, *args):
+    subprocess.check_call([src, "-C", repo, "fetch", "-q", *args], timeout=20,
+                          env=dict(os.environ, PATH=""))
+
+
 def fetch(repo):
-    subprocess.check_call([src, "-C", repo, "fetch", "-q", "origin", "main"], timeout=20)
+    native(repo, "origin", "main")
 
 
 def check(repo):
@@ -71,24 +78,30 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfi
     source = Path(tmp, "source")
     repo = Path(tmp, "clone")
     git(tmp, "init", "-q", "-b", "main", source)
-    git(source, "commit", "--allow-empty", "-qm", "base")
+    text = "".join(f"line {i}\n" for i in range(5000))
+    (source / "file").write_text(text)
+    git(source, "add", "file")
+    git(source, "commit", "-qm", "base")
     git(tmp, "clone", "-q", source, repo)
     url = f"http://127.0.0.1:{server.server_port}/source.git"
     git(repo, "remote", "set-url", "origin", url)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     head = repo / ".git" / "FETCH_HEAD"
     head.write_text("preserve")
-    subprocess.check_call([src, "-C", repo, "fetch", "--no-write-fetch-head", "--no-tags",
-                           "origin", "refs/heads/main"], timeout=20)
+    native(repo, "--no-write-fetch-head", "--no-tags", "origin", "refs/heads/main")
     assert head.read_text() == "preserve"
 
-    git(source, "commit", "--allow-empty", "-qm", "advance")
+    (source / "file").write_text(text + "advance\n")
+    git(source, "commit", "-qam", "advance")
     fetch(repo)
     check(repo)
     git(source, "reset", "--hard", "HEAD^")
     fetch(repo)
     check(repo)
 
+    assert packs == 1
+    assert git(repo, "reflog", "show", "-1", "--format=%H", "origin/main") == git(source, "rev-parse", "main")
+    git(source, "commit", "--allow-empty", "-qm", "shared")
     trees = [Path(tmp, str(i)) for i in range(10)]
     for tree in trees:
         git(repo, "worktree", "add", "-q", "--detach", tree)
@@ -99,7 +112,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfi
         threading.Timer(1, gate.set).start()
         for future in futures:
             future.result()
-    assert requests == 1
+    assert requests == 1 and packs == 2, (requests, packs)
     for tree in trees:
         check(tree)
 
@@ -107,7 +120,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfi
     args = [src, "-C", repo, "fetch", "-q", "origin", "main"]
     gate.clear()
     stalled = threading.Event()
-    with subprocess.Popen(args) as pending:
+    with subprocess.Popen(args, env=dict(os.environ, PATH="")) as pending:
         try:
             assert stalled.wait(10)
             assert head.read_bytes() == b""
@@ -120,7 +133,25 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfi
     assert head.read_bytes() == published
     broken = False
 
+    git(source, "branch", "topic")
+    git(source, "commit", "--allow-empty", "-qm", "default")
+    native(repo, "origin")
+    for branch in ("main", "topic"):
+        oid = git(source, "rev-parse", branch)
+        assert git(repo, "rev-parse", "origin/" + branch) == oid
+        assert oid in head.read_text()
+    git(repo, "fsck", "--full", "--strict")
+
     git(source, "tag", "main")
     fetch(repo)
     assert "\t\ttag 'main' of " in head.read_text()
+    source = Path(tmp, "sha256")
+    repo = Path(tmp, "clone256")
+    git(tmp, "init", "-q", "-b", "main", "--object-format=sha256", source)
+    git(source, "commit", "--allow-empty", "-qm", "base")
+    git(tmp, "clone", "-q", source, repo)
+    git(repo, "remote", "set-url", "origin", url)
+    git(source, "commit", "--allow-empty", "-qm", "advance")
+    native(repo)
+    check(repo)
     server.shutdown()
