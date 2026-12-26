@@ -76,6 +76,8 @@ def ref_queries(alg, env):
     native("rev-parse", "--verify", "--short", "--quiet", "missing", **env)
     git("config", "core.abbrev", "12")
     native("rev-parse", "--short", remote, **env)
+    native("log", "--format=%h %H", "HEAD", **env)
+    native("log", "--oneline", "HEAD", **env)
     git("config", "--unset", "core.abbrev")
     pair = (b"142", b"784") if alg == "sha1" else (b"126", b"337")
     for i, data in enumerate(pair):
@@ -141,6 +143,7 @@ def ranges():
     for a, b in (("topic", "HEAD"), ("HEAD", "topic"), ("HEAD", "HEAD"),
                  ("x", "y"), ("right", "x"), ("x", "island")):
         native("merge-base", "--is-ancestor", "--", a, b)
+        native("merge-base", "--all", a, b)
         native("rev-list", "--reverse", f"{a}...{b}")
         native("log", "--oneline", "--no-merges", f"{a}...{b}")
         native("rev-list", "--left-right", "--count", f"{a}...{b}")
@@ -150,6 +153,21 @@ def ranges():
     native("rev-list", "--count", "x..left")
     for flags in ([], ["--left-only"], ["--right-only"], ["--left-right", "--right-only"]):
         native("rev-list", "--count", *flags, "left...HEAD")
+
+
+def formats():
+    native("log", "--format=%h %H %P%n%an <%ae> %at%x09%cn <%ce> %ct%x00%% %s%n%B", "HEAD")
+    native("log", "--pretty=format:%h %s", "-3", "HEAD")
+    native("log", "--pretty=tformat:%H%n%B", "-z", "root")
+    native("log", "--pretty=oneline", "HEAD")
+    native("log", "--oneline", "--author=Ada <a", "HEAD")
+    native("log", "--oneline", "--author=Example <a@example", "--grep=right", "-1", "HEAD")
+    native("log", "--format=%h %s", "--author=ada", "HEAD")
+    native("log", "--oneline", "--grep=café", "--since=1700000004", "--until=1700000006", "x")
+    native("log", "--oneline", "--after=2023-11-14T22:13:24Z", "--before=2023-11-14T22:13:26Z", "x")
+    native("rev-list", "--since=2023-11-13", "--until=2023-11-15", "--grep=body", "HEAD")
+    native("rev-list", "--count", "--author=Example", "--grep=left", "right..x")
+    native("rev-list", "--count", "--until=1700000003", "x")
 
 
 def answers():
@@ -200,6 +218,10 @@ def exercise(alg):
     fallback("merge-base", "--is-ancestor", "HEAD", "missing")
     fallback("rev-list", "--left-right", "--count", "missing...HEAD")
     ranges()
+    formats()
+    for arg in ("--grep=le.t", "--author=^Ada", "--since=2 weeks ago", "--invert-grep",
+                "--all-match", "--regexp-ignore-case", "-i"):
+        fallback("log", "--oneline", arg, "HEAD")
     git("commit-graph", "write", "--reachable", "--split=no-merge")
     commit("above", 2, "main")
     commit("main", 9, "above", "right")
@@ -218,6 +240,7 @@ def exercise(alg):
     git("multi-pack-index", "write")
     native("rev-parse", "--short=4", oid, **env)
     answers()
+    formats()
 
 
 def refuse():
@@ -243,6 +266,7 @@ def refuse():
     commit("m1", 9, "left", "deep")
     commit("m2", 9, "deep", "left")
     fallback("merge-base", "m1", "m2")
+    native("merge-base", "--all", "m1", "m2")
     fallback("-C", ".git", "-C", "..", "log", "--graph", "--oneline")
     assert run(SRC, "-C.git", "log", "--graph") == run("git", "-C", ".git", "log", "--graph")
 
