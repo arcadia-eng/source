@@ -522,10 +522,6 @@ static void *verify_index(void *arg) {
 static int preflight(switch_state *state, source_odb *odb, const source_oid *from, const source_oid *to,
                      const source_index *idx, source_diff *diff) {
     if (source_tree_diff(odb, from, to, idx, diff)) return SOURCE_ERR_FALLBACK;
-    for (size_t i = 0; i < idx->count; i++) {
-        const source_index_entry *e = &idx->entries[i];
-        if (!indexable(e) || (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) return SOURCE_ERR_FALLBACK;
-    }
     if (state->ignore_case && !distinct_targets(diff, idx)) {
         fprintf(stderr, "case-insensitive path conflict during switch\n");
         return SOURCE_ERR_EXISTS;
@@ -647,6 +643,10 @@ static SWITCH_SETUP int plan_switch(switch_state *state, source_odb *odb, const 
     if (rc) return rc;
     source_oid from, to;
     if (source_refs_commit_tree(odb, &state->head, &from, NULL, NULL)) return SOURCE_ERR_FALLBACK;
+    for (size_t i = 0; i < idx->count; i++) {
+        const source_index_entry *e = &idx->entries[i];
+        if (!indexable(e) || (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) return SOURCE_ERR_FALLBACK;
+    }
     if (source_oid_eq(&state->head, &state->target)) return 0;
     if (source_refs_commit_tree(odb, &state->target, &to, NULL, NULL)) return SOURCE_ERR_FALLBACK;
     return preflight(state, odb, &from, &to, idx, diff);
@@ -798,20 +798,39 @@ done:
     return rc;
 }
 
+static SWITCH_SETUP bool switch_config(void) {
+    const char *count = getenv("GIT_CONFIG_COUNT");
+    if (!count) return true;
+    static const char names[][2][sizeof("GIT_CONFIG_VALUE_0")] = {
+        {"GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}, {"GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"},
+        {"GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_2"}, {"GIT_CONFIG_KEY_3", "GIT_CONFIG_VALUE_3"},
+        {"GIT_CONFIG_KEY_4", "GIT_CONFIG_VALUE_4"}, {"GIT_CONFIG_KEY_5", "GIT_CONFIG_VALUE_5"}
+    };
+    unsigned limit = (unsigned)(*count - '0');
+    if (limit > sizeof(names) / sizeof(*names) || count[1]) return false;
+    static const char *const values[] = {"/dev/null", "false", "false", "0", "false", "true"};
+    for (unsigned i = 0; i < limit; i++) {
+        const char *key = getenv(names[i][0]);
+        if (!key) return false;
+        int n = source_word_index_ci(key, "core.hooksPath\0core.fsmonitor\0maintenance.auto\0"
+                                          "gc.auto\0core.quotepath\0core.lockfilePid\0");
+        const char *value = getenv(names[i][1]);
+        if (n < 0 || !value || strcmp(value, values[n])) return false;
+    }
+    return true;
+}
+
 static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, switch_state *state) {
     char attrs[SOURCE_PATH_MAX];
     source_config_extra *extra = &state->extra;
     if (source_config_load(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, extra) ||
-        extra->has_worktree || cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks || cfg->hooks_path[0] ||
+        extra->has_worktree || cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks ||
         cfg->has_reftable || cfg->has_promisor || cfg->has_fsmonitor || cfg->autocrlf || cfg->attributes_file[0] ||
         !cfg->symlinks || extra->has_invalid_config || extra->has_onbranch_include || extra->has_attr_tree ||
         (source_xdg_git_path("attributes", attrs, sizeof(attrs)) && !attributes_safe(attrs, NULL)) ||
         !attributes_safe("/etc/gitattributes", NULL) ||
         source_path_join(attrs, sizeof(attrs), repo->common_dir, "info/attributes") ||
         !attributes_safe(attrs, NULL)) return false;
-    static const char *const hooks[] = {"hooks/post-checkout", "hooks/reference-transaction", "hooks/post-index-change"};
-    for (size_t i = 0; i < sizeof(hooks) / sizeof(*hooks); i++)
-        if (source_path_join(attrs, sizeof(attrs), repo->common_dir, hooks[i]) || !access(attrs, X_OK)) return false;
     static const char *const states[] = {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
                             "rebase-merge", "sequencer", "BISECT_LOG"};
     for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++)
@@ -820,6 +839,10 @@ static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, s
 #ifdef __APPLE__
     state->ignore_case = true;
 #endif
+    if (cfg->hooks_path[0]) return !strcmp(cfg->hooks_path, "/dev/null");
+    static const char *const hooks[] = {"hooks/post-checkout", "hooks/reference-transaction", "hooks/post-index-change"};
+    for (size_t i = 0; i < sizeof(hooks) / sizeof(*hooks); i++)
+        if (source_path_join(attrs, sizeof(attrs), repo->common_dir, hooks[i]) || !access(attrs, X_OK)) return false;
     return true;
 }
 
@@ -838,8 +861,9 @@ static int native_switch(switch_state *state) {
     source_repo repo;
     source_config cfg;
     state->repo = &repo;
-    if (source_repo_env() || source_env_any("GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0GIT_ATTR_SOURCE\0") ||
-        source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, state) ||
+    if (source_repo_env() || source_env_any("GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0GIT_ATTR_SOURCE\0"
+                                            "GIT_CONFIG\0GIT_CONFIG_PARAMETERS\0") ||
+        !switch_config() || source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, state) ||
         !getcwd(state->cwd, sizeof(state->cwd))) return SOURCE_ERR_FALLBACK;
     static const char *const paths[SWITCH_PATHS] = {
         [INDEX] = "index", [INDEX_LOCK] = "index.lock", [HEAD_LOCK] = "HEAD.lock",
@@ -891,19 +915,23 @@ static int interruptible_switch(switch_state *state) {
 int source_cmd_switch(int argc, char **argv) {
     bool quiet = false, json = false, delegate = false;
     switch_state state = {0};
+    const char *options = "--json\0--\0--no-guess\0--no-recurse-submodules\0-q\0--quiet\0"
+                          "-c\0--create\0-C\0--force-create\0-d\0--detach\0";
     int out = 1;
     for (int i = 1; i < argc; i++) {
         char *arg = argv[i];
-        int opt = source_word_index(arg, "--json\0-q\0--quiet\0-c\0--create\0-C\0--force-create\0-d\0--detach\0");
+        int opt = source_word_index(arg, options);
         if (!opt) {
             json = true;
             continue;
         }
         argv[out++] = arg;
-        if (opt > 2) {
-            if (state.mode || state.branch) delegate = true;
-            state.mode = opt < 5 ? CREATE : opt < 7 ? RESET : DETACH;
-        } else if (opt > 0) quiet = true;
+        if (opt > 5) {
+            if (state.mode || state.branch || (opt < 10 && argv[i + 1] && *argv[i + 1] == '-')) delegate = true;
+            state.mode = opt < 8 ? CREATE : opt < 10 ? RESET : DETACH;
+        } else if (opt > 3) quiet = true;
+        else if (opt == 1) options = "";
+        else if (opt > 0) continue;
         else if (*arg == '-' && strcmp(arg, "-")) delegate = true;
         else if (!state.branch && state.mode != DETACH) state.branch = arg;
         else if (state.mode && !state.start) state.start = arg;
