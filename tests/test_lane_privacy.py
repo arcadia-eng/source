@@ -45,7 +45,7 @@ def check(root, fmt):
     script.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
     script.chmod(0o755)
     hostile = dict(env, PATH=f"{root}:/usr/bin:/bin", GIT_DIR=str(main / ".git"),
-                   GIT_TRACE=str(marker), GIT_EXTERNAL_DIFF=str(script),
+                   GIT_OBJECT_DIRECTORY=str(root / "absent"), GIT_TRACE=str(marker), GIT_EXTERNAL_DIFF=str(script),
                    GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsmonitor",
                    GIT_CONFIG_VALUE_0=str(script))
 
@@ -76,6 +76,15 @@ def check(root, fmt):
     for oid in ("HEAD", "HEAD~1", "main", base[:10], unrelated, git("rev-parse", "HEAD:tracked"),
                 "0" * len(base), ";touch " + str(marker)):
         expect("base", oid=oid)
+    git("tag", "-am", "tag", "tag")
+    expect("base", oid=git("rev-parse", "refs/tags/tag"))
+    (lane / "tracked").write_text("unstaged")
+    for flag in ("assume-unchanged", "skip-worktree"):
+        git("update-index", "--" + flag, "tracked", cwd=lane)
+        expect("unsupported")
+        git("update-index", "--no-" + flag, "tracked", cwd=lane)
+    expect(names=["tracked"])
+    git("restore", "tracked", cwd=lane)
     if fmt == "sha256":
         return
 
@@ -95,6 +104,10 @@ def check(root, fmt):
            names=["committed", "copy", "delete", "dir/a\nb", "dir/z",
                   "duplicate", "edit", "second", "staged", "tracked"])
 
+    git("config", "core.ignoreCase", "true")
+    (lane / "Hidden").write_text("private payload")
+    expect()
+    (lane / "Hidden").unlink()
     (lane / "hidden").write_text("private payload")
     (lane / "tracked").write_text("new private payload")
     (lane / ' "é\n').write_text("private payload")
@@ -162,7 +175,7 @@ def check(root, fmt):
     git("config", "diff.orderFile", gate)
     (lane / "tracked").write_text("staged")
     git("add", "tracked", cwd=lane)
-    for target in ("index", "HEAD"):
+    for target in ("index", "HEAD", ".git", "config"):
         os.mkfifo(gate)
         with subprocess.Popen(cmd(), env=hostile, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
             deadline = time.monotonic() + 60
@@ -178,6 +191,10 @@ def check(root, fmt):
                 gate.touch()
                 if target == "HEAD":
                     (admin / "HEAD").write_text(moved + "\n")
+                elif target == "config":
+                    os.utime(main / ".git" / "config")
+                elif target == ".git":
+                    os.utime(lane / ".git")
                 else:
                     os.utime(admin / "index")
                 os.close(fd)
