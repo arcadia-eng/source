@@ -25,7 +25,7 @@
 #define SWITCH_SETUP __attribute__((cold))
 #endif
 
-static volatile sig_atomic_t cancelled;
+static _Atomic sig_atomic_t cancelled;
 
 static void cancel_switch(int sig) {
     cancelled = sig;
@@ -111,8 +111,9 @@ static bool distinct_targets(const source_diff *diff, const source_index *idx) {
 typedef struct {
     char temp[64];
     const char *leaf;
-    int fd, status;
+    int fd;
     struct stat expected;
+    bool installed;
 } replacement;
 
 static bool matches(int parent, const char *path, const source_index_entry *entry, source_hash_alg alg,
@@ -225,7 +226,6 @@ static int open_parent(switch_state *state, const source_index *idx, source_diff
 
 static int prepare(const source_index *idx, source_hash_alg alg, source_change *c, replacement *file) {
     const char *path = c->after.path;
-    if (!supported(c->kind == SOURCE_DELETE ? &c->before : &c->after)) return SOURCE_ERR_FALLBACK;
     size_t i = source_index_lower_bound(idx, path, c->after.path_len);
     c->index_pos = i;
     const source_index_entry *e = i < idx->count ? &idx->entries[i] : NULL;
@@ -288,40 +288,6 @@ static bool stage_file(source_odb *odb, source_change *c, replacement *file) {
     return true;
 }
 
-typedef struct {
-    source_odb *odb;
-    const source_diff *diff;
-    replacement *files;
-    const source_index *index;
-    _Atomic size_t next;
-} stage_work;
-
-static void *stage_batch(void *arg) {
-    stage_work *work = arg;
-    for (;;) {
-        size_t i = work->next++;
-        if (i >= work->diff->count) return NULL;
-        source_change *c = &work->diff->items[i];
-        replacement *file = &work->files[i];
-        if (work->index) file->status = prepare(work->index, work->odb->hash_alg, c, file);
-        else if (c->kind != SOURCE_DELETE && !stage_file(work->odb, c, file)) return work;
-    }
-}
-
-static bool stage_files(source_odb *odb, const source_diff *diff, replacement *files, const source_index *index) {
-    stage_work work = {.odb = odb, .diff = diff, .files = files, .index = index};
-    pthread_t workers[3];
-    size_t n = 0;
-    while (n < 3 && diff->count >= 16 * (n + 1) &&
-           !pthread_create(&workers[n], NULL, stage_batch, &work)) n++;
-    bool ok = !stage_batch(&work);
-    while (n) {
-        void *failed;
-        if (pthread_join(workers[--n], &failed) || failed) ok = false;
-    }
-    return ok;
-}
-
 static void close_parents(switch_state *state, bool committed) {
     for (directory *dir = state->dirs; dir; dir = dir->previous) {
         close(dir->fd);
@@ -357,6 +323,98 @@ static int install(const source_change *c, const replacement *file, bool undo) {
         return move_file(file->fd, file->leaf, AT_FDCWD, file->temp, false);
     return move_file(AT_FDCWD, file->temp, file->fd, file->leaf,
                      c->kind != SOURCE_ADD && c->kind != SOURCE_DELETE);
+}
+
+static bool install_file(source_change *c, replacement *file) {
+    if ((c->kind != SOURCE_ADD && !unchanged(file->fd, file->leaf, &file->expected, false)) ||
+        install(c, file, false)) {
+        fprintf(stderr, "cannot install %s\n", c->after.path);
+        return false;
+    }
+    file->installed = true;
+    if (c->kind != SOURCE_DELETE) {
+        struct stat st;
+        if (fstatat(file->fd, file->leaf, &st, AT_SYMLINK_NOFOLLOW) ||
+            !source_index_entry_matches_stat_ex(&c->after, &st, false, true, false)) {
+            fprintf(stderr, "cannot verify installed file: %s\n", c->after.path);
+            return false;
+        }
+        file->expected = st;
+        source_index_entry_set_stat(&c->after, &st);
+    }
+    return true;
+}
+
+enum { WORKERS = 8 };
+
+typedef enum { STAGE, INSTALL, CLEAN } phase;
+
+typedef struct {
+    phase step;
+    switch_state *state;
+    source_odb *odb;
+    const source_index *index;
+    source_diff *diff;
+    replacement *files;
+    _Atomic size_t next;
+} switch_work;
+
+static void *run_batch(void *arg) {
+    switch_work *work = arg;
+    for (;;) {
+        size_t i = work->next++;
+        if (i >= work->diff->count) return NULL;
+        source_change *c = &work->diff->items[i];
+        replacement *file = &work->files[i];
+        switch (work->step) {
+        case STAGE:
+            if (c->kind != SOURCE_DELETE && !stage_file(work->odb, c, file)) goto failed;
+            break;
+        case INSTALL:
+            if (cancelled || !install_file(c, file)) goto failed;
+            break;
+        case CLEAN:
+            if (c->kind != SOURCE_ADD) unlink(file->temp);
+            break;
+        }
+    }
+failed:
+    work->next = work->diff->count;
+    return work;
+}
+
+static int check_files(switch_work *work) {
+    source_diff *diff = work->diff;
+    int rc = SOURCE_OK;
+    for (size_t i = 0; i < diff->count; i++) {
+        if (cancelled) return 1;
+        source_change *c = &diff->items[i];
+        replacement *file = &work->files[i];
+        int err = open_parent(work->state, work->index, diff, c, file);
+        if (err) return err;
+        err = prepare(work->index, work->odb->hash_alg, c, file);
+        if (err == SOURCE_ERR_EXISTS) return err;
+        if (err) rc = err;
+    }
+    return rc;
+}
+
+static int run_phase(switch_work *work, phase step) {
+    work->step = step;
+    work->next = 0;
+    pthread_t workers[WORKERS - 1];
+    size_t n = 0, count = work->diff->count;
+    while (count >= 16 && n < WORKERS - 1 && count >= 4 * (n + 1) &&
+           !pthread_create(&workers[n], NULL, run_batch, work)) n++;
+    int rc = step == STAGE ? check_files(work) : SOURCE_OK;
+    if (rc) work->next = count;
+    bool ok = !rc && !run_batch(work);
+    while (n) {
+        void *failed;
+        if (pthread_join(workers[--n], &failed) || failed) ok = false;
+    }
+    if (rc || ok) return rc;
+    return step == STAGE ? SOURCE_ERR_FALLBACK : 1;
 }
 
 static bool rollback_file(const source_change *c, const replacement *file, source_hash_alg alg) {
@@ -459,7 +517,7 @@ static void *verify_index(void *arg) {
 }
 
 static int preflight(switch_state *state, source_odb *odb, const source_oid *from, const source_oid *to,
-                     const source_index *idx, source_diff *diff, replacement **out) {
+                     const source_index *idx, source_diff *diff) {
     if (idx->has_split_or_sparse || idx->has_unmerged) return SOURCE_ERR_FALLBACK;
     index_check check = {.index = idx, .alg = odb->hash_alg};
     pthread_t verifier;
@@ -477,25 +535,12 @@ static int preflight(switch_state *state, source_odb *odb, const source_oid *fro
         goto done;
     }
     if (!attributes_safe(".gitattributes", idx)) goto done;
-    replacement *files = calloc(diff->count + 1, sizeof(*files));
-    if (!files) goto done;
-    *out = files;
-    source_bump_nofile();
     for (size_t i = 0; i < diff->count; i++) {
-        const char *path = diff->items[i].after.path;
-        if (i && strcmp(diff->items[i - 1].after.path, path) >= 0) goto done;
-        int err = open_parent(state, idx, diff, &diff->items[i], &files[i]);
-        if (err) {
-            rc = err;
-            goto done;
-        }
+        const source_change *c = &diff->items[i];
+        if (!supported(c->kind == SOURCE_DELETE ? &c->before : &c->after) ||
+            (i && strcmp(diff->items[i - 1].after.path, c->after.path) >= 0)) goto done;
     }
-    if (!stage_files(odb, diff, files, idx)) goto done;
     rc = SOURCE_OK;
-    for (size_t i = 0; i < diff->count; i++) {
-        if (files[i].status) rc = files[i].status;
-        if (rc == SOURCE_ERR_EXISTS) break;
-    }
 done:
     if (parallel) pthread_join(verifier, NULL);
     return check.valid ? rc : SOURCE_ERR_FORMAT;
@@ -524,8 +569,13 @@ static int create_lock(const char *path) {
     return open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
 }
 
-static int checkout(source_odb *odb, const source_index *idx, const source_diff *diff,
-                    switch_state *state, const char *sym, replacement *files) {
+static int exchange_index(const switch_state *state) {
+    return move_file(AT_FDCWD, state->path[INDEX_LOCK], AT_FDCWD, state->path[INDEX], true);
+}
+
+static int checkout(source_odb *odb, const source_index *idx, source_diff *diff,
+                    switch_state *state, const char *sym) {
+    switch_work work = {.state = state, .odb = odb, .index = idx, .diff = diff};
     int rc = SOURCE_ERR_FALLBACK;
     const source_repo *repo = state->repo;
     const char *head = state->path[HEAD_FILE], *log = state->path[HEAD_LOG];
@@ -534,7 +584,6 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     bool locked_target = false;
     source_buf ident = {0};
     source_buf line = {0};
-    size_t installed = 0;
     char stage[] = ".source-XXXXXX";
     bool staged = false;
     if (snprintf(target_lock, sizeof(target_lock), "%s/%s.lock", repo->common_dir, state->ref) >= SOURCE_PATH_MAX)
@@ -563,11 +612,17 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     close(fd);
     source_oid current;
     if (!resolve_target(state, odb->hash_alg, &current) || !source_oid_eq(&current, &state->target)) goto done;
-    if (!mkdtemp(stage)) goto done;
-    staged = true;
-    for (size_t i = 0; i < diff->count; i++)
-        snprintf(files[i].temp, sizeof(files[i].temp), "%s/%zu", stage, i);
-    if (cancelled || !stage_files(odb, diff, files, NULL)) goto done;
+    if (diff->count) {
+        work.files = calloc(diff->count, sizeof(*work.files));
+        if (!work.files || !mkdtemp(stage)) goto done;
+        source_bump_nofile();
+        staged = true;
+        for (size_t i = 0; i < diff->count; i++)
+            snprintf(work.files[i].temp, sizeof(work.files[i].temp), "%s/%zu", stage, i);
+        if (cancelled) goto done;
+        rc = run_phase(&work, STAGE);
+        if (rc) goto done;
+    }
     rc = 1;
     char registration[SOURCE_PATH_MAX];
     if (cancelled || source_path_join(registration, sizeof(registration), repo->common_dir, "source-worktree.lock"))
@@ -582,42 +637,21 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     rc = check_branch(state);
     if (rc) goto done;
     rc = 1;
-    while (installed < diff->count) {
-        if (cancelled) goto done;
-        replacement *file = &files[installed];
-        source_change *c = &diff->items[installed];
-        if ((c->kind != SOURCE_ADD && !unchanged(file->fd, file->leaf, &file->expected, false)) ||
-            install(c, file, false)) {
-            fprintf(stderr, "cannot install %s\n", c->after.path);
-            goto done;
-        }
-        installed++;
-        if (c->kind != SOURCE_DELETE) {
-            struct stat st;
-            if (fstatat(file->fd, file->leaf, &st, AT_SYMLINK_NOFOLLOW) ||
-                !source_index_entry_matches_stat_ex(&c->after, &st, false, true, false)) {
-                fprintf(stderr, "cannot verify installed file: %s\n", c->after.path);
-                goto done;
-            }
-            file->expected = st;
-            source_index_entry_set_stat(&c->after, &st);
-        }
-    }
-    if (cancelled) goto done;
-    if (update_index(state, idx, diff, odb->hash_alg)) {
+    if ((diff->count && run_phase(&work, INSTALL)) || cancelled) goto done;
+    if (diff->count && update_index(state, idx, diff, odb->hash_alg)) {
         fprintf(stderr, "cannot write index\n");
         goto done;
     }
     int closed = close(state->index_fd);
     state->index_fd = -1;
     if (cancelled) goto done;
-    if (closed || move_file(AT_FDCWD, state->path[INDEX_LOCK], AT_FDCWD, state->path[INDEX], true)) {
+    if (closed || (diff->count && exchange_index(state))) {
         perror(state->path[INDEX]);
         goto done;
     }
     if (cancelled || rename(state->path[HEAD_LOCK], head)) {
         if (!cancelled) perror(head);
-        if (move_file(AT_FDCWD, state->path[INDEX_LOCK], AT_FDCWD, state->path[INDEX], true)) {
+        if (diff->count && exchange_index(state)) {
             fprintf(stderr, "cannot restore index, original at %s\n", state->path[INDEX_LOCK]);
             state->path[INDEX_LOCK][0] = 0;
         }
@@ -628,19 +662,21 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     if (log_fd >= 0 && source_write_all(log_fd, line.data, line.len)) perror(log);
 done:
     if (guard >= 0) close(guard);
-    if (staged) {
+    if (staged && !rc) run_phase(&work, CLEAN);
+    if (staged && rc) {
         for (size_t i = diff->count; i > 0;) {
             i--;
             const source_change *c = &diff->items[i];
-            replacement *file = &files[i];
-            if (rc && i < installed && !rollback_file(c, file, odb->hash_alg)) {
+            replacement *file = &work.files[i];
+            if (file->installed && !rollback_file(c, file, odb->hash_alg)) {
                 fprintf(stderr, "cannot restore %s (staging path %s)\n", c->after.path, file->temp);
                 continue;
             }
-            if (c->kind != (rc ? SOURCE_DELETE : SOURCE_ADD)) unlink(file->temp);
+            if (c->kind != SOURCE_DELETE) unlink(file->temp);
         }
-        if (rmdir(stage)) perror(stage);
     }
+    if (staged && rmdir(stage)) perror(stage);
+    free(work.files);
     if (locked_target) unlink(target_lock);
     if (log_fd >= 0) close(log_fd);
     source_buf_free(&line);
@@ -688,11 +724,9 @@ static SWITCH_SETUP int switch_locked(switch_state *state, source_odb *odb) {
     source_index idx;
     if (source_index_read(state->path[INDEX], alg, &idx)) return SOURCE_ERR_FALLBACK;
     source_diff diff = {0};
-    replacement *files = NULL;
-    rc = preflight(state, odb, &from, &to, &idx, &diff, &files);
+    rc = preflight(state, odb, &from, &to, &idx, &diff);
     if (cancelled) rc = 1;
-    if (!rc) rc = checkout(odb, &idx, &diff, state, sym, files);
-    free(files);
+    if (!rc) rc = checkout(odb, &idx, &diff, state, sym);
     close_parents(state, !rc);
     source_diff_free(&diff);
     source_index_free(&idx);
