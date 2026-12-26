@@ -10,6 +10,7 @@
 #include "worktree.h"
 #include <errno.h>
 #include <fnmatch.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,12 +18,13 @@
 #include <unistd.h>
 
 enum { TYPE, EXISTS, SIZE, PRETTY, CHECK, BATCH, LIST, SHOW, MEDIUM, RAW, ONELINE, HASH, SUBJECT, HASH_SUBJECT };
-enum { CURRENT = 16, LOCAL = CURRENT | 1, REMOTE = CURRENT | 2, ALL = LOCAL | REMOTE, TAG = CURRENT | 4 };
+enum { CURRENT = 16, LOCAL = CURRENT | 1, REMOTE = CURRENT | 2, ALL = LOCAL | REMOTE, TAG = CURRENT | 4, EACH = CURRENT | 8 };
 
 typedef struct {
     int mode;
     unsigned flags;
-    char **filters;
+    char **filters, *format;
+    int limit, need;
     source_buf out, paths;
     char name[SOURCE_PATH_MAX];
     source_repo repo;
@@ -374,8 +376,158 @@ missing:
     return 128;
 }
 
+static const char prefixes[][14] = {"refs/heads/", "refs/remotes/", "refs/tags/", "refs/"};
+
+static SOURCE_COLD bool number(const char *s, int *out) {
+    char *end;
+    long n = strtol(s, &end, 10);
+    *out = (int)n;
+    return end != s && !*end && *out == n;
+}
+
+static SOURCE_COLD int short_ref(reader *r, const char *name) {
+    const char *s = name;
+    for (unsigned i = 0; i < 4; i++) {
+        const char *shorter = source_strip_key_prefix(name, prefixes[i]);
+        if (!shorter)
+            continue;
+        const char *tail = strrchr(shorter, '/');
+        if (i == 1 && tail && !strcmp(tail, "/HEAD"))
+            return source_buf_append(&r->out, shorter, (size_t)(tail - shorter));
+        s = i < 3 && source_refs_is_ambiguous_name(r->repo.git_dir, r->repo.common_dir, r->db.hash_alg, shorter) ?
+            name + 5 : shorter;
+        break;
+    }
+    return source_buf_append_str(&r->out, s);
+}
+
+enum { REF_NAME, REF_SHORT, SYM_NAME, SYM_SHORT, HEAD_MARK, OBJ_NAME, OBJ_TYPE, OBJ_SIZE, PARENTS, CONTENTS };
+
+static SOURCE_COLD bool format_ref(reader *r, const char *name, const char *head, const source_oid *oid) {
+    source_buf *out = &r->out;
+    char hex[SOURCE_OID_MAX_HEXSZ + 1];
+    source_obj_type type = 0;
+    size_t size = 0;
+    uint8_t *raw = NULL;
+    char *body = "";
+    bool ok = false;
+    if (oid)
+        source_oid_to_hex(oid, hex);
+    for (char *p = r->format; *p; ) {
+        char c = *p++;
+        if (c != '%' || *p != '(') {
+            if (c == '%') {
+                unsigned byte;
+                if (*p == '%')
+                    p++;
+                else if (strspn(p, "0123456789abcdefABCDEF") >= 2 && sscanf(p, "%2x", &byte) == 1) {
+                    c = (char)byte;
+                    p += 2;
+                }
+            }
+            if (oid && source_buf_append_ch(out, c))
+                goto done;
+            continue;
+        }
+        char *atom = ++p;
+        p = strchr(p, ')');
+        if (!p)
+            goto done;
+        *p = 0;
+        int id = source_word_index(atom, "refname\0refname:short\0symref\0symref:short\0HEAD\0objectname\0"
+                                         "objecttype\0objectsize\0parent\0contents\0subject\0contents:subject\0");
+        int strip = 0;
+        if (id < 0) {
+            const char *n = source_strip_key_prefix(atom, "refname:strip=");
+            if (!n)
+                n = source_strip_key_prefix(atom, "refname:lstrip=");
+            if (n && number(n, &strip))
+                id = REF_NAME;
+        }
+        *p++ = ')';
+        if (id < 0)
+            goto done;
+        if (!oid) {
+            if (id > r->need)
+                r->need = id;
+            continue;
+        }
+        if (id >= OBJ_TYPE && !type) {
+            if (r->need == OBJ_TYPE ? source_odb_read_header(&r->db, oid, &type) :
+                                      source_odb_read(&r->db, oid, &type, &raw, &size))
+                goto done;
+            if (raw && (type == SOURCE_OBJ_COMMIT || type == SOURCE_OBJ_TAG)) {
+                body = strstr((char *)raw, "\n\n");
+                if (!body)
+                    goto done;
+                *body++ = 0;
+                body += strspn(body, "\n");
+            }
+        }
+        const char *s = name;
+        if (id < HEAD_MARK) {
+            if (id >= SYM_NAME) {
+                if (!source_read_symref_joined(r->repo.common_dir, name, r->name, sizeof(r->name)))
+                    continue;
+                s = r->name;
+            }
+            if (id == REF_SHORT || id == SYM_SHORT) {
+                if (short_ref(r, s))
+                    goto done;
+                continue;
+            }
+            if (strip < 0) {
+                strip++;
+                for (const char *q = s; *q; q++)
+                    strip += *q == '/';
+            }
+            while (strip-- > 0 && *s) {
+                s += strcspn(s, "/");
+                s += *s != 0;
+            }
+        } else if (id == HEAD_MARK) {
+            s = !strcmp(head, name) ? "*" : " ";
+        } else if (id == OBJ_NAME) {
+            s = hex;
+        } else if (id == OBJ_TYPE) {
+            s = kinds[type];
+        } else if (id == OBJ_SIZE) {
+            if (source_buf_appendf(out, "%zu", size))
+                goto done;
+            continue;
+        } else if (id == PARENTS) {
+            if (type == SOURCE_OBJ_COMMIT) {
+                const char *q = (char *)raw, *sep = "";
+                while ((q = strstr(q, "\nparent "))) {
+                    q += 8;
+                    if (source_buf_appendf(out, "%s%.*s", sep, oid->len * 2, q))
+                        goto done;
+                    sep = " ";
+                }
+            }
+            continue;
+        } else if (id == CONTENTS) {
+            s = body;
+        } else {
+            for (s = body; *s; s++) {
+                if (*s == '\n' && (!s[1] || s[1] == '\n'))
+                    break;
+                if (source_buf_append_ch(out, *s == '\n' ? ' ' : *s))
+                    goto done;
+            }
+            continue;
+        }
+        if (source_buf_append_str(out, s))
+            goto done;
+    }
+    ok = !oid || !source_buf_append_ch(out, '\n');
+done:
+    free(raw);
+    return ok;
+}
+
 static SOURCE_COLD int options(reader *r, char **args, const char **rev) {
-    if (**args == 'b' || **args == 't' || **args == 'l') {
+    if (**args != 's' && **args != 'c') {
         int mode = LIST;
         if (**args == 'l') {
             const char *bits = "rdtz";
@@ -395,10 +547,25 @@ static SOURCE_COLD int options(reader *r, char **args, const char **rev) {
             if (!(*rev = *args++))
                 return -1;
         } else {
-            bool list = false;
-            mode = **args == 'b' ? LOCAL : TAG;
+            bool list = **args == 'f';
+            mode = list ? EACH : **args == 'b' ? LOCAL : TAG;
             while (*++args && **args == '-' && strcmp(*args, "--")) {
-                int i = source_word_index(*args, "-l\0--list\0-r\0--remotes\0-a\0--all\0--show-current\0");
+                char *s = *args;
+                if (mode == EACH) {
+                    if (!strncmp(s, "--format=", 9))
+                        r->format = s + 9;
+                    else if (!strncmp(s, "--count=", 8)) {
+                        if (!number(s + 8, &r->limit) || r->limit < 0)
+                            return -1;
+                    } else {
+                        int sort = source_word_index(s, "--sort=refname\0--sort=-refname\0");
+                        if (sort < 0)
+                            return -1;
+                        r->flags = (unsigned)sort;
+                    }
+                    continue;
+                }
+                int i = source_word_index(s, "-l\0--list\0-r\0--remotes\0-a\0--all\0--show-current\0");
                 if (i < 0 || (mode == TAG && i >= 2))
                     return -1;
                 if (i < 2)
@@ -454,11 +621,15 @@ static SOURCE_COLD int options(reader *r, char **args, const char **rev) {
 
 typedef struct {
     char *name;
-    bool loose;
+    char *hex;
 } ref;
 
 static int compare_refs(const void *a, const void *b) {
     return strcmp(((const ref *)a)->name, ((const ref *)b)->name);
+}
+
+static int reverse_refs(const void *a, const void *b) {
+    return compare_refs(b, a);
 }
 
 static SOURCE_COLD bool scan(source_buf *refs, const char *common, const char *dir) {
@@ -479,7 +650,7 @@ static SOURCE_COLD bool scan(source_buf *refs, const char *common, const char *d
         if (entry->d_type == DT_DIR)
             ok = scan(refs, common, file);
         else if (source_refs_is_valid_branch_name(file)) {
-            ok = !source_buf_append(refs, &(ref){file, true}, sizeof(ref));
+            ok = !source_buf_append(refs, &(ref){file, NULL}, sizeof(ref));
             if (ok)
                 continue;
         }
@@ -489,12 +660,16 @@ static SOURCE_COLD bool scan(source_buf *refs, const char *common, const char *d
     return ok;
 }
 
-static SOURCE_COLD bool matches(char **patterns, const char *name) {
+static SOURCE_COLD bool matches(char **patterns, const char *name, bool each) {
     if (!*patterns)
         return true;
-    for (; *patterns; patterns++)
-        if (!fnmatch(*patterns, name, 0))
+    for (; *patterns; patterns++) {
+        const char *s = *patterns;
+        const char *tail = each && *s ? source_strip_key_prefix(name, s) : NULL;
+        if ((tail && (!*tail || *tail == '/' || tail[-1] == '/')) ||
+            !fnmatch(s, name, each && !strstr(s, "**") ? FNM_PATHNAME : 0))
             return true;
+    }
     return false;
 }
 
@@ -502,35 +677,36 @@ static SOURCE_COLD int list_refs(reader *r) {
     int mode = r->mode;
     const char *common = r->repo.common_dir;
     char head[SOURCE_PATH_MAX];
-    bool attached = source_read_head_symref(r->repo.git_dir, head, sizeof(head), NULL, 0);
+    bool each = mode == EACH;
+    bool attached = source_read_head_symref(r->repo.git_dir, r->name, sizeof(r->name), head, sizeof(head));
     if (mode == CURRENT) {
         if (attached)
-            puts(head);
+            puts(r->name);
         return 0;
     }
     bool local = (mode & 1) != 0;
-    if ((local && !attached) || isatty(STDOUT_FILENO))
+    if ((local && !attached) || (!each && isatty(STDOUT_FILENO)))
         return -1;
-    source_buf refs = {0}, checked = {0};
-    bool ok = true;
-    static const char prefixes[][14] = {"refs/heads/", "refs/remotes/", "refs/tags/"};
+    source_buf *refs = &r->paths;
+    bool ok = !each || !strcmp(common, r->repo.git_dir) || scan(refs, r->repo.git_dir, "refs/");
     char *packed = source_read_joined_trimmed_alloc(common, "packed-refs"), *p = packed;
-    for (char *s = NULL; ok; ) {
-        for (unsigned i = 0; i < 3; i++) {
+    char *line = NULL, *s = NULL;
+    for (;;) {
+        for (unsigned i = 0; ok && i < 4; i++) {
             if (!((mode >> i) & 1))
                 continue;
             if (!s)
-                ok = ok && scan(&refs, common, prefixes[i]);
+                ok = scan(refs, common, prefixes[i]);
             else if (source_strip_key_prefix(s, prefixes[i]))
-                ok = !source_buf_append(&refs, &(ref){s, false}, sizeof(ref));
+                ok = !source_buf_append(refs, &(ref){s, line}, sizeof(ref));
         }
         do {
-            char *line = strsep(&p, "\n");
+            line = strsep(&p, "\n");
             if (!line)
                 goto collected;
             s = strchr(line, ' ');
-        } while (!s);
-        s++;
+        } while (!s || *line == '#');
+        *s++ = 0;
     }
 collected:
     if (local) {
@@ -539,32 +715,44 @@ collected:
         const char *admin = common;
         do {
             if (source_read_symref_joined(admin, "HEAD", r->name, sizeof(r->name)))
-                ok = ok && !source_buf_appendf(&checked, "%s\n", r->name);
+                ok = ok && !source_buf_appendf(&r->out, "%s\n", r->name);
             admin = wt;
         } while (d && source_readdir_joined(d, dir, wt, sizeof(wt)));
         if (d)
             closedir(d);
     }
-    ref *items = (ref *)refs.data;
-    size_t count = refs.len / sizeof(ref);
+    unsigned left = r->limit ? (unsigned)r->limit : UINT_MAX;
+    ref *items = (ref *)refs->data;
+    size_t count = refs->len / sizeof(ref);
     if (items)
-        qsort(items, count, sizeof(ref), compare_refs);
+        qsort(items, count, sizeof(ref), r->flags ? reverse_refs : compare_refs);
     for (size_t i = 0; i < count; i++) {
-        char *name = items[i].name;
-        bool loose = items[i].loose;
-        if (i + 1 < count && !strcmp(name, items[i + 1].name)) {
-            if (loose)
-                items[i + 1] = items[i];
+        ref *item = items + i;
+        char *name = item->name;
+        bool loose = !item->hex;
+        if (i + 1 < count && !strcmp(name, item[1].name)) {
+            if (item[1].hex)
+                item[1] = *item;
+            else if (loose)
+                free(name);
             continue;
         }
         bool peer = name[5] == 'r';
-        const char *short_name = name + (mode == TAG ? 10 : peer ? 13 : 11);
-        if (ok && matches(r->filters, short_name)) {
-            if (mode == TAG) {
+        const char *short_name = each ? name : name + (mode == TAG ? 10 : peer ? 13 : 11);
+        if (ok && left && matches(r->filters, short_name, each)) {
+            if (each) {
+                source_oid oid;
+                int rc = loose ? source_refs_resolve_ref(r->repo.git_dir, common, r->db.hash_alg, name, &oid) :
+                                 source_oid_from_hex(item->hex, strlen(item->hex), r->db.hash_alg, &oid);
+                if (rc != SOURCE_ERR_NOTFOUND) {
+                    ok = !rc && format_ref(r, name, head, &oid);
+                    left--;
+                }
+            } else if (mode == TAG) {
                 puts(short_name);
             } else {
-                char mark = !peer && !strcmp(short_name, head) ? '*' :
-                            source_lines_contain(checked.data, checked.len, name, strlen(name)) ? '+' : ' ';
+                char mark = !peer && !strcmp(name, head) ? '*' :
+                            source_lines_contain(r->out.data, r->out.len, name, strlen(name)) ? '+' : ' ';
                 const char *target = loose && source_read_symref_joined(common, name, r->name, sizeof(r->name)) ?
                     source_strip_key_prefix(r->name, peer ? prefixes[1] : prefixes[0]) : NULL;
                 printf("%c %s%s%s\n", mark, peer && mode == ALL ? name + 5 : short_name, target ? " -> " : "", target ? target : "");
@@ -574,8 +762,8 @@ collected:
             free(name);
     }
     free(packed);
-    source_buf_free(&checked);
-    source_buf_free(&refs);
+    if (!each)
+        r->out.len = 0;
     return ok ? 0 : -1;
 }
 
@@ -584,20 +772,26 @@ SOURCE_COLD __attribute__((noinline)) int source_show_main(char **args) {
     reader r;
     r.flags = 0;
     r.filters = NULL;
+    r.limit = r.need = 0;
     r.out = r.paths = (source_buf){0};
+    char format[] = "%(objectname) %(objecttype)\t%(refname)";
+    r.format = format;
     r.mode = options(&r, args, &rev);
     source_repo *repo = &r.repo;
     source_config cfg;
-    if (r.mode < 0 || source_repo_env() || source_repo_discover(NULL, repo) ||
+    if (r.mode < 0 || (r.mode == EACH && !format_ref(&r, NULL, NULL, NULL)) ||
+        source_repo_env() || source_repo_discover(NULL, repo) ||
         source_config_load(repo->git_dir, repo->common_dir, NULL, NULL, &cfg, NULL) || cfg.has_reftable)
         return -1;
-    if (r.mode >= CURRENT)
-        return list_refs(&r);
+    r.db.hash_alg = cfg.hash_alg;
+    bool objects = r.mode < CURRENT || r.need >= OBJ_TYPE;
     if ((r.mode == LIST && !repo->is_bare && (!getcwd(r.name, sizeof(r.name)) || strcmp(r.name, repo->top_level))) ||
-        source_odb_open(&r.db, repo->common_dir, cfg.hash_alg))
+        (objects && source_odb_open(&r.db, repo->common_dir, cfg.hash_alg)))
         return -1;
     int rc = 0;
-    if (rev) {
+    if (r.mode >= CURRENT) {
+        rc = list_refs(&r);
+    } else if (rev) {
         rc = object(&r, rev);
     } else {
         char *line = NULL;
@@ -614,7 +808,8 @@ SOURCE_COLD __attribute__((noinline)) int source_show_main(char **args) {
             rc = 128;
     }
     source_buf_free(&r.paths);
-    source_odb_close(&r.db);
+    if (objects)
+        source_odb_close(&r.db);
     if (rc)
         r.out.len = 0;
     source_flush_buf_stdout(&r.out);

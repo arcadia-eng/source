@@ -19,6 +19,10 @@ ifeq ($(UNAME_S),Linux)
   STRIP_FLAGS := --strip-all -R .comment $(filter --strip-section-headers,$(shell $(STRIP) --help))
   REL_GC_CFLAGS := -flto -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden -fmerge-all-constants
   REL_GC_LDFLAGS := -flto -Wl,--gc-sections -Wl,-z,max-page-size=4096 -Wl,-z,noseparate-code -Wl,--build-id=none
+  ifneq ($(filter aarch64-%,$(shell $(CC) $(ARCH_FLAGS) -dumpmachine)),)
+    A53_FIX := -Wl,--fix-cortex-a53-843419=adr
+    REL_GC_LDFLAGS += $(shell printf 'int main(void){return 0;}\n' | $(CC) $(ARCH_FLAGS) $(LDFLAGS) $(A53_FIX) -x c - -o /dev/null 2>/dev/null && printf '%s' '$(A53_FIX)')
+  endif
   ifeq ($(findstring clang,$(shell $(CC) --version)),)
     HELPER_LDFLAGS := -flto-partition=one
   endif
