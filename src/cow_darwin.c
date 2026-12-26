@@ -1517,16 +1517,16 @@ static void *darwin_pipeline_worker(void *arg) {
             if (p->err != SOURCE_OK) {
                 goto stop;
             }
+            if (p->scan_next < p->scan_count) {
+                task = p->scan_tasks[p->scan_next++];
+                stage = APFS_SCAN;
+                break;
+            }
             if (p->q_head[1] < p->q[1].count && !p->cloning) {
                 clone_dir = ((apfs_dir **)p->q[1].items)[p->q_head[1]++];
                 p->cloning = true;
                 p->producers++;
                 stage = APFS_CLONE;
-                break;
-            }
-            if (p->scan_next < p->scan_count) {
-                task = p->scan_tasks[p->scan_next++];
-                stage = APFS_SCAN;
                 break;
             }
             if (p->q_head[0] < p->q[0].count) {

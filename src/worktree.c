@@ -1032,6 +1032,9 @@ static SOURCE_WT_COLD bool record_wt_lock(int fd, char *buf, const char *target)
         errno = EINVAL;
         return false;
     }
+    if (target == NULL) {
+        return true;
+    }
     int len = snprintf(buf, SOURCE_PATH_MAX, "pid=%d started=%lld target=%.4000s\n",
                        (int)getpid(), (long long)time(NULL), target);
     return len > 0 && len < SOURCE_PATH_MAX && ftruncate(fd, 0) == 0 && pwrite(fd, buf, (size_t)len, 0) == len;
@@ -1552,8 +1555,8 @@ static SOURCE_WT_COLD int acquire_wt_lock(add_ctx *a, bool json) {
     long long holder_started = 0;
     int delay = 2;
     while (fd >= 0 && !g_source_cancel) {
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-            if (!record_wt_lock(fd, a->scratch2, a->dest_abs)) {
+        if (flock(fd, (a->detach ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0) {
+            if (!record_wt_lock(fd, a->scratch2, a->detach ? NULL : a->dest_abs)) {
                 break;
             }
             return fd;
