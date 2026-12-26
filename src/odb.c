@@ -105,7 +105,7 @@ static SOURCE_COLD int add_pack_from_dir(source_odb *odb, const char *pack_dir, 
     size_t count = cand->obj_count;
     size_t fixed = header + 256 * 4 + count * (rawsz + (v2 ? 8u : 4u));
     size_t end = cand->idx_len - 2 * rawsz;
-    if (fixed > end || (v2 ? !odb->lazy && !valid_offsets(cand->idx_map + fixed - count * 4, 4, count, end - fixed) : fixed != end)) {
+    if (fixed > end || (v2 ? !valid_offsets(cand->idx_map + fixed - count * 4, 4, count, end - fixed) : fixed != end)) {
         goto done;
     }
     int mapped = odb->lazy ? SOURCE_OK : map_pack(odb, cand);
@@ -172,7 +172,7 @@ static SOURCE_COLD void load_midx(source_odb *odb, const char *obj_dir) {
     uint8_t chunk_count = map[6];
     size_t table_end = 12u + ((size_t)chunk_count + 1u) * 12u;
     if (source_get_be32(map) != 0x4d494458u || map[4] != 1 ||
-        map[5] != want_ver || table_end + rawsz > len) {
+        map[5] != want_ver || table_end + rawsz > len || source_get_be32(map + table_end - 12) != 0) {
         goto fail;
     }
     mx->pack_count = source_get_be32(map + 8);
@@ -188,6 +188,10 @@ static SOURCE_COLD void load_midx(source_odb *odb, const char *obj_dir) {
         size_t clen = (size_t)(next_off - off);
         const uint8_t *ptr = map + off;
         uint32_t tag = source_get_be32(ce);
+        if (!tag) goto fail;
+        for (const uint8_t *prev = map + 12; prev < ce; prev += 12) {
+            if (source_get_be32(prev) == tag) goto fail;
+        }
         if (tag == 0x504e414du) {
             pnam = ptr;
             pnam_len = clen;
@@ -207,7 +211,7 @@ static SOURCE_COLD void load_midx(source_odb *odb, const char *obj_dir) {
     uint32_t count;
     if (pnam == NULL || mx->oidf == NULL || mx->oidl == NULL || mx->ooff == NULL ||
         !read_fanout(mx->oidf, &count) || oidl_len != count * rawsz || ooff_len != (size_t)count * 8 ||
-        (!odb->lazy && mx->loff != NULL && !valid_offsets(mx->ooff + 4, 8, count, mx->loff_len))) {
+        (mx->loff != NULL && !valid_offsets(mx->ooff + 4, 8, count, mx->loff_len))) {
         goto fail;
     }
     mx->pack_map_idx = malloc((size_t)mx->pack_count * sizeof(size_t));

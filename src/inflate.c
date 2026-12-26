@@ -4,6 +4,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int zlib_header(const uint8_t *src) {
+    uint8_t cmf = src[0], flg = src[1];
+    if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u || (((uint32_t)cmf << 8) | flg) % 31u != 0u) {
+        return SOURCE_ERR_FORMAT;
+    }
+    return (flg & 0x20u) ? SOURCE_ERR_UNSUPPORTED : SOURCE_OK;
+}
+
 #if defined(SOURCE_USE_SYS_ZLIB)
 #include <limits.h>
 #include <zlib.h>
@@ -148,14 +156,8 @@ int source_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst,
     if (src == NULL || src_len < 2 || (max_out > 0 && dst == NULL)) {
         return SOURCE_ERR_FORMAT;
     }
-    uint8_t cmf = src[0];
-    uint8_t flg = src[1];
-    if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u || ((((uint32_t)cmf << 8) | flg) % 31u) != 0u) {
-        return SOURCE_ERR_FORMAT;
-    }
-    if ((flg & 0x20u) != 0u) {
-        return SOURCE_ERR_UNSUPPORTED;
-    }
+    int rc = zlib_header(src);
+    if (rc) return rc;
     if (max_out == 0) {
         return SOURCE_OK;
     }
@@ -487,15 +489,8 @@ static int inf_run_zlib(inf_state *s, size_t *consumed_out) {
     if (s->src == NULL || s->src_len < (s->stop_at_cap ? 2u : 6u)) {
         return SOURCE_ERR_FORMAT;
     }
-    uint8_t cmf = s->src[0];
-    uint8_t flg = s->src[1];
-    if ((cmf & 0x8fu) != 8u ||
-        ((((uint32_t)cmf << 8) | flg) % 31u) != 0u) {
-        return SOURCE_ERR_FORMAT;
-    }
-    if ((flg & 0x20u) != 0u) {
-        return SOURCE_ERR_UNSUPPORTED;
-    }
+    int header_rc = zlib_header(s->src);
+    if (header_rc) return header_rc;
     if (s->stop_at_cap && s->dst_cap == 0) {
         return SOURCE_OK;
     }
