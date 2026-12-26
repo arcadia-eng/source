@@ -40,13 +40,13 @@ struct directory {
     bool created, prune;
 };
 
+enum { INDEX, INDEX_LOCK, HEAD_LOCK, HEAD_FILE, HEAD_LOG, SWITCH_PATHS };
+
 typedef struct {
     const source_repo *repo;
     const char *ref;
     char cwd[SOURCE_PATH_MAX];
-    char index[SOURCE_PATH_MAX];
-    char lock[SOURCE_PATH_MAX];
-    char head_lock[SOURCE_PATH_MAX];
+    char path[SWITCH_PATHS][SOURCE_PATH_MAX];
     int index_fd;
     source_config_extra extra;
     source_oid head, target;
@@ -380,7 +380,7 @@ static int rebuild_index(const switch_state *state, const source_index *idx,
         if (c->kind != SOURCE_ADD) i++;
         if (c->kind != SOURCE_DELETE) entries[count++] = c->after;
     }
-    int rc = source_index_write(state->lock, (int)idx->version, alg, entries, count, false);
+    int rc = source_index_write(state->path[INDEX_LOCK], (int)idx->version, alg, entries, count, false);
     free(entries);
     return rc;
 }
@@ -522,7 +522,7 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
                     switch_state *state, const char *sym, replacement *files) {
     int rc = SOURCE_ERR_FALLBACK;
     const source_repo *repo = state->repo;
-    char head[SOURCE_PATH_MAX], log[SOURCE_PATH_MAX];
+    const char *head = state->path[HEAD_FILE], *log = state->path[HEAD_LOG];
     char target_lock[SOURCE_PATH_MAX];
     int log_fd = -1, guard = -1;
     bool locked_target = false;
@@ -531,9 +531,7 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     size_t installed = 0;
     char stage[] = ".source-XXXXXX";
     bool staged = false;
-    if (source_path_join(head, sizeof(head), repo->git_dir, "HEAD") ||
-        source_path_join(log, sizeof(log), repo->git_dir, "logs/HEAD") ||
-        snprintf(target_lock, sizeof(target_lock), "%s/%s.lock", repo->common_dir, state->ref) >= SOURCE_PATH_MAX)
+    if (snprintf(target_lock, sizeof(target_lock), "%s/%s.lock", repo->common_dir, state->ref) >= SOURCE_PATH_MAX)
         goto done;
     log_fd = open(log, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (log_fd < 0 && errno != ENOENT) goto done;
@@ -607,19 +605,19 @@ static int checkout(source_odb *odb, const source_index *idx, const source_diff 
     int closed = close(state->index_fd);
     state->index_fd = -1;
     if (cancelled) goto done;
-    if (closed || move_file(AT_FDCWD, state->lock, AT_FDCWD, state->index, true)) {
-        perror(state->index);
+    if (closed || move_file(AT_FDCWD, state->path[INDEX_LOCK], AT_FDCWD, state->path[INDEX], true)) {
+        perror(state->path[INDEX]);
         goto done;
     }
-    if (cancelled || rename(state->head_lock, head)) {
+    if (cancelled || rename(state->path[HEAD_LOCK], head)) {
         if (!cancelled) perror(head);
-        if (move_file(AT_FDCWD, state->lock, AT_FDCWD, state->index, true)) {
-            fprintf(stderr, "cannot restore index, original at %s\n", state->lock);
-            state->lock[0] = 0;
+        if (move_file(AT_FDCWD, state->path[INDEX_LOCK], AT_FDCWD, state->path[INDEX], true)) {
+            fprintf(stderr, "cannot restore index, original at %s\n", state->path[INDEX_LOCK]);
+            state->path[INDEX_LOCK][0] = 0;
         }
         goto done;
     }
-    state->head_lock[0] = 0;
+    state->path[HEAD_LOCK][0] = 0;
     rc = SOURCE_OK;
     if (log_fd >= 0 && source_write_all(log_fd, line.data, line.len)) perror(log);
 done:
@@ -645,7 +643,7 @@ done:
 }
 
 static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, switch_state *state) {
-    char hook[SOURCE_PATH_MAX], attrs[SOURCE_PATH_MAX];
+    char attrs[SOURCE_PATH_MAX];
     source_config_extra *extra = &state->extra;
     if (source_config_load(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, extra) ||
         extra->has_worktree || cfg->sparse_checkout || cfg->has_content_filter || cfg->has_config_hooks || cfg->hooks_path[0] ||
@@ -655,10 +653,10 @@ static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, s
         !attributes_safe("/etc/gitattributes", NULL) ||
         source_path_join(attrs, sizeof(attrs), repo->common_dir, "info/attributes") ||
         !attributes_safe(attrs, NULL)) return false;
-    const char *hooks[] = {"hooks/post-checkout", "hooks/reference-transaction", "hooks/post-index-change"};
+    static const char *const hooks[] = {"hooks/post-checkout", "hooks/reference-transaction", "hooks/post-index-change"};
     for (size_t i = 0; i < sizeof(hooks) / sizeof(*hooks); i++)
-        if (source_path_join(hook, sizeof(hook), repo->common_dir, hooks[i]) || !access(hook, X_OK)) return false;
-    const char *states[] = {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
+        if (source_path_join(attrs, sizeof(attrs), repo->common_dir, hooks[i]) || !access(attrs, X_OK)) return false;
+    static const char *const states[] = {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
                             "rebase-merge", "sequencer", "BISECT_LOG"};
     for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++)
         if (source_joined_stat(repo->git_dir, states[i], NULL, false)) return false;
@@ -682,7 +680,7 @@ static SWITCH_SETUP int switch_locked(switch_state *state, source_odb *odb) {
     int rc = check_branch(state);
     if (rc) return rc;
     source_index idx;
-    if (source_index_read(state->index, alg, &idx)) return SOURCE_ERR_FALLBACK;
+    if (source_index_read(state->path[INDEX], alg, &idx)) return SOURCE_ERR_FALLBACK;
     source_diff diff = {0};
     replacement *files = NULL;
     rc = preflight(state, odb, &from, &to, &idx, &diff, &files);
@@ -703,23 +701,27 @@ static int native_switch(const char *branch) {
     if (source_repo_env() || source_env_any("GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0GIT_ATTR_SOURCE\0") ||
         !source_refs_is_valid_branch_name(branch) || source_path_join(ref, sizeof(ref), "refs/heads", branch) ||
         source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, &state) ||
-        !getcwd(state.cwd, sizeof(state.cwd)) ||
-        source_path_join(state.head_lock, sizeof(state.head_lock), repo.git_dir, "HEAD.lock") ||
-        source_path_join(state.index, sizeof(state.index), repo.git_dir, "index") ||
-        source_path_join(state.lock, sizeof(state.lock), repo.git_dir, "index.lock") || chdir(repo.top_level))
-        return SOURCE_ERR_FALLBACK;
-    int fd = create_lock(state.lock);
+        !getcwd(state.cwd, sizeof(state.cwd))) return SOURCE_ERR_FALLBACK;
+    static const char *const paths[SWITCH_PATHS] = {
+        [INDEX] = "index", [INDEX_LOCK] = "index.lock", [HEAD_LOCK] = "HEAD.lock",
+        [HEAD_FILE] = "HEAD", [HEAD_LOG] = "logs/HEAD"
+    };
+    for (size_t i = 0; i < SWITCH_PATHS; i++)
+        if (source_path_join(state.path[i], sizeof(state.path[i]), repo.git_dir, paths[i]))
+            return SOURCE_ERR_FALLBACK;
+    if (chdir(repo.top_level)) return SOURCE_ERR_FALLBACK;
+    int fd = create_lock(state.path[INDEX_LOCK]);
     if (fd < 0) return SOURCE_ERR_FALLBACK;
     state.index_fd = fd;
-    fd = create_lock(state.head_lock);
+    fd = create_lock(state.path[HEAD_LOCK]);
     int rc = 1;
     if (fd < 0) {
-        perror(state.head_lock);
+        perror(state.path[HEAD_LOCK]);
         goto unlock_index;
     }
     bool ready = dprintf(fd, "ref: %s\n", ref) > 0;
     if (close(fd) || !ready) {
-        perror(state.head_lock);
+        perror(state.path[HEAD_LOCK]);
         goto unlock_head;
     }
     source_odb odb;
@@ -729,10 +731,10 @@ static int native_switch(const char *branch) {
         source_odb_close(&odb);
     }
 unlock_head:
-    if (state.head_lock[0]) unlink(state.head_lock);
+    if (state.path[HEAD_LOCK][0]) unlink(state.path[HEAD_LOCK]);
 unlock_index:
     if (state.index_fd >= 0) close(state.index_fd);
-    if (state.lock[0]) unlink(state.lock);
+    if (state.path[INDEX_LOCK][0]) unlink(state.path[INDEX_LOCK]);
     return rc;
 }
 

@@ -7,7 +7,6 @@
 #include "hash.h"
 #include "odb.h"
 #include "util.h"
-#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,7 +155,7 @@ static bool emit(source_buf *out, char sign, const Text *text, int from, int to)
     return true;
 }
 
-static bool hunks(source_buf *out, const Text *old, const Text *new) {
+[[gnu::noinline]] static bool hunks(source_buf *out, const Text *old, const Text *new) {
     Change list[MAX_EDITS];
     int count = changes(old, new, list);
     for (int i = 0; i < count;) {
@@ -185,61 +184,9 @@ static bool hunks(source_buf *out, const Text *old, const Text *new) {
     return count != 0;
 }
 
-static void extend(const char *hex, const char *other, size_t *len) {
-    size_t i = 0;
-    while (hex[i] && hex[i] == other[i])
-        i++;
-    if (hex[i] && i >= *len)
-        *len = i + 1;
-}
+bool source_diff_ids(source_odb *odb, const source_oid *old, const source_oid *new, char *ids);
 
-static bool abbreviate(const source_odb *odb, const source_oid *oid, char *hex, size_t len) {
-    source_oid_to_hex(oid, hex);
-    for (size_t i = 0; i < odb->pack_count; i++) {
-        const source_pack *pack = &odb->packs[i];
-        if (pack->idx_version != 2)
-            return false;
-        const uint8_t *fan = pack->idx_map + 8;
-        unsigned byte = oid->bytes[0];
-        uint32_t lo = byte ? source_get_be32(fan + (byte - 1) * 4) : 0;
-        uint32_t hi = source_get_be32(fan + byte * 4);
-        if (lo > hi || hi > pack->obj_count || hi > (pack->idx_len - 8 - 256 * 4) / oid->len)
-            return false;
-        for (size_t j = lo; j < hi; j++) {
-            const uint8_t *raw = fan + 256 * 4 + j * oid->len;
-            if (memcmp(raw, oid->bytes, 3))
-                continue;
-            source_oid other = {.len = oid->len};
-            char name[SOURCE_OID_MAX_HEXSZ + 1];
-            memcpy(other.bytes, raw, oid->len);
-            source_oid_to_hex(&other, name);
-            extend(hex, name, &len);
-        }
-    }
-    char path[SOURCE_PATH_MAX], prefix[] = {hex[0], hex[1], 0};
-    if (source_path_join(path, sizeof(path), odb->objects_dir, prefix))
-        return false;
-    DIR *dir = opendir(path);
-    if (dir) {
-        size_t tail = len - 2;
-        errno = 0;
-        struct dirent *entry;
-        while ((entry = readdir(dir)))
-            if (strlen(entry->d_name) == (size_t)oid->len * 2 - 2 &&
-                strspn(entry->d_name, "0123456789abcdef") == (size_t)oid->len * 2 - 2)
-                extend(hex + 2, entry->d_name, &tail);
-        int error = errno;
-        if (closedir(dir) || error)
-            return false;
-        len = tail + 2;
-    } else if (errno != ENOENT) {
-        return false;
-    }
-    hex[len] = 0;
-    return true;
-}
-
-static bool file_patch(source_buf *out, source_odb *odb, const source_index_entry *e, size_t abbrev) {
+static bool file_patch(source_buf *out, source_odb *odb, const source_index_entry *e) {
     const char *name = e->path;
     if (!S_ISREG(e->mode))
         return false;
@@ -266,16 +213,16 @@ static bool file_patch(source_buf *out, source_odb *odb, const source_index_entr
     uint8_t *base = NULL;
     size_t len, size = (size_t)st.st_size;
     uint64_t bytes;
-    char a[SOURCE_OID_MAX_HEXSZ + 1], b[SOURCE_OID_MAX_HEXSZ + 1];
+    char ids[2 * SOURCE_OID_MAX_HEXSZ + 3];
     const char *tab = strchr(name, ' ') ? "\t" : "";
     ok = split(&new, data, size) &&
          !source_odb_blob_size(odb, &e->oid, &bytes) && bytes && bytes <= MAX_BYTES &&
          !source_odb_read(odb, &e->oid, &type, &base, &len) && type == SOURCE_OBJ_BLOB &&
          split(&old, base, len) &&
          !source_hash_git_object(odb->hash_alg, "blob", data, size, false, &oid) &&
-         abbreviate(odb, &e->oid, a, abbrev) && abbreviate(odb, &oid, b, abbrev) &&
-         !source_buf_appendf(out, "diff --git a/%s b/%s\nindex %s..%s %o\n--- a/%s%s\n+++ b/%s%s\n",
-                             name, name, a, b, e->mode, name, tab, name, tab) &&
+         source_diff_ids(odb, &e->oid, &oid, ids) &&
+         !source_buf_appendf(out, "diff --git a/%s b/%s\nindex %s %o\n--- a/%s%s\n+++ b/%s%s\n",
+                             name, name, ids, e->mode, name, tab, name, tab) &&
          hunks(out, &old, &new);
     free(base);
     free(data);
@@ -287,20 +234,9 @@ bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg 
     source_odb odb;
     if (source_odb_prepare(&odb, common_dir, alg))
         return false;
-    if (source_odb_index(&odb) || odb.alt_count || odb.midx) {
-        source_odb_close(&odb);
-        return false;
-    }
-    size_t packed = 0, abbrev = 7;
-    for (size_t i = 0; i < odb.pack_count; i++)
-        packed += odb.packs[i].obj_count;
-    while (packed >= 16384) {
-        abbrev++;
-        packed >>= 2;
-    }
-    bool ok = true;
+    bool ok = !source_odb_index(&odb) && !odb.alt_count && !odb.midx;
     for (size_t i = 0; ok && i < count; i++)
-        ok = file_patch(out, &odb, entries[i], abbrev);
+        ok = file_patch(out, &odb, entries[i]);
     source_odb_close(&odb);
     return ok;
 }

@@ -217,25 +217,6 @@ static bool remember_origin(const char *origin, const char *key, const char *val
     return !source_path_dirname(path, dir, sizeof(dir)) && remember_config_path(dir, value);
 }
 
-static bool default_patch_option(const char *key, const char *value) {
-    if (!strncmp(key, "diff.", 5)) {
-        if (!strcmp(key, "diff.algorithm"))
-            return value && source_word_index_ci(value, "default\0myers\0") >= 0;
-        return !strcmp(key, "diff.colormoved") && value &&
-               source_word_index_ci(value, "no\0default\0plain\0blocks\0zebra\0dimmed-zebra\0") >= 0;
-    }
-    if (source_word_index(key, "color.ui\0color.diff\0") >= 0)
-        return value && (source_word_index_ci(value, "auto\0never\0") >= 0 ||
-                         !source_parse_git_bool(value, false));
-    if (!strcmp(key, "core.bigfilethreshold"))
-        return false;
-    if (!strcmp(key, "core.abbrev"))
-        return value && source_str_eq_ci(value, "auto");
-    if (!strcmp(key, "core.quotepath"))
-        return source_config_parse_bool(value, false);
-    return true;
-}
-
 static bool parse_config(source_buf *list) {
     source_config_init(&cfg);
     untracked = 'm';
@@ -248,27 +229,38 @@ static bool parse_config(source_buf *list) {
         char *key = source_config_next(list, &i, &origin, &value, NULL);
         if (!key || !remember_origin(origin, key, value))
             return false;
-        if (!default_patch_option(key, value))
-            native_diff = false;
-        int flag = source_word_index(key,
-            "core.filemode\0core.ignorecase\0core.sparsecheckout\0core.autocrlf\0core.fsmonitor\0");
-        if (flag >= 0) {
-            static bool *const flags[] = {
-                &cfg.file_mode, &cfg.ignore_case, &cfg.sparse_checkout, &cfg.autocrlf, &cfg.has_fsmonitor
-            };
-            *flags[flag] = source_config_parse_bool(value, true);
-        } else if (!strcmp(key, "core.excludesfile"))
-            excludes = value;
-        else if (!strcmp(key, "core.attributesfile"))
-            attributes = value && *value;
-        else if (!strcmp(key, "extensions.refstorage"))
-            cfg.has_reftable = !value || !source_str_eq_ci(value, "files");
-        else if (!strcmp(key, "extensions.objectformat")) {
+        static const char keys[] =
+            "core.filemode\0core.ignorecase\0core.sparsecheckout\0core.autocrlf\0core.fsmonitor\0"
+            "core.excludesfile\0core.attributesfile\0extensions.refstorage\0extensions.objectformat\0"
+            "status.showuntrackedfiles\0diff.orderfile\0diff.algorithm\0diff.colormoved\0color.ui\0color.diff\0"
+            "core.bigfilethreshold\0core.abbrev\0core.quotepath\0";
+        static bool *const flags[] = {
+            &cfg.file_mode, &cfg.ignore_case, &cfg.sparse_checkout, &cfg.autocrlf, &cfg.has_fsmonitor
+        };
+        int option = source_word_index(key, keys);
+        if (option >= 0 && (size_t)option < sizeof(flags) / sizeof(*flags)) {
+            *flags[option] = source_config_parse_bool(value, true);
+            continue;
+        }
+        switch (option) {
+        case -1:
+            if (!strncmp(key, "filter.", 7) && value && *value &&
+                source_word_index(strrchr(key, '.') + 1, "clean\0smudge\0process\0") >= 0)
+                return false;
+            if (!strncmp(key, "diff.", 5))
+                native_diff = false;
+            break;
+        case 5: excludes = value; break;
+        case 6: attributes = value && *value; break;
+        case 7: cfg.has_reftable = !value || !source_str_eq_ci(value, "files"); break;
+        case 8: {
             int alg = value ? source_word_index_ci(value, "sha1\0sha256\0") : -1;
             if (alg < 0)
                 return false;
             cfg.hash_alg = alg ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
-        } else if (!strcmp(key, "status.showuntrackedfiles")) {
+            break;
+        }
+        case 9:
             if (value && !strcmp(value, "all"))
                 untracked = 'a';
             else if (value && !strcmp(value, "normal"))
@@ -277,12 +269,22 @@ static bool parse_config(source_buf *list) {
                 int show = source_parse_git_bool(value, false);
                 untracked = show < 0 ? 0 : show ? 'm' : 'n';
             }
-        } else if (!strcmp(key, "diff.orderfile"))
-            default_order = false;
-        else if (!strncmp(key, "filter.", 7) && value && *value) {
-            const char *action = strrchr(key, '.') + 1;
-            if (source_word_index(action, "clean\0smudge\0process\0") >= 0)
-                return false;
+            break;
+        case 10: default_order = native_diff = false; break;
+        case 11:
+        case 12:
+            native_diff &= value && source_word_index_ci(value, option == 11 ? "default\0myers\0" :
+                "no\0default\0plain\0blocks\0zebra\0dimmed-zebra\0") >= 0;
+            break;
+        case 13:
+        case 14:
+            native_diff &= value && (source_word_index_ci(value, "auto\0never\0") >= 0 ||
+                                     !source_parse_git_bool(value, false));
+            break;
+        case 15: native_diff = false; break;
+        case 16: native_diff &= value && source_str_eq_ci(value, "auto"); break;
+        case 17: native_diff &= source_config_parse_bool(value, false); break;
+        default: return false;
         }
     }
     return untracked && !cfg.sparse_checkout && !cfg.autocrlf && !cfg.has_fsmonitor &&
@@ -309,7 +311,7 @@ static bool metadata(void) {
         return false;
     if (source_read_head_symref(git, branch, sizeof(branch), ref, sizeof(ref)) && !remember(common, ref))
         return false;
-    const char *names[] = {"ignore", "attributes", "config"};
+    static const char *const names[] = {"ignore", "attributes", "config"};
     for (size_t i = 0; i < 3; i++)
         if (source_xdg_git_path(names[i], file, sizeof(file)) &&
             (!remember(root, file) || (i == 1 && !raw_attributes(file))))
@@ -989,35 +991,32 @@ int main(int argc, char **argv) {
         int result = source_history_main(args);
         if (result >= 0)
             return result;
-        args[-1] = "git";
-        execvp("git", args - 1);
-        return 127;
+        goto delegate;
     }
-    if (strcmp(*args, "status") && strcmp(*args, "diff"))
-        return source_fetch_main(argc - i + 1, args - 1);
-    args[-1] = "git";
     bool diff = !strcmp(*args, "diff"), json = false, fast = true;
+    if (!diff && strcmp(*args, "status"))
+        return source_fetch_main(argc - i + 1, args - 1);
+
     char mode = diff ? 'd' : 0;
     if (diff && !args[1] && !isatty(STDOUT_FILENO) &&
         !source_env_any("GIT_EXTERNAL_DIFF\0GIT_DIFF_OPTS\0GIT_PAGER_IN_USE\0"))
         mode = 'u';
     for (int j = 1; args[j]; j++) {
-        char *s = args[j];
         if (diff) {
-            if (j > 1 || (strcmp(s, "--stat") && strcmp(s, "--name-only")))
-                fast = false;
-            else if (!strcmp(s, "--name-only"))
+            int opt = source_word_index(args[j], "--stat\0--name-only\0");
+            fast = j == 1 && opt >= 0;
+            if (opt == 1)
                 mode = 'l';
-        } else if (!strcmp(s, "--json"))
-            json = true;
-        else if (!strcmp(s, "-uno"))
-            mode = 'n';
-        else if (!strcmp(s, "-uall") || !strcmp(s, "-u"))
-            mode = 'a';
-        else if (!strcmp(s, "-unormal"))
-            mode = 'm';
-        else if (source_word_index(s, "--short\0-s\0--porcelain\0--porcelain=v1\0") < 0)
-            fast = false;
+        } else {
+            int opt = source_word_index(args[j], "--json\0-uno\0-uall\0-u\0-unormal\0"
+                                                "--short\0-s\0--porcelain\0--porcelain=v1\0");
+            if (opt < 0)
+                fast = false;
+            else if (!opt)
+                json = true;
+            else if (opt <= 4)
+                mode = "naam"[opt - 1];
+        }
     }
     source_buf out = {0};
     if (json && !fast) {
@@ -1051,6 +1050,8 @@ int main(int argc, char **argv) {
     }
     if (!diff && !args[1])
         execlp("git", "git", "status", "--short", (char *)NULL);
+delegate:
+    args[-1] = "git";
     execvp("git", args - 1);
     return 127;
 }

@@ -184,15 +184,13 @@ static commit *lookup(history *h, const source_oid *oid, graph_layer *layer, siz
     *ptr = c;
     h->used++;
     *c = (commit){.oid = *oid, .generation = UINT32_MAX};
-    if (layer)
-        return index_commit(c, layer, pos) ? c : NULL;
-    for (size_t i = h->depth; i; i--) {
-        graph_layer *g = &h->layers[i - 1];
-        size_t j = source_oid_lower_bound(oid, g->fan, g->oids);
-        if (j < g->count && !memcmp(g->oids + j * oid->len, oid->bytes, oid->len))
-            return index_commit(c, g, j) ? c : NULL;
+    for (size_t i = h->depth; !layer && i;) {
+        graph_layer *g = &h->layers[--i];
+        pos = source_oid_lower_bound(oid, g->fan, g->oids);
+        if (pos < g->count && !memcmp(g->oids + pos * oid->len, oid->bytes, oid->len))
+            layer = g;
     }
-    return c;
+    return !layer || index_commit(c, layer, pos) ? c : NULL;
 }
 
 commit *source_graph_commit(history *h, const source_oid *oid) {
