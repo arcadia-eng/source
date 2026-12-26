@@ -8,15 +8,27 @@
 #include <sys/inotify.h>
 #include <unistd.h>
 
-static int stream;
+static int stream_fd;
 static char **dirs;
 static size_t capacity;
+
+static void clear_watches(void) {
+    if (stream_fd > 0) {
+        close(stream_fd - 1);
+        stream_fd = 0;
+    }
+    for (size_t i = 0; i < capacity; i++)
+        free(dirs[i]);
+    free(dirs);
+    dirs = NULL;
+    capacity = 0;
+}
 
 static int watch_dir(const char *path, unsigned depth) {
     if (depth >= 128)
         return -1;
     int wd =
-        inotify_add_watch(stream, path,
+        inotify_add_watch(stream_fd - 1, path,
                           IN_ONLYDIR | IN_DONT_FOLLOW | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
                               IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF);
     if (wd < 0)
@@ -51,39 +63,56 @@ static int watch_dir(const char *path, unsigned depth) {
     return rc;
 }
 
+static bool arm_watches(void) {
+    clear_watches();
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0)
+        return false;
+    stream_fd = fd + 1;
+    if (!watch_dir(".", 0))
+        return true;
+    clear_watches();
+    return false;
+}
+
 SOURCE_COLD bool monitor_start(const char *, const char *, const char **) {
-    stream = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    return stream >= 0 && !watch_dir(".", 0);
+    return arm_watches();
 }
 
 int monitor_flush(void) {
     _Alignas(struct inotify_event) char buf[65536];
     for (;;) {
-        ssize_t n = read(stream, buf, sizeof(buf));
+        ssize_t n = read(stream_fd - 1, buf, sizeof(buf));
         if (n < 0 && errno == EINTR)
             continue;
-        if (n <= 0)
-            return n < 0 && errno == EAGAIN ? 0 : -1;
+        if (n <= 0) {
+            if (n < 0 && errno == EAGAIN)
+                return 0;
+            goto reset;
+        }
         for (size_t i = 0; i < (size_t)n;) {
             if ((size_t)n - i < sizeof(struct inotify_event))
-                return -1;
+                goto reset;
             const struct inotify_event *e = (const void *)(buf + i);
             if (e->len > (size_t)n - i - sizeof(*e) ||
                 (e->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) ||
                 !e->len || !memchr(e->name, '\0', e->len) ||
                 e->wd < 0 || (size_t)e->wd >= capacity || !dirs[e->wd])
-                return -1;
+                goto reset;
             i += sizeof(*e) + e->len;
             char path[SOURCE_PATH_MAX];
             if (source_path_join(path, sizeof(path), dirs[e->wd], e->name))
-                return -1;
+                goto reset;
             if (e->mask & IN_ISDIR) {
                 if (!(e->mask & (IN_CREATE | IN_MOVED_TO)))
-                    return -1;
+                    goto reset;
                 if (strcmp(e->name, ".git") && watch_dir(path, 0))
-                    return -1;
+                    goto reset;
             }
             status_event(path + 2, (e->mask & IN_ISDIR) != 0);
         }
     }
+reset:
+    status_event("", 1);
+    return arm_watches() ? 0 : -1;
 }
