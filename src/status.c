@@ -339,13 +339,8 @@ static SOURCE_COLD bool parse_config(source_buf *list) {
             "core.excludesfile\0core.attributesfile\0extensions.refstorage\0extensions.objectformat\0"
             "status.showuntrackedfiles\0diff.orderfile\0diff.algorithm\0diff.colormoved\0color.ui\0color.diff\0"
             "core.bigfilethreshold\0core.abbrev\0core.quotepath\0core.symlinks\0";
-        static bool *const flags[] = {
-            &cfg.file_mode, &cfg.ignore_case, &cfg.sparse_checkout, &cfg.autocrlf, &cfg.has_fsmonitor
-        };
         int option = source_word_index(key, keys);
-        if (option >= 0 && (size_t)option < sizeof(flags) / sizeof(*flags))
-            *flags[option] = source_config_parse_bool(value, true);
-        else switch (option) {
+        switch (option) {
         case -1:
             if (!strncmp(key, "filter.", 7) && value && *value &&
                 source_word_index(strrchr(key, '.') + 1, "clean\0smudge\0process\0") >= 0)
@@ -360,6 +355,11 @@ static SOURCE_COLD bool parse_config(source_buf *list) {
             if (!strncmp(key, "diff.", 5))
                 native_diff = false;
             break;
+        case 0: cfg.file_mode = source_config_parse_bool(value, true); break;
+        case 1: cfg.ignore_case = source_config_parse_bool(value, true); break;
+        case 2: cfg.sparse_checkout = source_config_parse_bool(value, true); break;
+        case 3: cfg.autocrlf = source_config_parse_bool(value, true); break;
+        case 4: cfg.has_fsmonitor = source_config_parse_bool(value, true); break;
         case 5: excludes = value; break;
         case 6: attributes = value && *value; break;
         case 7: cfg.has_reftable = !value || !source_str_eq_ci(value, "files"); break;
@@ -427,10 +427,9 @@ static SOURCE_COLD bool metadata(void) {
     if (source_read_head_symref(git, branch, sizeof(branch), ref, sizeof(ref)) ?
         !remember(common, ref) : *ref != 0)
         return false;
-    static const char *const names[] = {"ignore", "attributes", "config"};
-    for (size_t i = 0; i < 3; i++)
-        if (source_xdg_git_path(names[i], file, sizeof(file)) &&
-            (!remember(root, file) || (i == 1 && !raw_attributes(file))))
+    for (const char *name = "ignore\0attributes\0config\0"; *name; name += strlen(name) + 1)
+        if (source_xdg_git_path(name, file, sizeof(file)) &&
+            (!remember(root, file) || (*name == 'a' && !raw_attributes(file))))
             return false;
     return true;
 }
@@ -1243,43 +1242,44 @@ static bool query(char mode, source_buf *out) {
     return ok;
 }
 
+static int write_output(const source_buf *out) {
+    return source_write_all(STDOUT_FILENO, out->data, out->len) != 0;
+}
+
 static SOURCE_COLD int show_status(source_buf *out, bool json, const char *path, bool nul) {
-    source_buf escaped = {0};
+    source_buf records = {0};
     int rc = 1;
-    if (json)
-        putchar('[');
     for (size_t i = 0; i < out->len;) {
-        const char *r = out->data + i;
-        size_t n = strlen(r);
-        if (n < 4)
+        char *r = out->data + i;
+        size_t n = strlen(r) + 1;
+        if (n < 5)
             goto done;
+        i += n;
         if (!json) {
-            if (!path || source_path_is_within(path, r + 3)) {
-                if (nul)
-                    fwrite(r, 1, n + 1, stdout);
-                else
-                    puts(r);
-            }
-        } else {
-            const char *comma = i ? "," : "";
-            source_buf_reset(&escaped);
-            source_json_append_escaped(&escaped, r + 3);
-            if (strchr("RC", r[0]) || strchr("RC", r[1])) {
-                i += n + 1;
-                if (i >= out->len)
-                    goto done;
-                source_json_append_kv(&escaped, ",\"from\":", out->data + i);
-                n = strlen(out->data + i);
-            }
-            printf("%s{\"status\":\"%.2s\",\"path\":%s}", comma, r, escaped.data);
+            if (path && !source_path_is_within(path, r + 3))
+                continue;
+            if (!nul)
+                r[n - 1] = '\n';
+            if (source_buf_append(&records, r, n))
+                goto done;
+            continue;
         }
-        i += n + 1;
+        if (source_buf_appendf(&records, "%s{\"status\":\"%.2s\",\"path\":", records.len ? "," : "[", r))
+            goto done;
+        source_json_append_escaped(&records, r + 3);
+        if (strchr("RC", r[0]) || strchr("RC", r[1])) {
+            if (i >= out->len)
+                goto done;
+            source_json_append_kv(&records, ",\"from\":", out->data + i);
+            i += strlen(out->data + i) + 1;
+        }
+        if (source_buf_append_ch(&records, '}'))
+            goto done;
     }
-    if (json)
-        puts("]");
-    rc = ferror(stdout) != 0;
+    if (!json || !source_buf_append_str(&records, records.len ? "]\n" : "[]\n"))
+        rc = write_output(&records);
 done:
-    source_buf_free(&escaped);
+    source_buf_free(&records);
     return rc;
 }
 
@@ -1298,7 +1298,7 @@ static SOURCE_COLD int run_diff(char **args, source_buf *out, bool names) {
         for (size_t i = 0; i < out->len; i++)
             if (!out->data[i])
                 out->data[i] = '\n';
-        return source_write_all(STDOUT_FILENO, out->data, out->len) ? 1 : 0;
+        return write_output(out);
     }
     char **v = calloc(n + 7, sizeof(*v));
     if (!v)
@@ -1406,11 +1406,8 @@ SOURCE_COLD int main(int argc, char **argv) {
     arena.default_block_size = 65536;
     if (pthread_mutex_init(&lock, NULL))
         return 128;
-    int cmd = 1;
-    while (cmd < argc && !strncmp(argv[cmd], "-C", 2))
-        cmd += argv[cmd][2] ? 1 : 2;
     int i = 1;
-    while (i < cmd) {
+    while (i < argc && !strncmp(argv[i], "-C", 2)) {
         const char *dir = argv[i] + 2;
         if (!*dir)
             dir = argv[++i];
@@ -1512,7 +1509,7 @@ SOURCE_COLD int main(int argc, char **argv) {
     int result = -1;
     if (fast && !source_repo_env() && safe_config() && query(mode, &out)) {
         if ((!path && (flags & (V2 | NUL))) || (mode == 'u' && out.len && out.data[out.len - 1] == '\n'))
-            result = source_write_all(STDOUT_FILENO, out.data, out.len) ? 1 : 0;
+            result = write_output(&out);
         else
             result = diff ? run_diff(args, &out, mode == 'l') : show_status(&out, json, path, flags & NUL);
     }
