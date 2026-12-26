@@ -6,7 +6,7 @@ import tempfile
 
 
 SRC_BIN = str(Path(sys.argv[1]).resolve())
-GIT = "/usr/bin/git"
+GIT = "/opt/homebrew/bin/git" if Path("/opt/homebrew/bin/git").is_file() else "/usr/bin/git"
 
 
 def check(home, algorithm):

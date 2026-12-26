@@ -6,7 +6,7 @@ import tempfile
 
 
 SRC_BIN = str(Path(sys.argv[1]).resolve())
-GIT = "/usr/bin/git"
+GIT = "/opt/homebrew/bin/git" if Path("/opt/homebrew/bin/git").is_file() else "/usr/bin/git"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 ENV.update(LC_ALL="C", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
            GIT_AUTHOR_NAME="Ada", GIT_COMMITTER_NAME="Ada", EMAIL="ada@example.org")
