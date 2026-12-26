@@ -8,6 +8,7 @@
 #include "config.h"
 #include "hash.h"
 #include "index.h"
+#include "refs.h"
 #include "util.h"
 #include "worktree.h"
 #include <errno.h>
@@ -16,6 +17,7 @@
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
+#include <sys/attr.h>
 #include <sys/event.h>
 #else
 #include <sys/inotify.h>
@@ -42,8 +44,9 @@ struct Path {
     const source_index_entry *entry;
     size_t slot;
     unsigned refreshed;
+    unsigned children;
     char x, y;
-    bool directory, linked;
+    bool linked;
     char name[];
 };
 
@@ -70,7 +73,7 @@ static Path *lookup_n(const char *name, size_t len, bool create) {
     Path **head = path_bucket(name, len);
     for (Path *p = *head; p; p = p->next)
         if ((!strncmp(p->name, name, len) && !p->name[len]) ||
-            (cfg.ignore_case && (p->entry || p->directory) && source_str_eq_ci_n(name, len, p->name)))
+            (cfg.ignore_case && (p->entry || p->children) && source_str_eq_ci_n(name, len, p->name)))
             return p;
     if (!create)
         return NULL;
@@ -240,11 +243,9 @@ static bool parse_config(source_buf *list) {
             &cfg.file_mode, &cfg.ignore_case, &cfg.sparse_checkout, &cfg.autocrlf, &cfg.has_fsmonitor
         };
         int option = source_word_index(key, keys);
-        if (option >= 0 && (size_t)option < sizeof(flags) / sizeof(*flags)) {
+        if (option >= 0 && (size_t)option < sizeof(flags) / sizeof(*flags))
             *flags[option] = source_config_parse_bool(value, true);
-            continue;
-        }
-        switch (option) {
+        else switch (option) {
         case -1:
             if (!strncmp(key, "filter.", 7) && value && *value &&
                 source_word_index(strrchr(key, '.') + 1, "clean\0smudge\0process\0") >= 0)
@@ -288,6 +289,8 @@ static bool parse_config(source_buf *list) {
         case 17: native_diff &= source_config_parse_bool(value, false); break;
         default: return false;
         }
+        if (value)
+            value[-1] = '\n';
     }
     return untracked && !cfg.sparse_checkout && !cfg.autocrlf && !cfg.has_fsmonitor &&
            !cfg.has_reftable && !attributes && (!excludes || !*excludes || remember_config_path(root, excludes));
@@ -318,52 +321,150 @@ static bool metadata(void) {
         if (source_xdg_git_path(names[i], file, sizeof(file)) &&
             (!remember(root, file) || (i == 1 && !raw_attributes(file))))
             return false;
-    source_buf list = {0};
-    Stamp *before = stamps;
-    bool patch_allowed = native_diff;
-    bool ok = source_config_list(&list) && parse_config(&list);
-    if (ok && stamps != before) {
-        before = stamps;
-        native_diff = patch_allowed;
-        ok = source_config_list(&list) && parse_config(&list) && stamps == before && current();
-    }
-    source_buf_free(&list);
-    return ok;
+    return true;
 }
 
-static void track_links(Path *p, const struct stat *st) {
-    if (st->st_nlink > 1 && !p->linked) {
-        p->linked = true;
-        p->recheck = links;
-        links = p;
-    }
+static char worktree_status(const source_index_entry *e, const struct stat *st) {
+    if (source_index_entry_is_certifiable(e, &idx.index_mtime) &&
+        source_index_entry_matches_stat(e, st, true, true))
+        return ' ';
+    if (!S_ISREG(st->st_mode) || (e->mode & 0170000) != 0100000)
+        return 0;
+    if (cfg.file_mode && ((e->mode ^ st->st_mode) & 0100))
+        return 'M';
+    source_oid oid;
+    if (source_hash_blob_at(AT_FDCWD, e->path, cfg.hash_alg, (uint64_t)st->st_size, false, &oid))
+        return 0;
+    return source_oid_eq(&oid, &e->oid) ? ' ' : 'M';
 }
 
 static pthread_mutex_t lock;
 
-static void *scan_links(void *arg) {
-    _Atomic size_t *next = arg;
-    enum { BATCH = 32 };
-    for (size_t i = 0, end = 0;; i++) {
-        if (i == end) {
-            i = atomic_fetch_add_explicit(next, BATCH, memory_order_relaxed);
-            end = i + BATCH;
-        }
-        if (i >= idx.count)
+static void track_links(Path *p, const struct stat *st) {
+    if (st->st_nlink > 1 && !p->linked) {
+        pthread_mutex_lock(&lock);
+        p->linked = true;
+        p->recheck = links;
+        links = p;
+        pthread_mutex_unlock(&lock);
+    }
+}
+
+typedef struct {
+    _Atomic size_t next;
+    _Atomic bool rescan;
+} Scan;
+
+static bool directory_matches(const Path *p) {
+#ifdef __APPLE__
+    struct attrlist attrs = {.bitmapcount = ATTR_BIT_MAP_COUNT, .dirattr = ATTR_DIR_ENTRYCOUNT};
+    struct { uint32_t size, count; } value;
+    return cfg.ignore_case && !getattrlist(*p->name ? p->name : ".", &attrs, &value, sizeof(value), FSOPT_NOFOLLOW) &&
+           value.size == sizeof(value) && value.count == p->children;
+#else
+    (void)p;
+    return false;
+#endif
+}
+
+static void *scan_paths(void *arg) {
+    Scan *scan = arg;
+    for (;;) {
+        size_t i = atomic_fetch_add_explicit(&scan->next, 1, memory_order_relaxed);
+        if (i >= buckets)
             return NULL;
-        const source_index_entry *e = &idx.entries[i];
-        struct stat st;
-        if (lstat(e->path, &st)) {
-            const char *base = strrchr(e->path, '/');
-            if (errno != ENOENT || !strcmp(base ? base + 1 : e->path, ".gitattributes"))
-                return arg;
-        } else if (st.st_nlink > 1) {
-            Path *p = lookup_n(e->path, e->path_len, false);
-            pthread_mutex_lock(&lock);
-            track_links(p, &st);
-            pthread_mutex_unlock(&lock);
+        for (Path *p = table[i]; p; p = p->next) {
+            struct stat st;
+            if (p->children) {
+                if (scan->rescan || directory_matches(p))
+                    continue;
+            } else if (lstat(p->name, &st)) {
+                const char *base = strrchr(p->name, '/');
+                if (errno != ENOENT || !strcmp(base ? base + 1 : p->name, ".gitattributes"))
+                    return arg;
+            } else {
+                track_links(p, &st);
+                if (scan->rescan || worktree_status(p->entry, &st) == ' ')
+                    continue;
+            }
+            scan->rescan = true;
         }
     }
+}
+
+static bool index_matches_head(void) {
+#ifdef __APPLE__
+    source_oid head, tree;
+    source_odb odb;
+    if (!idx.has_root_tree || source_refs_read_head(repo.git_dir, repo.common_dir, cfg.hash_alg, &head, NULL, 0) ||
+        source_odb_prepare(&odb, repo.common_dir, cfg.hash_alg))
+        return false;
+    bool ok = !source_refs_commit_tree(&odb, &head, &tree, NULL, NULL) && source_oid_eq(&tree, &idx.root_tree_oid);
+    source_odb_close(&odb);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+static bool preload(const char *index_path, source_buf *list) {
+    Stamp *before = stamps;
+    if (!source_config_list(list) || !parse_config(list) || source_index_read(index_path, cfg.hash_alg, &idx) ||
+        idx.has_split_or_sparse || idx.has_unmerged)
+        return false;
+    buckets = idx.count * 2 + 1021;
+    table = calloc(buckets, sizeof(*table));
+    if (!table)
+        return false;
+    Path *top = lookup("");
+    if (!top)
+        return false;
+    top->children = 1;
+    for (size_t i = 0; i < idx.count; i++) {
+        source_index_entry *e = &idx.entries[i];
+        if (e->mode == 0160000 || e->ext_flags || (e->flags & SOURCE_CE_VALID))
+            return false;
+        Path *p = lookup_n(e->path, e->path_len, true);
+        if (!p || p->entry)
+            return false;
+        p->entry = e;
+        for (size_t j = e->path_len;; j--) {
+            if (j && p->name[j - 1] != '/')
+                continue;
+            Path *parent = lookup_n(p->name, j, true);
+            if (!parent)
+                return false;
+            if (parent->children++)
+                break;
+            char path[SOURCE_PATH_MAX];
+            if (source_path_join(path, sizeof(path), parent->name, ".gitattributes") ||
+                !raw_attributes(path))
+                return false;
+        }
+    }
+    Scan scan = {.rescan = !index_matches_head()};
+    pthread_t workers[8];
+    size_t started = 0;
+    while (started < 8 && idx.count >= 1024 * started &&
+           !pthread_create(&workers[started], NULL, scan_paths, &scan))
+        started++;
+    source_buf check = {0};
+    bool ok = stamps == before || (source_config_list(&check) && check.len == list->len &&
+                                   (!check.len || !memcmp(check.data, list->data, check.len)));
+    source_buf_free(&check);
+    if (scan_paths(&scan))
+        ok = false;
+    while (started) {
+        void *failed;
+        if (pthread_join(workers[--started], &failed) || failed)
+            ok = false;
+    }
+    source_buf_reset(list);
+    if (ok && scan.rescan) {
+        const char *args[] = {"--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", NULL};
+        ok = !source_run_git_capture(NULL, args, true, list);
+    }
+    return ok;
 }
 
 static bool snapshot(void) {
@@ -373,58 +474,10 @@ static bool snapshot(void) {
     if (source_repo_discover(NULL, &repo) || strcmp(repo.top_level, root))
         return false;
     const char *index_path = remember(repo.git_dir, "index");
-    if (!index_path || !metadata() || source_index_read(index_path, cfg.hash_alg, &idx) ||
-        idx.has_split_or_sparse || idx.has_unmerged)
+    if (!index_path || !metadata())
         return false;
-    buckets = idx.count * 2 + 1021;
-    table = calloc(buckets, sizeof(*table));
-    if (!table)
-        return false;
-    const char *last_dir = NULL;
-    size_t dir_len = 0;
-    for (size_t i = 0; i < idx.count; i++) {
-        source_index_entry *e = &idx.entries[i];
-        if (e->mode == 0160000 || e->ext_flags || (e->flags & SOURCE_CE_VALID))
-            return false;
-        Path *p = lookup_n(e->path, e->path_len, true);
-        if (!p || p->entry)
-            return false;
-        p->entry = e;
-        for (size_t j = e->path_len; j; j--) {
-            if (p->name[j - 1] != '/')
-                continue;
-            if (j == dir_len && !memcmp(last_dir, p->name, j))
-                break;
-            last_dir = p->name;
-            dir_len = j;
-            Path *parent = lookup_n(p->name, j, true);
-            if (!parent)
-                return false;
-            if (parent->directory)
-                break;
-            char path[SOURCE_PATH_MAX];
-            if (source_path_join(path, sizeof(path), parent->name, ".gitattributes") ||
-                !raw_attributes(path))
-                return false;
-            parent->directory = true;
-        }
-    }
-    const char *args[] = {"--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", NULL};
     source_buf b = {0};
-    pthread_t workers[8];
-    _Atomic size_t next = 0;
-    size_t started = 0;
-    while (started < 8 && idx.count >= 1024 * (started + 1) &&
-           !pthread_create(&workers[started], NULL, scan_links, &next))
-        started++;
-    bool ok = !source_run_git_capture(NULL, args, true, &b);
-    if (!started && scan_links(&next))
-        ok = false;
-    while (started) {
-        void *failed;
-        if (pthread_join(workers[--started], &failed) || failed)
-            ok = false;
-    }
+    bool ok = preload(index_path, &b);
     for (size_t i = 0; ok && i < b.len;) {
         char *r = b.data + i;
         size_t n = strlen(r);
@@ -485,21 +538,9 @@ static bool refresh(Path *p, source_buf *unknown) {
             return mark(p, ' ', ' ');
         return *name != ':' && !append_name(unknown, name) && mark(p, '?', '?');
     }
-    const source_index_entry *e = p->entry;
-    if (!S_ISREG(st.st_mode) || (e->mode & 0170000) != 0100000)
-        return false;
     track_links(p, &st);
-    if (st.st_mtime < idx.index_mtime.tv_sec && source_index_entry_matches_stat(e, &st, true, true) &&
-        (e->file_size || source_oid_is_empty_blob(&e->oid)))
-        return mark(p, p->x, ' ');
-    bool changed = cfg.file_mode && ((e->mode ^ st.st_mode) & 0100);
-    if (!changed) {
-        source_oid oid;
-        if (source_hash_blob_at(AT_FDCWD, name, cfg.hash_alg, (uint64_t)st.st_size, false, &oid))
-            return false;
-        changed = !source_oid_eq(&oid, &e->oid);
-    }
-    return mark(p, p->x, changed ? 'M' : ' ');
+    char y = worktree_status(p->entry, &st);
+    return y && mark(p, p->x, y);
 }
 
 static bool refresh_event(const char *name, source_buf *unknown, bool *reset) {
@@ -533,7 +574,7 @@ static bool check_ignored(const source_buf *unknown) {
 }
 
 static bool reconcile(void) {
-    if (monitor_flush())
+    if (table && monitor_flush())
         return false;
     pthread_mutex_lock(&lock);
     source_buf events = pending;
@@ -542,27 +583,22 @@ static bool reconcile(void) {
     rebuild = false;
     pthread_mutex_unlock(&lock);
     bool ok = !failed;
+    enum { MAX_TRANSIENT = 4096 };
+    source_buf unknown = {0};
     pass++;
-    if (ok && (reset || !pass || !current())) {
-        ok = snapshot() && current();
-    } else if (ok) {
-        source_buf unknown = {0};
-        for (Path *p = links; ok && p; p = p->recheck)
-            ok = refresh(p, &unknown);
-        enum { MAX_TRANSIENT = 4096 };
-        for (size_t i = 0; ok && !reset && transient < MAX_TRANSIENT && i < events.len;
-             i += strlen(events.data + i) + 1)
-            ok = refresh_event(events.data + i, &unknown, &reset);
-        if (ok && (reset || transient >= MAX_TRANSIENT))
-            ok = snapshot();
-        else if (ok && unknown.len)
-            ok = check_ignored(&unknown);
-        source_buf_free(&unknown);
-        if (ok && (events.len || links))
-            ok = current();
-    }
+    reset = reset || !table || !pass || !current();
+    for (Path *p = links; ok && !reset && p; p = p->recheck)
+        ok = refresh(p, &unknown);
+    for (size_t i = 0; ok && !reset && transient < MAX_TRANSIENT && i < events.len;
+         i += strlen(events.data + i) + 1)
+        ok = refresh_event(events.data + i, &unknown, &reset);
+    if (ok && (reset || transient >= MAX_TRANSIENT))
+        ok = snapshot();
+    else if (ok && unknown.len)
+        ok = check_ignored(&unknown);
+    source_buf_free(&unknown);
     source_buf_free(&events);
-    return ok;
+    return ok && current();
 }
 
 static int compare(const void *a, const void *b) {
@@ -628,7 +664,7 @@ static bool render(char mode, source_buf *out) {
                     Path *dir = lookup_n(p->name, (size_t)(s + 1 - p->name), true);
                     if (!dir)
                         return false;
-                    if (!dir->directory) {
+                    if (!dir->children) {
                         p = dir;
                         break;
                     }
@@ -722,7 +758,7 @@ static void serve_status(int listener, const char *runtime, const char *socket_p
     int removed = inotify_init1(IN_CLOEXEC);
     bool watching = removed >= 0 && inotify_add_watch(removed, ".git", IN_DELETE_SELF | IN_MOVE_SELF) >= 0;
 #endif
-    bool ready = watching && !monitor_start(root, runtime) && snapshot();
+    bool ready = watching && !monitor_start(root, runtime);
     while (ready && wait_ready(listener, socket_path, bound, root, 300000, removed) > 0) {
         int fd = accept(listener, NULL, NULL);
         if (fd < 0)
