@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include "util.h"
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -263,6 +264,13 @@ bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entr
 
 enum { PATCH, STAT, NAMES, NUMSTAT, STATUS, LIMIT = 128, DIRECT = 2048 };
 
+typedef struct Candidate {
+    struct Candidate *next;
+    source_oid oid;
+    uint8_t *spans;
+    uint64_t size;
+} Candidate;
+
 typedef struct {
     source_odb odb;
     source_index index;
@@ -271,8 +279,9 @@ typedef struct {
     Stat rows[LIMIT];
     int format, count;
     char **specs;
-    bool *clean;
-    bool added, deleted, filemode, head, nul, no_renames;
+    uint8_t *clean;
+    Candidate *added, *deleted;
+    bool filemode, head, nul, no_renames;
 } Diff;
 
 static bool repeat(source_buf *out, char c, int n) {
@@ -510,14 +519,48 @@ static bool attributes(const source_index *idx, const char *name) {
     }
 }
 
+enum { SPAN_BYTES = 512 };
+
+static size_t shared_bytes(Side file, uint8_t *seen, bool record) {
+    size_t shared = 0;
+    uint32_t a = 0, b = 0, n = 0;
+    bool text = !binary(file);
+    for (size_t i = 0; i < file.size; i++) {
+        uint8_t c = file.data[i];
+        if (text && c == '\r' && i + 1 < file.size && file.data[i + 1] == '\n') continue;
+        uint32_t prev = a;
+        a = ((a << 7) ^ (b >> 25)) + c;
+        b = (b << 7) ^ (prev >> 25);
+        if (++n < 64 && c != '\n' && i + 1 < file.size) continue;
+        size_t slot = (a + b * 0x61u) % 107927u % (SPAN_BYTES * 8);
+        uint8_t bit = (uint8_t)(1u << (slot % 8));
+        if (record) seen[slot / 8] |= bit;
+        else if (seen[slot / 8] & bit) shared += n;
+        a = b = n = 0;
+    }
+    return shared;
+}
+
 static bool compare(Diff *d, const char *name, Side a, Side b) {
     if (a.mode == b.mode && a.oid && b.oid && source_oid_eq(a.oid, b.oid))
         return true;
-    d->added |= !a.mode;
-    d->deleted |= !b.mode;
+    if (!d->no_renames && (!a.mode || !b.mode)) {
+        Side file = a.mode ? a : b;
+        Candidate **list = a.mode ? &d->deleted : &d->added;
+        Candidate *item = source_arena_alloc(&d->paths, sizeof(*item), _Alignof(Candidate));
+        if (!item) return false;
+        *item = (Candidate){.next = *list, .oid = *file.oid, .size = UINT64_MAX};
+        if (file.data) {
+            item->size = file.size;
+            item->spans = source_arena_alloc(&d->paths, SPAN_BYTES, 1);
+            if (!item->spans) return false;
+            memset(item->spans, 0, SPAN_BYTES);
+            shared_bytes(file, item->spans, true);
+        }
+        *list = item;
+    }
     bool type = a.mode && b.mode && ((a.mode ^ b.mode) & 0170000u);
-    if ((!d->no_renames && d->added && d->deleted) || (!d->nul && !plain_name(name)) ||
-        !source_path_is_safe(name, strlen(name)))
+    if ((!d->nul && !plain_name(name)) || !source_path_is_safe(name, strlen(name)))
         return false;
     char end = d->nul ? 0 : '\n';
     if (d->format == STATUS && source_buf_appendf(&d->out, "%c%c", !a.mode ? 'A' : !b.mode ? 'D' : type ? 'T' : 'M',
@@ -549,6 +592,32 @@ static bool compare(Diff *d, const char *name, Side a, Side b) {
     return ok;
 }
 
+static bool no_rename_pairs(Diff *d) {
+    unsigned pairs = 0;
+    for (Candidate *a = d->deleted; a; a = a->next) {
+        for (Candidate *b = d->added; b; b = b->next) {
+            if (++pairs > LIMIT || source_oid_eq(&a->oid, &b->oid) ||
+                (a->size == UINT64_MAX && source_odb_blob_size(&d->odb, &a->oid, &a->size)) ||
+                (b->size == UINT64_MAX && source_odb_blob_size(&d->odb, &b->oid, &b->size)))
+                return false;
+            uint64_t largest = a->size > b->size ? a->size : b->size;
+            if (largest - a->size > a->size || largest - b->size > b->size) continue;
+            Side old = {.oid = &a->oid, .mode = 0100644};
+            Side new = {.oid = &b->oid, .mode = 0100644};
+            uint8_t seen[SPAN_BYTES] = {0};
+            bool ok = load_blob(&d->odb, &old) && (b->spans || load_blob(&d->odb, &new));
+            if (ok) {
+                if (!b->spans) shared_bytes(new, seen, true);
+                ok = 2 * shared_bytes(old, b->spans ? b->spans : seen, false) < largest;
+            }
+            free(old.data);
+            free(new.data);
+            if (!ok) return false;
+        }
+    }
+    return true;
+}
+
 static Side indexed(const source_index_entry *e) {
     return (Side){.mode = e->mode, .oid = &e->oid};
 }
@@ -563,7 +632,7 @@ static bool selected(const Diff *d, const char *path, bool dir) {
     for (char **s = d->specs; *s; s++) {
         const char *spec = literal(*s);
         size_t n = strlen(spec);
-        if (!strcmp(spec, ".") || (!strncmp(path, spec, n) && (!path[n] || path[n] == '/' || spec[n - 1] == '/')) ||
+        if ((!strncmp(path, spec, n) && (!path[n] || path[n] == '/' || spec[n - 1] == '/')) ||
             (dir && !strncmp(spec, path, strlen(path))))
             return true;
     }
@@ -585,6 +654,18 @@ static bool work_file(Diff *d, const source_index_entry *e, Side before) {
         return errno == ENOENT && (!before.mode || compare(d, e->path, before, (Side){0}));
     if (certified(d, e, &st))
         return compare(d, e->path, before, indexed(e));
+    uint32_t mode;
+    if (S_ISLNK(st.st_mode))
+        mode = 0120000;
+    else if (S_ISREG(st.st_mode))
+        mode = (d->filemode ? (st.st_mode & 0100) != 0 : e->mode == 0100755) ? 0100755 : 0100644;
+    else
+        return false;
+    if ((d->format == NAMES || d->format == STATUS) && before.mode &&
+        (mode != before.mode || (st.st_size >= 0 && (uint64_t)st.st_size != e->file_size &&
+         (e->file_size || source_oid_is_empty_blob(&e->oid)) && source_oid_eq(before.oid, &e->oid) &&
+         attributes(&d->index, e->path))))
+        return compare(d, e->path, before, (Side){.mode = mode});
     if (st.st_size < 0 || st.st_size > MAX_BYTES)
         return false;
     size_t n = (size_t)st.st_size;
@@ -599,13 +680,10 @@ static bool work_file(Diff *d, const source_index_entry *e, Side before) {
     }
     if (source_buf_reserve(&d->work, n + 1))
         return false;
-    uint32_t mode = e->mode;
-    if (S_ISLNK(st.st_mode)) {
-        mode = 0120000;
+    if (mode == 0120000) {
         if (readlink(e->path, d->work.data, n + 1) != st.st_size)
             return false;
-    } else if (S_ISREG(st.st_mode)) {
-        if (!S_ISREG(mode)) mode = 0100644;
+    } else {
         int fd = open(e->path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
         if (fd < 0)
             return false;
@@ -613,10 +691,7 @@ static bool work_file(Diff *d, const source_index_entry *e, Side before) {
         close(fd);
         if (!ok)
             return false;
-        if (d->filemode)
-            mode = (st.st_mode & 0100) ? 0100755 : 0100644;
-    } else
-        return false;
+    }
     source_oid oid;
     return !source_hash_git_object(d->odb.hash_alg, "blob", d->work.data, n, false, &oid) &&
            compare(d, e->path, before, (Side){&oid, mode, (uint8_t *)d->work.data, n});
@@ -697,8 +772,13 @@ static bool additions(Diff *d, size_t *pos, const char *until) {
 
 static bool range_diff(Diff *d, size_t start, size_t end) {
     for (size_t i = start; i < end; i++) {
+        if (d->clean) {
+            const uint8_t *dirty = memchr(d->clean + i, 0, end - i);
+            if (!dirty) break;
+            i = (size_t)(dirty - d->clean);
+        }
         const source_index_entry *e = d->index.entries + i;
-        if (selected(d, e->path, false) && !work_file(d, e, indexed(e)))
+        if (!work_file(d, e, indexed(e)))
             return false;
     }
     return true;
@@ -769,9 +849,7 @@ static bool walk(Diff *d, const source_oid *id, Tree *cache, char *path, size_t 
     return ok;
 }
 
-static bool worktree(Diff *d, source_query *query);
-
-static bool staged(Diff *d, const source_repo *repo, source_query *query) {
+static bool staged(Diff *d, const source_repo *repo) {
     source_oid head, tree;
     char path[SOURCE_PATH_MAX];
     size_t pos = 0;
@@ -781,7 +859,7 @@ static bool staged(Diff *d, const source_repo *repo, source_query *query) {
     if (rc || source_refs_commit_tree(&d->odb, &head, &tree, NULL, NULL))
         return false;
     if (d->index.has_root_tree && source_oid_eq(&tree, &d->index.root_tree_oid))
-        return !d->head || worktree(d, query);
+        return !d->head || range_diff(d, 0, d->index.count);
     return walk(d, &tree, cached_root(d), path, 0, &pos, 0) && additions(d, &pos, NULL);
 }
 
@@ -856,89 +934,98 @@ static bool settings(Diff *d, const source_repo *repo, source_hash_alg *alg) {
            !source_path_join(path, sizeof(path), repo->common_dir, "info/attributes") && absent(path);
 }
 
-
-static int by_index(const void *a, const void *b) {
-    size_t i = *(const size_t *)a, j = *(const size_t *)b;
-    return (i > j) - (i < j);
-}
-
 typedef struct {
     Diff *diff;
-    size_t start, end;
+    _Atomic size_t next;
 } Scan;
 
 static void *preload(void *arg) {
-    const Scan *scan = arg;
+    Scan *scan = arg;
     Diff *d = scan->diff;
-    for (size_t i = scan->start; i < scan->end; i++) {
-        const source_index_entry *e = d->index.entries + i;
-        struct stat st;
-        d->clean[i] = source_path_is_safe(e->path, e->path_len) && !lstat(e->path, &st) &&
-                      certified(d, e, &st);
+    enum { CHUNK = 128 };
+    for (;;) {
+        size_t start = atomic_fetch_add_explicit(&scan->next, CHUNK, memory_order_relaxed);
+        if (start >= d->index.count) return NULL;
+        size_t end = start + CHUNK;
+        if (end > d->index.count) end = d->index.count;
+        for (size_t i = start; i < end; i++) {
+            if (d->specs && d->clean[i]) continue;
+            const source_index_entry *e = d->index.entries + i;
+            struct stat st;
+            d->clean[i] = source_path_is_safe(e->path, e->path_len) && !lstat(e->path, &st) &&
+                          certified(d, e, &st);
+        }
     }
-    return NULL;
 }
 
-static bool scan_index(Diff *d) {
-    enum { JOBS = 10 };
-    pthread_t workers[JOBS];
-    Scan scans[JOBS];
-    size_t count = d->index.count, started = 0;
-    d->clean = calloc(count, sizeof(bool));
-    if (!d->clean) return false;
-    size_t jobs = count / 1024 < JOBS ? count / 1024 : JOBS;
-    for (size_t i = 0; i < jobs; i++) {
-        scans[i] = (Scan){d, i * count / jobs, (i + 1) * count / jobs};
-        if (i + 1 < jobs && !pthread_create(&workers[started], NULL, preload, scans + i))
-            started++;
-        else
-            preload(scans + i);
+enum { JOBS = 16 };
+
+static bool monitored(Diff *d, source_query *query) {
+    size_t count = d->index.count;
+    source_buf names = {0};
+    bool patch = !d->head && d->format == PATCH;
+    const char *path = getenv("PATH");
+#ifdef __APPLE__
+    if (count < DIRECT * JOBS) return false;
+#endif
+    bool ok = path && *path && query(patch ? 'u' : 'l', &names);
+    if (ok && patch && names.len && names.data[names.len - 1] == '\n') {
+        d->out = names;
+        return true;
     }
+    if (ok) {
+        memset(d->clean, 1, count);
+        for (size_t off = 0; ok && off < names.len;) {
+            const char *name = names.data + off;
+            size_t len = strnlen(name, names.len - off);
+            size_t i = source_index_lower_bound(&d->index, name, len);
+            ok = len < names.len - off && i < count && !strcmp(name, d->index.entries[i].path);
+            if (ok) d->clean[i] = 0;
+            off += len + 1;
+        }
+    }
+    source_buf_free(&names);
+    return ok;
+}
+
+static bool scan_index(Diff *d, source_query *query) {
+    pthread_t workers[JOBS];
+    Scan scan = {.diff = d};
+    size_t count = d->index.count, started = 0;
+    if (!count || (!d->specs && count <= DIRECT)) return true;
+    d->clean = malloc(count);
+    if (!d->clean) return false;
+    if (d->specs) {
+        memset(d->clean, 1, count);
+        size_t matches = 0;
+        for (char **s = d->specs; *s; s++) {
+            const char *spec = literal(*s);
+            size_t n = strlen(spec);
+            for (size_t i = source_index_lower_bound(&d->index, spec, n); i < count; i++) {
+                const char *name = d->index.entries[i].path;
+                if (strncmp(name, spec, n)) break;
+                if (d->clean[i] && (!name[n] || name[n] == '/' || spec[n - 1] == '/')) {
+                    d->clean[i] = 0;
+                    matches++;
+                }
+            }
+        }
+        if (matches <= DIRECT) return true;
+        count = matches;
+    } else if (monitored(d, query))
+        return true;
+    size_t jobs = count / 1024 < JOBS ? count / 1024 : JOBS;
+    while (started + 1 < jobs && !pthread_create(&workers[started], NULL, preload, &scan))
+        started++;
+    preload(&scan);
     while (started)
         pthread_join(workers[--started], NULL);
     return true;
 }
 
-static bool worktree(Diff *d, source_query *query) {
-    if (d->specs && !d->specs[1] && strcmp(literal(*d->specs), ".")) {
-        const char *path = literal(*d->specs);
-        size_t n = strlen(path), start = source_index_lower_bound(&d->index, path, n);
-        size_t end = start;
-        while (end < d->index.count && !strncmp(d->index.entries[end].path, path, n)) end++;
-        return range_diff(d, start, end);
-    }
-    if (d->index.count <= DIRECT || d->specs || d->clean)
-        return range_diff(d, 0, d->index.count);
-    source_buf names = {0};
-    bool ok = query(d->format == PATCH ? 'u' : 'l', &names);
-    if (!ok) {
-        source_buf_free(&names);
-        return range_diff(d, 0, d->index.count);
-    }
-    if (names.len && names.data[names.len - 1] == '\n' && d->format == PATCH) {
-        d->out = names;
-        return true;
-    }
-    size_t positions[LIMIT], count = 0;
-    for (size_t off = 0; ok && off < names.len;) {
-        const char *name = names.data + off;
-        size_t len = strnlen(name, names.len - off);
-        size_t i = source_index_lower_bound(&d->index, name, len);
-        ok = len < names.len - off && i < d->index.count && !strcmp(name, d->index.entries[i].path) && count < LIMIT;
-        if (ok)
-            positions[count++] = i;
-        off += len + 1;
-    }
-    source_buf_free(&names);
-    qsort(positions, count, sizeof(*positions), by_index);
-    for (size_t i = 0; ok && i < count; i++)
-        ok = range_diff(d, positions[i], positions[i] + 1);
-    return ok;
-}
-
 int source_diff_main(char **args, source_query *query) {
     Diff d = {.paths.default_block_size = 32768};
-    bool cached = false, explicit_paths = false;
+    bool cached = false, explicit_paths = false, all = false;
     for (int i = 1; args[i]; i++) {
         int opt = source_word_index(args[i], "--cached\0--staged\0--stat\0--name-only\0--numstat\0--name-status\0");
         if (opt >= 0 && opt < 2) cached = true;
@@ -955,6 +1042,7 @@ int source_diff_main(char **args, source_query *query) {
     }
     bool explicit_head = d.head;
     if (cached) d.head = false;
+    else if (!d.head) d.no_renames = true;
     if (d.format == PATCH || d.format == STAT) d.nul = false;
     source_repo repo;
     source_hash_alg alg = SOURCE_HASH_SHA1;
@@ -974,7 +1062,8 @@ int source_diff_main(char **args, source_query *query) {
         if (!len || strpbrk(path, "*?[:!\\") || (!explicit_paths && (**s == '-' || absent(path))) ||
             (strcmp(path, ".") && !source_path_is_safe(path, len - (path[len - 1] == '/'))))
             return -1;
-        if (!explicit_paths && path == *s && strcmp(path, ".")) {
+        if (!strcmp(path, ".")) all = true;
+        else if (!explicit_paths && path == *s) {
             char ref[SOURCE_PATH_MAX];
             source_oid oid;
             if (strpbrk(path, "@~^") || strstr(path, "..") || (len >= 4 && strspn(path, "0123456789abcdefABCDEF") == len))
@@ -984,6 +1073,7 @@ int source_diff_main(char **args, source_query *query) {
                     return -1;
         }
     }
+    if (all) d.specs = NULL;
     if (source_index_read(index, alg, &d.index)) {
         char ref[SOURCE_PATH_MAX];
         source_oid head;
@@ -1002,11 +1092,10 @@ int source_diff_main(char **args, source_query *query) {
         ok = !e->ext_flags && !(e->flags & SOURCE_CE_VALID) &&
              (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000);
     }
-    if (ok && !cached && !d.specs && d.index.count > DIRECT && (d.head || d.format == NUMSTAT || d.format == STATUS))
-        ok = scan_index(&d);
     if (ok && !source_odb_prepare(&d.odb, repo.common_dir, alg)) {
-        ok = !source_odb_index(&d.odb) && !d.odb.alt_count && (cached || d.head ? staged(&d, &repo, query) : worktree(&d, query)) &&
-             (d.format != STAT || table(&d));
+        ok = !source_odb_index(&d.odb) && !d.odb.alt_count && (cached || scan_index(&d, query)) &&
+             (cached || d.head ? staged(&d, &repo) : d.out.len || range_diff(&d, 0, d.index.count)) &&
+             no_rename_pairs(&d) && (d.format != STAT || table(&d));
         source_odb_close(&d.odb);
     } else
         ok = false;
