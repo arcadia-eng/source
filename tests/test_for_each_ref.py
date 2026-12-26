@@ -1,10 +1,8 @@
 import os
 from pathlib import Path
-from statistics import median
 import subprocess
 import sys
 import tempfile
-from time import perf_counter_ns
 
 
 SRC = str(Path(sys.argv[1]).resolve())
@@ -38,20 +36,6 @@ def parity(*args, cwd=".", env=ENV, native=True):
     assert want[0] == 0 and got == want, (args, want, got)
 
 
-def bench(args):
-    samples = {GIT: [], SRC: []}
-    for i in range(16):
-        for cmd in ((GIT, SRC) if i % 2 else (SRC, GIT)):
-            start = perf_counter_ns()
-            result = run(cmd, args, SANDBOX)
-            elapsed = perf_counter_ns() - start
-            assert result[0] == 0, result
-            if i:
-                samples[cmd].append(elapsed)
-    git_ns, src_ns = map(median, samples.values())
-    print(f"for-each-ref {args[1]} median: git {git_ns/1e6:.2f} ms, src {src_ns/1e6:.2f} ms, {git_ns/src_ns:.2f}x")
-
-
 def check(alg):
     git("init", "-q", "-b", "main", "--object-format=" + alg)
     git("commit", "-q", "--allow-empty", "-m", "Root")
@@ -82,7 +66,8 @@ def check(alg):
         parity(MESSAGE[0])
         parity("--format=%(HEAD)%(refname)%00%(refname:short)%09%(symref) %(symref:short)", cwd="linked")
         parity("--format=%(objecttype) %(objectsize) %(subject)%%%(contents:subject)%41")
-        parity("--format=%(objectname:short)", native=False)
+        parity("--format=%(objectname:short)", native=False,
+               env=dict(ENV, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.abbrev", GIT_CONFIG_VALUE_0="12"))
         parity("--format=%(refname:lstrip=1)|%(refname:strip=-2)|%(refname:strip=8)", "refs/heads")
         parity("--sort=-refname", "--count=2", "--", "refs/tags/v*", "refs/heads/main")
         parity("--sort=refname", "refs/heads/*")

@@ -769,7 +769,11 @@ collected:
 
 SOURCE_COLD __attribute__((noinline)) int source_show_main(char **args) {
     const char *rev = NULL;
-    reader r = {0};
+    reader r;
+    r.flags = 0;
+    r.filters = NULL;
+    r.limit = r.need = 0;
+    r.out = r.paths = (source_buf){0};
     char format[] = "%(objectname) %(objecttype)\t%(refname)";
     r.format = format;
     r.mode = options(&r, args, &rev);
