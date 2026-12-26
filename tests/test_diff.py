@@ -6,7 +6,7 @@ import tempfile
 
 
 SRC = str(Path(sys.argv[1]).resolve())
-GIT = "/usr/bin/git"
+GIT = "/opt/homebrew/bin/git" if Path("/opt/homebrew/bin/git").is_file() else "/usr/bin/git"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 if sys.platform == "darwin":
     ENV.setdefault("ASAN_SYMBOLIZER_PATH", "/usr/bin/atos")

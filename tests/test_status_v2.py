@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 SRC_BIN = Path(sys.argv[1]).resolve()
-GIT = '/usr/bin/git'
+GIT = "/opt/homebrew/bin/git" if Path("/opt/homebrew/bin/git").is_file() else "/usr/bin/git"
 V2 = '--porcelain=v2'
 
 
