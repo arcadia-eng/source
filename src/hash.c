@@ -8,7 +8,7 @@
 #include "util.h"
 
 #include <errno.h>
-#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -202,19 +202,19 @@ static void sha1_init_schedules(void) {
     sha1_build_dm(sha1_dm_ii_2, sizeof(sha1_dm_ii_2) / sizeof(uint32_t), 51, 4, true);
 }
 
-#if defined(__APPLE__) && defined(__aarch64__)
-static pthread_once_t sha1_once;
-
-__attribute__((constructor))
-static void sha1_init_once_control(void) {
-    sha1_once = (pthread_once_t)PTHREAD_ONCE_INIT;
-}
-#else
-static pthread_once_t sha1_once = PTHREAD_ONCE_INIT;
-#endif
-
 static void sha1_ensure_schedules(void) {
-    pthread_once(&sha1_once, sha1_init_schedules);
+    enum { UNSET, BUILDING, READY };
+    static atomic_int state;
+    if (atomic_load_explicit(&state, memory_order_acquire) == READY)
+        return;
+    int expected = UNSET;
+    if (atomic_compare_exchange_strong_explicit(&state, &expected, BUILDING,
+                                                memory_order_relaxed, memory_order_relaxed)) {
+        sha1_init_schedules();
+        atomic_store_explicit(&state, READY, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&state, memory_order_acquire) != READY) {}
+    }
 }
 
 enum {

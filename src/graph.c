@@ -146,7 +146,21 @@ static bool index_commit(commit *c, graph_layer *g, size_t pos) {
     return c->generation != 0;
 }
 
-commit *source_graph_commit(history *h, const source_oid *oid) {
+size_t source_oid_lower_bound(const source_oid *id, const uint8_t *fan, const uint8_t *list) {
+    size_t b = id->bytes[0] * 4u;
+    size_t lo = b ? source_get_be32(fan + b - 4) : 0;
+    size_t hi = source_get_be32(fan + b);
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (memcmp(list + mid * id->len, id->bytes, id->len) < 0)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static commit *lookup(history *h, const source_oid *oid, graph_layer *layer, size_t pos) {
     if (h->used * 2 >= h->capacity) {
         size_t cap = h->capacity ? h->capacity * 2 : 256;
         commit **table = calloc(cap, sizeof(*table));
@@ -170,26 +184,22 @@ commit *source_graph_commit(history *h, const source_oid *oid) {
     *ptr = c;
     h->used++;
     *c = (commit){.oid = *oid, .generation = UINT32_MAX};
-    size_t bucket = oid->bytes[0] * 4u;
+    if (layer)
+        return index_commit(c, layer, pos) ? c : NULL;
     for (size_t i = h->depth; i; i--) {
         graph_layer *g = &h->layers[i - 1];
-        size_t lo = bucket ? source_get_be32(g->fan + bucket - 4) : 0;
-        size_t hi = source_get_be32(g->fan + bucket);
-        while (lo < hi) {
-            size_t mid = (lo + hi) / 2;
-            int cmp = memcmp(oid->bytes, g->oids + mid * oid->len, oid->len);
-            if (!cmp)
-                return index_commit(c, g, mid) ? c : NULL;
-            if (cmp < 0)
-                hi = mid;
-            else
-                lo = mid + 1;
-        }
+        size_t j = source_oid_lower_bound(oid, g->fan, g->oids);
+        if (j < g->count && !memcmp(g->oids + j * oid->len, oid->bytes, oid->len))
+            return index_commit(c, g, j) ? c : NULL;
     }
     return c;
 }
 
-static bool parent(history *h, commit *c, const source_oid *id) {
+commit *source_graph_commit(history *h, const source_oid *oid) {
+    return lookup(h, oid, NULL, 0);
+}
+
+static bool parent(history *h, commit *c, commit *node) {
     size_t n = c->count;
     if (!n || !(n & (n - 1))) {
         size_t bytes = sizeof(commit *) * (n ? n * 2 : 1);
@@ -200,11 +210,10 @@ static bool parent(history *h, commit *c, const source_oid *id) {
             memcpy(p, c->parents, n * sizeof(*p));
         c->parents = p;
     }
-    commit *p = source_graph_commit(h, id);
-    if (!p || p == c || (c->record && (p->generation > c->generation ||
-        (p->generation == c->generation && c->generation != 0x3fffffff))))
+    if (!node || node == c || (c->record && (node->generation > c->generation ||
+        (node->generation == c->generation && c->generation != 0x3fffffff))))
         return false;
-    c->parents[c->count++] = p;
+    c->parents[c->count++] = node;
     return true;
 }
 
@@ -216,7 +225,7 @@ static bool by_position(history *h, commit *c, uint32_t pos) {
         return false;
     source_oid id = {.len = c->oid.len};
     memcpy(id.bytes, g->oids + (pos - g->base) * id.len, id.len);
-    return parent(h, c, &id);
+    return parent(h, c, lookup(h, &id, g, pos - g->base));
 }
 
 static bool indexed_parents(history *h, commit *c) {
@@ -283,7 +292,8 @@ bool source_graph_text(history *h, commit *c, commit_text *t) {
             return t->author && committer;
         if (len >= 7 && !memcmp(p, "parent ", 7) && !c->loaded) {
             source_oid id;
-            if (source_oid_from_hex(p + 7, len - 7, h->odb.hash_alg, &id) || !parent(h, c, &id))
+            if (source_oid_from_hex(p + 7, len - 7, h->odb.hash_alg, &id) ||
+                !parent(h, c, source_graph_commit(h, &id)))
                 return false;
         } else if (len >= 7 && !memcmp(p, "author ", 7)) {
             if (!identity(t, p + 7, p + len, true))

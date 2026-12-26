@@ -41,7 +41,7 @@ typedef struct {
     size_t abbrev;
     bool abbrev_full;
     bool worktree_config;
-    bool saw_ext;
+    bool requires_v1;
     int repo_fmt_ver;
 } hist_cfg;
 
@@ -630,29 +630,24 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
             ok = false;
             break;
         }
-        if (has_sub) {
-            if (source_str_eq_ci(section, "includeif") && source_str_eq_ci(k, "path")) {
-                char dir[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
-                ok = val && !source_path_dirname(path, dir, sizeof(dir)) &&
-                     source_resolve_tilde_path(val, dir, true, file, sizeof(file)) &&
-                     settings(cfg, file, depth + 1, true);
-            } else if (source_str_eq_ci(section, "color") && val && source_str_eq_ci(val, "always")) {
-                ok = false;
-            }
-            continue;
-        }
         static const char keys[] =
             "include.path\0core.abbrev\0i18n.commitencoding\0i18n.logoutputencoding\0"
             "core.repositoryformatversion\0extensions.objectformat\0extensions.refstorage\0"
             "extensions.worktreeconfig\0extensions.relativeworktrees\0log.decorate\0log.showsignature\0";
         char key[128];
-        snprintf(key, sizeof(key), "%s.%s", section, k);
-        int index = source_word_index_ci(key, keys);
+        int index = -1;
+        if (has_sub) {
+            if (source_str_eq_ci(section, "includeif") && source_str_eq_ci(k, "path"))
+                index = 0;
+        } else {
+            snprintf(key, sizeof(key), "%s.%s", section, k);
+            index = source_word_index_ci(key, keys);
+        }
         if (index == 0) {
             char dir[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
             ok = val && !source_path_dirname(path, dir, sizeof(dir)) &&
                  source_resolve_tilde_path(val, dir, true, file, sizeof(file)) &&
-                 settings(cfg, file, depth + 1, conditional);
+                 settings(cfg, file, depth + 1, conditional || has_sub);
         } else if (index == 1) {
             uint64_t n = 0;
             if (conditional || !val || !*val || !strcmp(val, "0"))
@@ -684,18 +679,19 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
                 cfg->hash_alg = SOURCE_HASH_SHA256;
             else
                 ok = false;
-            cfg->saw_ext = true;
+            cfg->requires_v1 = true;
         } else if (index == 6) {
             ok = !conditional && val && source_str_eq_ci(val, "files");
-            cfg->saw_ext = true;
+            cfg->requires_v1 = true;
         } else if (index == 7 || index == 8) {
             int b = val ? source_parse_git_bool(val, false) : 1;
             ok = !conditional && b >= 0;
             if (index == 7)
                 cfg->worktree_config = b > 0;
-            cfg->saw_ext = true;
+            else
+                cfg->requires_v1 = true;
         } else if (index < 0) {
-            ok = !source_str_eq_ci(section, "extensions") &&
+            ok = (has_sub || !source_str_eq_ci(section, "extensions")) &&
                  (!source_str_eq_ci(section, "color") || !val || !source_str_eq_ci(val, "always"));
         } else {
             ok = false;
@@ -730,7 +726,7 @@ static bool load_config(history *h, hist_cfg *cfg) {
     }
     if (source_path_join(path, sizeof(path), h->repo.common_dir, "config") || !settings(cfg, path, 0, false))
         return false;
-    if (cfg->saw_ext && !cfg->repo_fmt_ver)
+    if (cfg->requires_v1 && !cfg->repo_fmt_ver)
         return false;
     if (cfg->worktree_config &&
         (source_path_join(path, sizeof(path), h->repo.git_dir, "config.worktree") || !settings(cfg, path, 0, false)))

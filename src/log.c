@@ -10,14 +10,6 @@
 #include <string.h>
 #include <unistd.h>
 
-static void extend(const char *hex, const char *other, size_t skip, size_t *width) {
-    size_t i = skip;
-    while (hex[i] && hex[i] == other[i - skip])
-        i++;
-    if (hex[i] && i >= *width)
-        *width = i + 1;
-}
-
 static void extend_oid(const source_oid *id, const uint8_t *other, size_t *width) {
     size_t byte = 0;
     while (byte < id->len && id->bytes[byte] == other[byte])
@@ -30,20 +22,7 @@ static void extend_oid(const source_oid *id, const uint8_t *other, size_t *width
 }
 
 static void neighbors(const source_oid *id, const uint8_t *fan, const uint8_t *list, size_t count, size_t *width) {
-    size_t b = id->bytes[0];
-    size_t lo = b ? source_get_be32(fan + (b - 1) * 4) : 0;
-    size_t hi = source_get_be32(fan + b * 4);
-    if (hi > count)
-        hi = count;
-    if (lo > hi)
-        lo = hi;
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (memcmp(list + mid * id->len, id->bytes, id->len) < 0)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
+    size_t lo = source_oid_lower_bound(id, fan, list);
     for (size_t i = lo ? lo - 1 : lo; i < count && i <= lo + 1; i++)
         extend_oid(id, list + i * id->len, width);
 }
@@ -119,18 +98,13 @@ static bool abbreviate(history *h, commit **rows, size_t count, short_name *name
         struct dirent *entry;
         while ((entry = readdir(dir))) {
             const char *s = entry->d_name;
-            bool hit = false;
             for (short_name *n = head; n; n = n->next) {
-                if (s[0] == n->hex[2] && s[1] == n->hex[3]) {
-                    hit = true;
-                    break;
-                }
+                size_t len = 2;
+                while (len < full && n->hex[len] == s[len - 2])
+                    len++;
+                if (len >= n->width && len < full && strlen(s) == rest && strspn(s, "0123456789abcdef") == rest)
+                    n->width = len + 1;
             }
-            if (!hit || strlen(s) != rest || strspn(s, "0123456789abcdef") != rest)
-                continue;
-            for (short_name *n = head; n; n = n->next)
-                if (s[0] == n->hex[2] && s[1] == n->hex[3])
-                    extend(n->hex, s, 2, &n->width);
         }
         int error = errno;
         if (closedir(dir) || error)
