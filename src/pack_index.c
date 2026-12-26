@@ -9,6 +9,9 @@
 #include "inflate.h"
 #include "util.h"
 
+#if defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__)
+#include <arm_acle.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -51,6 +54,10 @@ struct source_pack_writer {
     size_t count, used;
     entry *entries;
     identity *ids, **buckets;
+    entry *roots;
+    pthread_mutex_t lock;
+    int error;
+    bool hash_only;
 };
 
 static void discard(temp_file *f) {
@@ -97,16 +104,27 @@ int source_pack_writer_feed(source_pack_writer *w, const uint8_t *data, size_t l
 }
 
 static uint32_t crc32_entry(const uint8_t *p, size_t n) {
+    uint32_t c = UINT32_MAX;
+#if defined(__ARM_FEATURE_CRC32) && defined(__AARCH64EL__)
+    while (n >= 8) {
+        uint64_t word;
+        memcpy(&word, p, sizeof(word));
+        c = __crc32d(c, word);
+        p += 8;
+        n -= 8;
+    }
+    while (n--) c = __crc32b(c, *p++);
+#else
     static const uint32_t table[] = {
         0, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
         0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
     };
-    uint32_t c = UINT32_MAX;
     while (n--) {
         c ^= *p++;
         c = (c >> 4) ^ table[c & 15];
         c = (c >> 4) ^ table[c & 15];
     }
+#endif
     return ~c;
 }
 
@@ -127,10 +145,12 @@ static int identify(source_pack_writer *w, entry *e) {
         source_hash_git_object(w->alg, names[e->type], e->data, e->len, w->alg == SOURCE_HASH_SHA1, &oid))
         return SOURCE_ERR_FORMAT;
     if (e->id) return source_oid_eq(&e->id->oid, &oid) ? SOURCE_OK : SOURCE_ERR_FORMAT;
+    pthread_mutex_lock(&w->lock);
     e->id = lookup(w, &oid);
-    if (e->id->object) return SOURCE_ERR_FORMAT;
-    e->id->object = e;
-    return SOURCE_OK;
+    int rc = e->id->object ? SOURCE_ERR_FORMAT : SOURCE_OK;
+    if (!rc) e->id->object = e;
+    pthread_mutex_unlock(&w->lock);
+    return rc;
 }
 
 static entry *by_offset(entry *entries, size_t n, uint64_t off) {
@@ -155,7 +175,10 @@ static int inflate_entry(source_pack_writer *w, entry *e, size_t *end) {
     return SOURCE_OK;
 }
 
+static int run_workers(source_pack_writer *w, bool hash_only);
+
 static int parse_entries(source_pack_writer *w) {
+    size_t budget = SOURCE_DELTA_CACHE_MAX_BYTES;
     size_t pos = 12, end = w->pack_len - w->rawsz;
     for (size_t i = 0; i < w->count; i++) {
         entry *e = &w->entries[i];
@@ -178,9 +201,15 @@ static int parse_entries(source_pack_writer *w) {
             e->ref = lookup(w, &h.base_oid);
             pending = &e->ref->waiting;
         } else {
-            if (identify(w, e)) return SOURCE_ERR_FORMAT;
-            free(e->data);
-            e->data = NULL;
+            e->next = w->roots;
+            w->roots = e;
+            if (e->len >= budget) {
+                rc = run_workers(w, true);
+                if (rc) return rc;
+                budget = SOURCE_DELTA_CACHE_MAX_BYTES;
+            } else {
+                budget -= e->len;
+            }
             continue;
         }
         e->next = *pending;
@@ -228,14 +257,48 @@ static int resolve(source_pack_writer *w, entry *base) {
     return SOURCE_OK;
 }
 
+static void *resolve_roots(void *arg) {
+    source_pack_writer *w = arg;
+    pthread_mutex_lock(&w->lock);
+    while (w->roots && !w->error) {
+        entry *e = w->roots;
+        w->roots = e->next;
+        pthread_mutex_unlock(&w->lock);
+        int rc = e->id ? SOURCE_OK : identify(w, e);
+        if (w->hash_only) {
+            free(e->data);
+            e->data = NULL;
+        } else if (!rc) {
+            rc = resolve(w, e);
+        }
+        pthread_mutex_lock(&w->lock);
+        if (rc) w->error = rc;
+    }
+    pthread_mutex_unlock(&w->lock);
+    return NULL;
+}
+
+static int run_workers(source_pack_writer *w, bool hash_only) {
+    w->hash_only = hash_only;
+    pthread_t workers[5];
+    size_t n = 0;
+    if (w->count >= 128 && w->roots && w->roots->next) {
+        while (n < sizeof(workers) / sizeof(*workers) && !pthread_create(&workers[n], NULL, resolve_roots, w)) n++;
+    }
+    resolve_roots(w);
+    while (n) pthread_join(workers[--n], NULL);
+    return w->error;
+}
+
 static int resolve_all(source_pack_writer *w, source_odb *odb, size_t *total) {
     for (size_t i = 0; i < w->count; i++) {
         entry *e = &w->entries[i];
-        if (e->id && !e->base) {
-            int rc = resolve(w, e);
-            if (rc) return rc;
+        if (e->id && (e->child || e->id->waiting)) {
+            e->next = w->roots;
+            w->roots = e;
         }
     }
+    if (run_workers(w, false)) return w->error;
     for (size_t i = 0; i < w->used; i++) {
         identity *id = &w->ids[i];
         if (!id->waiting || !odb) continue;
@@ -418,8 +481,12 @@ static int index_pack(source_pack_writer *w, source_odb *odb) {
         w->ids = calloc(2 * w->count, sizeof(*w->ids));
         w->buckets = calloc(w->count, sizeof(*w->buckets));
         if (!w->entries || !w->ids || !w->buckets) rc = SOURCE_ERR_NOMEM;
-        if (!rc) rc = parse_entries(w);
-        if (!rc) rc = resolve_all(w, odb, &total);
+        else if (pthread_mutex_init(&w->lock, NULL)) rc = SOURCE_ERR_GENERIC;
+        else {
+            rc = parse_entries(w);
+            if (!rc) rc = resolve_all(w, odb, &total);
+            pthread_mutex_destroy(&w->lock);
+        }
     }
     munmap(w->map, w->pack_len);
     if (!rc && w->used > w->count) rc = fix_thin(w, total);
