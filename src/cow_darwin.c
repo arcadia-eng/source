@@ -1863,7 +1863,7 @@ static void *darwin_file_worker(void *arg) {
     return NULL;
 }
 
-SOURCE_COLD_FN int source_cow_materialize(
+SOURCE_COLD_FN __attribute__((noinline)) int source_cow_materialize(
     const source_config *cfg,
     const source_add_opts *opts,
     source_odb *odb,
