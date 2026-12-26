@@ -17,22 +17,16 @@
 #define MONITOR_FUNCTIONS(X) \
     X(CFStringCreateWithFileSystemRepresentation) \
     X(CFArrayCreate) \
-    X(CFRelease) \
     X(FSEventStreamCreate) \
     X(FSEventStreamSetDispatchQueue) \
     X(FSEventStreamStart) \
-    X(FSEventStreamInvalidate) \
-    X(FSEventStreamRelease) \
-    X(FSEventStreamFlushSync) \
-    X(FSEventStreamStop)
+    X(FSEventStreamFlushSync)
 
 #define DECLARE(name) static typeof(&name) monitor_##name;
 MONITOR_FUNCTIONS(DECLARE)
 #undef DECLARE
 
-static const CFArrayCallBacks *array_callbacks;
-
-static bool load_monitor(void) {
+static SOURCE_COLD bool load_monitor(void) {
     void *lib = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY | RTLD_LOCAL);
     if (!lib)
         return false;
@@ -40,14 +34,12 @@ static bool load_monitor(void) {
     static const struct {
         const char *name;
         void *slot;
-    } symbols[] = {MONITOR_FUNCTIONS(SLOT){"kCFTypeArrayCallBacks", &array_callbacks}};
+    } symbols[] = {MONITOR_FUNCTIONS(SLOT)};
 #undef SLOT
     for (size_t i = 0; i < sizeof(symbols) / sizeof(*symbols); i++) {
         void *symbol = dlsym(lib, symbols[i].name);
-        if (!symbol) {
-            dlclose(lib);
+        if (!symbol)
             return false;
-        }
         memcpy(symbols[i].slot, &symbol, sizeof(symbol));
     }
     return true;
@@ -93,53 +85,30 @@ static void receive_events(ConstFSEventStreamRef source, void *context, size_t c
         dispatch_semaphore_signal(observed);
 }
 
-static void release_stream(void) {
-    monitor_FSEventStreamRelease(stream);
-    stream = NULL;
-    if (queue) {
-        dispatch_release(queue);
-        queue = NULL;
-    }
-    if (observed) {
-        dispatch_release(observed);
-        observed = NULL;
-    }
-}
-
-static int start_stream(const char *root) {
-    CFStringRef path = monitor_CFStringCreateWithFileSystemRepresentation(NULL, root);
-    if (!path)
-        return -1;
-    CFStringRef dir = monitor_CFStringCreateWithFileSystemRepresentation(NULL, runtime_dir);
-    if (!dir) {
-        monitor_CFRelease(path);
-        return -1;
-    }
-    const void *values[] = {path, dir};
-    CFArrayRef paths = monitor_CFArrayCreate(NULL, values, 2, array_callbacks);
-    monitor_CFRelease(dir);
-    monitor_CFRelease(path);
+static SOURCE_COLD bool start_stream(const char *root) {
+    const void *values[] = {
+        monitor_CFStringCreateWithFileSystemRepresentation(NULL, root),
+        monitor_CFStringCreateWithFileSystemRepresentation(NULL, runtime_dir)
+    };
+    if (!values[0] || !values[1])
+        return false;
+    CFArrayRef paths = monitor_CFArrayCreate(NULL, values, 2, NULL);
     if (!paths)
-        return -1;
+        return false;
     FSEventStreamContext context = {.info = (void *)root};
     stream = monitor_FSEventStreamCreate(NULL, receive_events, &context, paths, kFSEventStreamEventIdSinceNow, 0.0,
                                  kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer |
                                      kFSEventStreamCreateFlagWatchRoot);
-    monitor_CFRelease(paths);
     if (!stream)
-        return -1;
+        return false;
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
         DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     queue = dispatch_queue_create("source.status", attr);
     observed = dispatch_semaphore_create(0);
-    if (queue && observed) {
-        monitor_FSEventStreamSetDispatchQueue(stream, queue);
-        if (monitor_FSEventStreamStart(stream))
-            return 0;
-        monitor_FSEventStreamInvalidate(stream);
-    }
-    release_stream();
-    return -1;
+    if (!queue || !observed)
+        return false;
+    monitor_FSEventStreamSetDispatchQueue(stream, queue);
+    return monitor_FSEventStreamStart(stream);
 }
 
 enum { WATCH_LIMIT = 64 };
@@ -150,7 +119,7 @@ static struct {
 static size_t watched;
 static int changes;
 
-static void clear_watches(void) {
+static SOURCE_COLD void clear_watches(void) {
     close(changes);
     while (watched) {
         close(watches[--watched].fd);
@@ -206,7 +175,7 @@ static bool watch_tree(int parent, const char *name, const char *path, dev_t dev
     return ok;
 }
 
-static bool arm_watches(void) {
+static SOURCE_COLD bool arm_watches(void) {
     struct statfs fs;
     struct stat st;
     if (statfs(".", &fs) || strcmp(fs.f_fstypename, "apfs") || stat(".", &st))
@@ -237,17 +206,15 @@ static int flush_watches(void) {
     return arm_watches() ? 0 : -1;
 }
 
-int monitor_start(const char *root, const char *runtime) {
+SOURCE_COLD bool monitor_start(const char *root, const char *runtime, const char **cleanup) {
     if (arm_watches())
-        return 0;
+        return true;
     if (!load_monitor() || !realpath(runtime, runtime_dir) ||
         strlcat(runtime_dir, "/m-XXXXXX", sizeof(runtime_dir)) >= sizeof(runtime_dir) ||
         !mkdtemp(runtime_dir))
-        return -1;
-    if (!start_stream(root))
-        return 0;
-    rmdir(runtime_dir);
-    return -1;
+        return false;
+    *cleanup = runtime_dir;
+    return start_stream(root);
 }
 
 static bool touch_marker(const char *path) {
@@ -276,16 +243,4 @@ int monitor_flush(void) {
     dispatch_sync_f(queue, NULL, set_marker);
     dispatch_semaphore_wait(observed, DISPATCH_TIME_NOW);
     return -1;
-}
-
-void monitor_stop(void) {
-    if (watched)
-        clear_watches();
-    if (!stream)
-        return;
-    monitor_FSEventStreamStop(stream);
-    monitor_FSEventStreamInvalidate(stream);
-    dispatch_sync_f(queue, NULL, set_marker);
-    release_stream();
-    rmdir(runtime_dir);
 }
