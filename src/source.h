@@ -64,6 +64,7 @@ typedef struct {
     int index_version;
     bool index_version_explicit;
     bool ignore_case;
+    bool quote_path;
     bool file_mode;
     bool trust_ctime;
     bool symlinks;
