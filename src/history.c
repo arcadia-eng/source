@@ -784,21 +784,57 @@ static int peel(source_odb *odb, source_oid *id, int want) {
     return SOURCE_ERR_UNSUPPORTED;
 }
 
-static int verify_rev(history *h, const char *spec, bool quiet) {
+static int short_oid(source_odb *odb, const source_oid *id, char *hex, size_t width) {
+    if (source_odb_index(odb))
+        return -1;
+    if (!width) {
+        size_t packed = odb->midx ? source_get_be32(odb->midx->oidf + 1020) : 0;
+        for (size_t i = 0; i < odb->pack_count; i++)
+            if (!odb->packs[i].covered)
+                packed += odb->packs[i].obj_count;
+        width = 7;
+        for (; packed >= 16384; packed >>= 2)
+            width++;
+    }
+    for (; width < (size_t)id->len * 2; width++) {
+        source_oid match;
+        char saved = hex[width];
+        hex[width] = 0;
+        int rc = source_history_expand(odb, hex, &match);
+        if (rc == SOURCE_ERR_NOTFOUND || (!rc && !memcmp(match.bytes, id->bytes, id->len)))
+            break;
+        if (rc && rc != SOURCE_ERR_EXISTS)
+            return -1;
+        hex[width] = saved;
+    }
+    return 0;
+}
+
+static int verify_rev(history *h, const char *spec, bool quiet, size_t width) {
     size_t n = strcspn(spec, "^~");
     int want = source_word_index(spec + n, "^{}\0^{commit}\0^{tree}\0");
     char name[SOURCE_PATH_MAX];
-    if (!n || n >= sizeof(name) || (spec[n] && want < 0))
+    if (!n || n >= sizeof(name))
         return -1;
-    memcpy(name, spec, n);
-    name[n] = 0;
     source_oid id;
-    int rc = *spec == '-' ? SOURCE_ERR_NOTFOUND : resolve_ref(h, name, &id, true);
-    if (!rc && spec[n])
-        rc = peel(&h->odb, &id, want);
+    int rc = 0;
+    if (spec[n] && want < 0) {
+        commit *c = source_graph_open(h) ? resolve(h, spec) : NULL;
+        if (!c)
+            return -1;
+        id = c->oid;
+    } else {
+        memcpy(name, spec, n);
+        name[n] = 0;
+        rc = *spec == '-' ? SOURCE_ERR_NOTFOUND : resolve_ref(h, name, &id, true);
+        if (!rc && spec[n])
+            rc = peel(&h->odb, &id, want);
+    }
     if (!rc) {
         char hex[SOURCE_OID_MAX_HEXSZ + 1];
         source_oid_to_hex(&id, hex);
+        if (width != SIZE_MAX && short_oid(&h->odb, &id, hex, width))
+            return -1;
         return source_buf_appendf(&h->out, "%s\n", hex);
     }
     if (rc != SOURCE_ERR_NOTFOUND && (rc != SOURCE_ERR_EXISTS || spec[n]))
@@ -809,11 +845,21 @@ static int verify_rev(history *h, const char *spec, bool quiet) {
     return 128;
 }
 
+static const char *short_ref(history *h, const char *ref) {
+    if (strncmp(ref, "refs/", 5))
+        return ref;
+    size_t skip = !strncmp(ref, "refs/heads/", 11) ? 11 : !strncmp(ref, "refs/remotes/", 13) ? 13 :
+                  !strncmp(ref, "refs/tags/", 10) ? 10 : 5;
+    return source_refs_is_ambiguous_name(h->repo.git_dir, h->repo.common_dir, h->odb.hash_alg, ref + skip)
+        ? ref + 5 : ref + skip;
+}
+
 static int rev_parse(history *h, char **args, bool bare) {
     const source_repo *repo = &h->repo;
     const char *root = repo->is_bare ? repo->git_dir : repo->top_level;
     char cwd[SOURCE_PATH_MAX], ref[SOURCE_PATH_MAX];
     bool verify = false, quiet = false, abbrev = false;
+    size_t width = SIZE_MAX;
     if (!*args || !getcwd(cwd, sizeof(cwd)))
         return -1;
     bool linked = strcmp(repo->git_dir, repo->common_dir) != 0;
@@ -824,6 +870,15 @@ static int rev_parse(history *h, char **args, bool bare) {
                                       "--git-common-dir\0--is-inside-work-tree\0--is-bare-repository\0"
                                       "--abbrev-ref\0--symbolic-full-name\0";
         const char *out;
+        if (!strcmp(*args, "--short") || !strncmp(*args, "--short=", 8)) {
+            width = h->abbrev;
+            if ((*args)[7]) {
+                long n = strtol(*args + 8, NULL, 10);
+                width = n < 4 ? 4 : (size_t)n;
+            }
+            verify = true;
+            continue;
+        }
         int opt = source_word_index(*args, options);
         switch (opt) {
         case 0: verify = true; continue;
@@ -833,7 +888,7 @@ static int rev_parse(history *h, char **args, bool bare) {
         case -1:
             if (!verify || !*args || args[1] || h->out.len || (opt < 0 && **args == '-'))
                 return -1;
-            return verify_rev(h, *args, quiet);
+            return verify_rev(h, *args, quiet, width);
         case 4:
             if (!inside) {
                 fputs("fatal: this operation must be run in a work tree\n", stderr);
@@ -877,11 +932,8 @@ static int rev_parse(history *h, char **args, bool bare) {
                 return -1;
             out = *ref ? ref : "HEAD";
             abbrev |= opt == 9;
-            if (abbrev && *ref) {
-                if (strncmp(ref, "refs/heads/", 11))
-                    return -1;
-                out += source_refs_is_ambiguous_name(repo->git_dir, repo->common_dir, h->odb.hash_alg, ref + 11) ? 5 : 11;
-            }
+            if (abbrev)
+                out = short_ref(h, out);
         }
         }
         if (source_buf_appendf(&h->out, "%s\n", out))
@@ -890,22 +942,105 @@ static int rev_parse(history *h, char **args, bool bare) {
     return !verify && h->out.len ? 0 : -1;
 }
 
+static int symbolic_ref(history *h, const char *name, bool shorten, bool quiet) {
+    const char *git = h->repo.git_dir, *common = h->repo.common_dir;
+    char ref[SOURCE_PATH_MAX];
+    const char *target = name;
+    for (unsigned depth = 0; depth < 16; depth++) {
+        if (strcmp(target, "HEAD") && !source_refs_is_valid_branch_name(target))
+            return -1;
+        bool local = strncmp(target, "refs/", 5) || !strncmp(target, "refs/worktree/", 14) ||
+                     !strncmp(target, "refs/bisect/", 12) || !strncmp(target, "refs/rewritten/", 15);
+        if (!source_read_symref_joined(local ? git : common, target, ref, sizeof(ref))) {
+            if (!depth) {
+                if (quiet)
+                    return 1;
+                fprintf(stderr, "fatal: ref %s is not a symbolic ref\n", name);
+                return 128;
+            }
+            return source_buf_appendf(&h->out, "%s\n", shorten ? short_ref(h, target) : target);
+        }
+        target = ref;
+    }
+    return -1;
+}
+
+static int ref_query(history *h, char **args, bool show) {
+    bool quiet = false, shorten = false, verify = false;
+    while (*args && **args == '-') {
+        int opt = source_word_index(*args++, "-q\0--quiet\0--short\0--verify\0--\0");
+        if (opt == 4)
+            break;
+        if (opt < 0 || (show ? opt == 2 : opt == 3))
+            return -1;
+        quiet |= opt < 2;
+        shorten |= opt == 2;
+        verify |= opt == 3;
+    }
+    if (!*args || **args == '-')
+        return -1;
+    if (!show)
+        return args[1] ? -1 : symbolic_ref(h, *args, shorten, quiet);
+    if (!verify)
+        return -1;
+    for (; *args; args++) {
+        const char *name = *args;
+        source_oid id;
+        if ((name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")] &&
+             (strncmp(name, "refs/", 5) || !source_refs_is_valid_branch_name(name))) ||
+            source_refs_resolve_ref(h->repo.git_dir, h->repo.common_dir, h->odb.hash_alg, name, &id)) {
+            if (quiet)
+                return 1;
+            fprintf(stderr, "fatal: '%s' - not a valid ref\n", name);
+            return 128;
+        }
+        char hex[SOURCE_OID_MAX_HEXSZ + 1];
+        source_oid_to_hex(&id, hex);
+        source_obj_type type;
+        if (source_odb_index(&h->odb))
+            return -1;
+        if (source_odb_read_header(&h->odb, &id, &type) == SOURCE_ERR_NOTFOUND) {
+            fprintf(stderr, "fatal: git show-ref: bad ref %s (%s)\n", name, hex);
+            return 128;
+        }
+        if (!quiet && source_buf_appendf(&h->out, "%s %s\n", hex, name))
+            return -1;
+    }
+    return 0;
+}
+
 static int command(history *h, char **args) {
+    if (!strcmp(*args, "check-ref-format")) {
+        const char *name = args[1];
+        if (!name)
+            return -1;
+        if (!strcmp(name, "--")) {
+            fputs("usage: git check-ref-format [--normalize] [<options>] <refname>\n"
+                  "   or: git check-ref-format --branch <branchname-shorthand>\n", stderr);
+            return 129;
+        }
+        if (*name == '-' || args[2])
+            return -1;
+        return !strchr(name, '/') || !source_refs_is_valid_branch_name(name);
+    }
     if (source_env_any("GIT_NO_REPLACE_OBJECTS\0GIT_OBJECT_DIRECTORY\0GIT_GRAFT_FILE\0GIT_SHALLOW_FILE\0"
                        "GIT_CONFIG_PARAMETERS\0GIT_REPLACE_REF_BASE\0GIT_PAGER_IN_USE\0") ||
         source_repo_env() || !source_safe_config_keys(true) || source_repo_discover(NULL, &h->repo))
         return -1;
     const char *common = h->repo.common_dir;
-    for (const char *name = "shallow\0info/grafts\0reftable\0"; *name; name += strlen(name) + 1)
-        if (!missing_file(common, name))
-            return -1;
+    int which = source_word_index(*args, "show-ref\0symbolic-ref\0");
+    if (!missing_file(common, "reftable") ||
+        (which < 0 && (!missing_file(common, "shallow") || !missing_file(common, "info/grafts"))))
+        return -1;
     hist_cfg cfg = {.hash_alg = SOURCE_HASH_SHA1, .bare = h->repo.is_bare};
     if (!load_config(h, &cfg) || source_odb_prepare(&h->odb, common, cfg.hash_alg))
         return -1;
     query r = {0};
     list rows = {0};
     int result = -1;
-    if (!strcmp(*args, "rev-parse"))
+    if (which >= 0)
+        result = ref_query(h, args + 1, which == 0);
+    else if (!strcmp(*args, "rev-parse"))
         result = rev_parse(h, args + 1, cfg.bare);
     else if (source_graph_open(h) && parse(h, &r, args))
         result = execute(h, &r, &rows);

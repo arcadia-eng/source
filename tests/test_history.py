@@ -46,6 +46,46 @@ def review(upstream, **env):
     assert got == (0, b"\0".join([*want, b""]), b""), got
 
 
+def ref_queries(alg, env):
+    remote = "refs/remotes/origin/main"
+    alias = "refs/remotes/origin/HEAD"
+    fallback("symbolic-ref", alias, remote)
+    git("symbolic-ref", "refs/custom/alias", alias)
+    for name in ("HEAD", alias, "refs/custom/alias", remote, "refs/heads/absent"):
+        native("symbolic-ref", name, **env)
+        native("symbolic-ref", "-q", "--short", name, **env)
+    native("-C", "linked", "symbolic-ref", "HEAD", **env)
+    native("-C", "linked", "symbolic-ref", "--quiet", "HEAD", **env)
+    native("-C", "linked", "symbolic-ref", "--short", alias, **env)
+    native("show-ref", "--verify", "--", "HEAD", remote, alias, **env)
+    native("show-ref", "--verify", remote, "refs/heads/absent", **env)
+    native("show-ref", "--verify", "-q", "refs/heads/absent", **env)
+    native("show-ref", "--verify", "--quiet", remote, **env)
+    broken = Path(".git/refs/heads/dangling")
+    broken.write_text("a" * len(git("rev-parse", "HEAD").strip()) + "\n")
+    native("show-ref", "--verify", "-q", "refs/heads/dangling", **env)
+    broken.unlink()
+    for name in (remote, "foo/bar", "foo./bar", "refs/heads/@", "refs/heads/-x", "HEAD", "@", "/x",
+                 "a//b", "a/b/", "a/.b", "a/b.", "a/b..c", "a/b@{c", "a/b.lock/c", "a/b.lock"):
+        native("check-ref-format", name, **env)
+    for ch in "\x01\x7f ~^:?*[\\":
+        native("check-ref-format", "a/b" + ch, **env)
+    native("check-ref-format", "--", remote, **env)
+    native("rev-parse", "--short", "HEAD", **env)
+    native("rev-parse", "--short=10", "--verify", "-q", "--end-of-options", "HEAD~1", **env)
+    native("rev-parse", "--verify", "--short", "--quiet", "missing", **env)
+    git("config", "core.abbrev", "12")
+    native("rev-parse", "--short", remote, **env)
+    git("config", "--unset", "core.abbrev")
+    pair = (b"142", b"784") if alg == "sha1" else (b"126", b"337")
+    for i, data in enumerate(pair):
+        oid = git("hash-object", "-w", "--stdin", data=data).strip().decode()
+        git("tag", f"prefix-{i}", oid)
+    assert len(git("rev-parse", "--short=4", oid).strip()) == 5
+    native("rev-parse", "--short=2", oid, **env)
+    return oid
+
+
 def sandbox():
     pairs = [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"),
              ("maintenance.auto", "false"), ("gc.auto", "0"),
@@ -68,6 +108,7 @@ def sandbox():
                 dict(GIT_CONFIG_COUNT="7", GIT_CONFIG_KEY_6="gc.auto"), dict(GIT_CONFIG_COUNT="6x"),
                 dict(GIT_CONFIG_PARAMETERS="'core.hooksPath'='/dev/null=evil'")):
         assert run(SRC, *count, PATH="", **(env | bad))[0] == 127, bad
+    return env
 
 
 def commit(name, when, *parents):
@@ -134,6 +175,7 @@ def exercise(alg):
     global TREE
     git("init", "-q", "-b", "main", "--object-format=" + alg)
     queries()
+    native("symbolic-ref", "--short", "HEAD")
     native("rev-parse", "--verify", "-q", "HEAD")
     fallback("merge-base", "--is-ancestor", "HEAD", "HEAD")
     TREE = git("mktree").strip().decode()
@@ -162,14 +204,19 @@ def exercise(alg):
     commit("above", 2, "main")
     commit("main", 9, "above", "right")
     fallback("rev-list", "--count", "HEAD..topic")
-    sandbox()
+    env = sandbox()
+    oid = ref_queries(alg, env)
     if alg == "sha1":
         answers()
         git("commit-graph", "write", "--reachable", "--split=no-merge")
         answers()
     git("commit-graph", "write", "--reachable")
+    git("pack-refs", "--all")
     git("repack", "-ad")
+    native("show-ref", "--verify", "refs/remotes/origin/main", "refs/tags/release", **env)
+    native("rev-parse", "--short=4", oid, **env)
     git("multi-pack-index", "write")
+    native("rev-parse", "--short=4", oid, **env)
     answers()
 
 

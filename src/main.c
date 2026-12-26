@@ -215,7 +215,8 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     }
     int ci = cmd < argc ? source_word_index(argv[cmd],
         "-h\0--help\0help\0-V\0--version\0version\0add\0dedupe\0doctor\0include\0gc\0attic\0prune\0"
-        "clone\0fetch\0push\0switch\0status\0diff\0lane\0rev-list\0log\0merge-base\0rev-parse\0") : -1;
+        "clone\0fetch\0push\0switch\0status\0diff\0lane\0rev-list\0log\0merge-base\0rev-parse\0"
+        "symbolic-ref\0show-ref\0check-ref-format\0") : -1;
     if (ci > 12) {
         bool network = ci < 16;
         char path[SOURCE_PATH_MAX];
