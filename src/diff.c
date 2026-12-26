@@ -48,77 +48,64 @@ static bool equal(Line a, Line b) {
     return a.len == b.len && !memcmp(a.data, b.data, a.len);
 }
 
-static bool repeats(const Text *text, const Line *line) {
-    for (int i = 0; i < text->count; i++)
+static bool contains(const Text *text, int start, const Line *line) {
+    for (int i = start; i < text->count; i++)
         if (&text->lines[i] != line && equal(text->lines[i], *line))
             return true;
     return false;
 }
 
-static int predecessor(const int *v, int d, int k) {
-    return k == -d || (k != d && v[k - 1] < v[k + 1]) ? k + 1 : k - 1;
-}
-
-typedef int Frontier[2 * MAX_EDITS + 1];
-
-static int backtrack(const Text *old, const Text *new, Frontier *trace, int d, int k, Change *result) {
-    int first = d;
-    for (int i = d; i; i--) {
-        const int *v = trace[i - 1] + MAX_EDITS;
-        int prev = predecessor(v, i, k);
-        int x = v[prev], y = x - prev;
-        bool del = prev < k;
-        if (del ? repeats(new, &old->lines[x]) : repeats(old, &new->lines[y]))
-            return 0;
-        if (first < d && result[first].a == x + del && result[first].b == y + !del) {
-            result[first].a = x;
-            result[first].b = y;
-        } else {
-            if (first < d && repeats(old, &old->lines[x + del]))
-                return 0;
-            result[--first] = (Change){x, y, x + del, y + !del};
-        }
-        k = prev;
-    }
-    memmove(result, result + first, (size_t)(d - first) * sizeof(*result));
-    return d - first;
-}
-
 static int changes(const Text *old, const Text *new, Change *result) {
     const Line *a = old->lines, *b = new->lines;
-    int start = 0, n = old->count, m = new->count;
-    while (start < n && start < m && equal(a[start], b[start]))
-        start++;
-    while (n > start && m > start && equal(a[n - 1], b[m - 1])) {
-        n--;
-        m--;
-    }
-    if (abs(n - m) > MAX_EDITS || (n == start && m == start))
-        return 0;
-    if (n == start || m == start) {
-        if (start && equal(a[n - 1], b[m - 1]))
-            return 0;
-        result[0] = (Change){start, start, n, m};
-        return 1;
-    }
-
-    Frontier trace[MAX_EDITS + 1];
-    trace[0][MAX_EDITS] = start;
-    for (int d = 1; d <= MAX_EDITS; d++) {
-        const int *v = trace[d - 1] + MAX_EDITS;
-        for (int k = -d; k <= d; k += 2) {
-            int prev = predecessor(v, d, k);
-            int x = v[prev] + (prev < k), y = x - k;
-            while (x < n && y < m && equal(a[x], b[y])) {
-                x++;
-                y++;
-            }
-            trace[d][MAX_EDITS + k] = x;
-            if (x == n && y == m)
-                return backtrack(old, new, trace, d, k, result);
+    int x = 0, y = 0, count = 0, budget = MAX_EDITS;
+    int start = 0;
+    for (;;) {
+        int match = x;
+        while (x < old->count && y < new->count && equal(a[x], b[y])) {
+            x++;
+            y++;
         }
+        if (x == old->count && y == new->count)
+            break;
+        if (count) {
+            while (match < x && contains(old, 0, a + match)) {
+                if (--budget < 0)
+                    return 0;
+                match++;
+            }
+            if (match == x)
+                return 0;
+        } else {
+            if (x)
+                start = x - 1;
+            int n = old->count, m = new->count;
+            while (n > x && m > y && equal(a[n - 1], b[m - 1])) {
+                n--;
+                m--;
+            }
+            if (n == x || m == y) {
+                if (abs(n - m) > MAX_EDITS || (x && equal(a[n - 1], b[m - 1])))
+                    return 0;
+                result[0] = (Change){x, y, n, m};
+                return 1;
+            }
+        }
+        int ax = x, by = y;
+        while (x < old->count && !contains(new, start, a + x)) {
+            if (--budget < 0)
+                return 0;
+            x++;
+        }
+        while (y < new->count && !contains(old, start, b + y)) {
+            if (--budget < 0)
+                return 0;
+            y++;
+        }
+        if (x == ax && y == by)
+            return 0;
+        result[count++] = (Change){ax, by, x, y};
     }
-    return 0;
+    return count;
 }
 
 static bool range(source_buf *out, char sign, int start, int end) {
@@ -187,8 +174,18 @@ static bool emit(source_buf *out, char sign, const Text *text, int from, int to)
 bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
                        source_buf *work, source_oid *oid);
 
+[[gnu::noinline]]
 bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
                        source_buf *work, source_oid *oid) {
+    enum { SLOTS = 16 };
+    typedef struct {
+        source_oid base, oid;
+        source_buf content;
+        size_t work_size;
+    } Patch;
+    static Patch cache[SLOTS];
+    static unsigned next;
+
     const char *name = e->path;
     if (!S_ISREG(e->mode))
         return false;
@@ -207,18 +204,38 @@ bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entr
     if (!ok)
         return false;
 
+    size_t size = (size_t)st.st_size;
+    uint64_t bytes;
+    const uint8_t *data = (const uint8_t *)work->data;
+    if (source_odb_blob_size(odb, &e->oid, &bytes) || !bytes || bytes > MAX_BYTES)
+        return false;
+    for (Patch *p = cache; p < cache + SLOTS; p++) {
+        if (p->work_size == size && source_oid_eq(&p->base, &e->oid) && !memcmp(data, p->content.data, size)) {
+            *oid = p->oid;
+            return !source_buf_append(out, p->content.data + size, p->content.len - size);
+        }
+    }
+
     Text old, new;
     source_obj_type type;
     uint8_t *base = NULL;
-    size_t len, size = (size_t)st.st_size;
-    uint64_t bytes;
-    const uint8_t *data = (const uint8_t *)work->data;
+    size_t len;
     ok = split(&new, data, size) &&
-         !source_odb_blob_size(odb, &e->oid, &bytes) && bytes && bytes <= MAX_BYTES &&
          !source_odb_read(odb, &e->oid, &type, &base, &len) && type == SOURCE_OBJ_BLOB &&
          split(&old, base, len) &&
          !source_hash_git_object(odb->hash_alg, "blob", data, size, false, oid) &&
          hunks(out, &old, &new);
     free(base);
+    if (ok && size + out->len < MAX_BYTES) {
+        Patch *p = &cache[next++ % SLOTS];
+        p->work_size = 0;
+        source_buf_reset(&p->content);
+        if (!source_buf_append(&p->content, data, size) &&
+            !source_buf_append(&p->content, out->data, out->len)) {
+            p->base = e->oid;
+            p->oid = *oid;
+            p->work_size = size;
+        }
+    }
     return ok;
 }
