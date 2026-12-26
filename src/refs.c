@@ -15,34 +15,13 @@
 #include <string.h>
 #include <unistd.h>
 
-#if defined(__clang__)
-#define SOURCE_REF_COLD __attribute__((cold, minsize))
-#else
-#define SOURCE_REF_COLD __attribute__((cold))
-#endif
-
-static SOURCE_REF_COLD bool is_per_wt_ref(const char *refname) {
-    if (strncmp(refname, "refs/", 5) == 0) {
-        static const char *const k_wt[3] = {"bisect/", "worktree/", "rewritten/"};
-        for (int i = 0; i < 3; i++) {
-            if (strncmp(refname + 5, k_wt[i], strlen(k_wt[i])) == 0) {
-                return true;
-            }
-        }
-        return false;
-    }
-    if (refname[0] == '\0') {
-        return false;
-    }
-    for (const char *p = refname; *p != '\0'; p++) {
-        if (!((*p >= 'A' && *p <= 'Z') || *p == '_')) {
-            return false;
-        }
-    }
-    return true;
+static SOURCE_COLD bool is_per_wt_ref(const char *ref) {
+    if (strncmp(ref, "refs/", 5)) return *ref && !ref[strspn(ref, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")];
+    ref += 5;
+    return !strncmp(ref, "bisect/", 7) || !strncmp(ref, "worktree/", 9) || !strncmp(ref, "rewritten/", 10);
 }
 
-static SOURCE_REF_COLD int resolve_ref_depth(
+static SOURCE_COLD int resolve_ref_depth(
     const char *git_dir,
     const char *common_dir,
     source_hash_alg alg,
@@ -98,18 +77,18 @@ static SOURCE_REF_COLD int resolve_ref_depth(
     return rc;
 }
 
-SOURCE_REF_COLD int source_refs_read_head(const char *git_dir, const char *common_dir, source_hash_alg alg, source_oid *oid_out, char *symref_out, size_t symref_sz) {
+SOURCE_COLD int source_refs_read_head(const char *git_dir, const char *common_dir, source_hash_alg alg, source_oid *oid_out, char *symref_out, size_t symref_sz) {
     if (symref_out != NULL && symref_sz > 0) {
         symref_out[0] = '\0';
     }
     return resolve_ref_depth(git_dir, common_dir, alg, "HEAD", oid_out, symref_out, symref_sz, false);
 }
 
-SOURCE_REF_COLD int source_refs_resolve_ref(const char *git_dir, const char *common_dir, source_hash_alg alg, const char *refname, source_oid *oid_out) {
+SOURCE_COLD int source_refs_resolve_ref(const char *git_dir, const char *common_dir, source_hash_alg alg, const char *refname, source_oid *oid_out) {
     return resolve_ref_depth(git_dir, common_dir, alg, refname, oid_out, NULL, 0, false);
 }
 
-SOURCE_REF_COLD bool source_refs_take_oid(source_odb *odb, const uint8_t **data, size_t *len, const char *key, source_oid *oid) {
+SOURCE_COLD bool source_refs_take_oid(source_odb *odb, const uint8_t **data, size_t *len, const char *key, source_oid *oid) {
     size_t prefix = strlen(key), hex = source_oid_hexsz(odb->hash_alg), n = prefix + hex;
     if (*len <= n || (*data)[n] != '\n' || memcmp(*data, key, prefix) ||
         source_oid_from_hex((const char *)*data + prefix, hex, odb->hash_alg, oid))
@@ -119,7 +98,7 @@ SOURCE_REF_COLD bool source_refs_take_oid(source_odb *odb, const uint8_t **data,
     return true;
 }
 
-static SOURCE_REF_COLD int peel_to_commit(
+static SOURCE_COLD int peel_to_commit(
     source_odb *odb,
     const source_oid *start_oid,
     source_oid *commit_oid_out,
@@ -154,15 +133,15 @@ static SOURCE_REF_COLD int peel_to_commit(
     return SOURCE_ERR_FORMAT;
 }
 
-SOURCE_REF_COLD int source_refs_peel_tip(source_odb *odb, source_oid *oid) {
+SOURCE_COLD int source_refs_peel_tip(source_odb *odb, source_oid *oid) {
     return peel_to_commit(odb, oid, oid, NULL, NULL, NULL, 2);
 }
 
-SOURCE_REF_COLD int source_refs_commit_tree(source_odb *odb, const source_oid *commit_oid, source_oid *tree_oid_out, source_oid *first_parent_out, bool *has_parent_out) {
+SOURCE_COLD int source_refs_commit_tree(source_odb *odb, const source_oid *commit_oid, source_oid *tree_oid_out, source_oid *first_parent_out, bool *has_parent_out) {
     return peel_to_commit(odb, commit_oid, NULL, tree_oid_out, first_parent_out, has_parent_out, 16);
 }
 
-static SOURCE_REF_COLD int scan_ref_cands(
+static SOURCE_COLD int scan_ref_cands(
     const char *git_dir,
     const char *common_dir,
     source_hash_alg alg,
@@ -226,7 +205,7 @@ static SOURCE_REF_COLD int scan_ref_cands(
     return rc;
 }
 
-SOURCE_REF_COLD int source_refs_is_ambiguous_name(const char *git_dir, const char *common_dir, source_hash_alg alg, const char *name) {
+SOURCE_COLD int source_refs_is_ambiguous_name(const char *git_dir, const char *common_dir, source_hash_alg alg, const char *name) {
     int rc = scan_ref_cands(git_dir, common_dir, alg, name, NULL, NULL, 0, true);
     if (rc == SOURCE_ERR_NOTFOUND) {
         return 0;
@@ -234,7 +213,7 @@ SOURCE_REF_COLD int source_refs_is_ambiguous_name(const char *git_dir, const cha
     return rc == SOURCE_ERR_IO ? -1 : 1;
 }
 
-SOURCE_REF_COLD int source_refs_resolve_commitish(
+SOURCE_COLD int source_refs_resolve_commitish(
     const char *git_dir,
     const char *common_dir,
     const char *worktree_dir,
@@ -297,21 +276,14 @@ SOURCE_REF_COLD int source_refs_resolve_commitish(
         }
     }
 
-    source_buf qbuf = {0};
-    const char *q = spec;
+    source_buf qbuf = {0}, out = {0};
     int prc = SOURCE_ERR_NOTFOUND;
-    if (spec[0] == ':' ||
-        (source_buf_appendf(&qbuf, "%s^{commit}", spec) == SOURCE_OK && (q = qbuf.data) != NULL)) {
-        static const char *const k_argv[5] = {"rev-parse", "--verify", "--quiet", NULL, NULL};
-        const char *argv[5];
-        memcpy(argv, k_argv, sizeof(k_argv));
-        argv[3] = q;
-        source_buf out = {0};
-        if (source_run_git_trimmed(worktree_dir, argv, false, &out)) {
-            prc = source_oid_from_hex(out.data, strlen(out.data), odb->hash_alg, &base_oid);
-        }
-        source_buf_free(&out);
+    if (*spec == ':' || !source_buf_appendf(&qbuf, "%s^{commit}", spec)) {
+        const char *argv[] = {"rev-parse", "--verify", "--quiet", qbuf.data ? qbuf.data : spec, NULL};
+        if (source_run_git_trimmed(worktree_dir, argv, false, &out))
+            prc = source_oid_from_hex(out.data, out.len, odb->hash_alg, &base_oid);
     }
+    source_buf_free(&out);
     source_buf_free(&qbuf);
     if (prc != SOURCE_OK) {
         return SOURCE_ERR_NOTFOUND;
@@ -319,37 +291,23 @@ SOURCE_REF_COLD int source_refs_resolve_commitish(
     return peel_to_commit(odb, &base_oid, commit_oid_out, tree_oid_out, NULL, NULL, 16);
 }
 
-SOURCE_REF_COLD bool source_refs_is_valid_branch_name(const char *branch) {
-    if (branch == NULL || branch[0] == '\0' || branch[0] == '-' ||
-        (branch[0] == '@' && branch[1] == '\0') || strcmp(branch, "HEAD") == 0) {
-        return false;
-    }
-    size_t len = strlen(branch);
-    if (branch[len - 1] == '.') {
-        return false;
-    }
-    size_t comp_start = 0;
-    for (size_t i = 0; i <= len; i++) {
-        unsigned char c = (unsigned char)branch[i];
-        if (c == '\0' || c == '/') {
-            size_t clen = i - comp_start;
-            if (clen == 0 || branch[comp_start] == '.' ||
-                (clen >= 5 && memcmp(branch + i - 5, ".lock", 5) == 0)) {
-                return false;
-            }
-            comp_start = i + 1;
-            continue;
-        }
-        if (c <= 0x20u || c == 0x7fu || strchr("~^:?*[\\", (int)c) != NULL ||
-            (c == '.' && branch[i + 1] == '.') ||
-            (c == '@' && branch[i + 1] == '{')) {
+SOURCE_COLD bool source_refs_is_valid_branch_name(const char *branch) {
+    if (!branch || *branch == '-' || !strcmp(branch, "@") || !strcmp(branch, "HEAD")) return false;
+    const char *start = branch;
+    for (const char *p = branch;; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (!ch || ch == '/') {
+            if (start == p || *start == '.' || (p - start >= 5 && !memcmp(p - 5, ".lock", 5))) return false;
+            if (!ch) return p[-1] != '.';
+            start = p + 1;
+        } else if (ch <= ' ' || ch == 127 || strchr("~^:?*[\\", ch) ||
+                   (ch == '.' && p[1] == '.') || (ch == '@' && p[1] == '{')) {
             return false;
         }
     }
-    return true;
 }
 
-SOURCE_REF_COLD bool source_refs_has_df_conflict(const char *common_dir, const char *full_ref) {
+SOURCE_COLD bool source_refs_has_df_conflict(const char *common_dir, const char *full_ref) {
     char *path = source_path_join_alloc(common_dir, full_ref);
     bool conflict = false;
     if (path != NULL) {
@@ -369,12 +327,15 @@ SOURCE_REF_COLD bool source_refs_has_df_conflict(const char *common_dir, const c
     return conflict || source_scan_packed_refs(common_dir, full_ref, 1, 0, NULL) == SOURCE_OK;
 }
 
-SOURCE_REF_COLD bool source_refs_branch_exists(const char *common_dir, const char *branch) {
+static SOURCE_COLD const char *branch_ref(source_buf *buf, const char *name) {
+    if (!strncmp(name, "refs/heads/", 11)) return name;
+    return source_buf_appendf(buf, "refs/heads/%s", name) ? NULL : buf->data;
+}
+
+SOURCE_COLD bool source_refs_branch_exists(const char *common_dir, const char *branch) {
     source_buf b = {0};
-    const char *ref = branch;
-    if (strncmp(branch, "refs/heads/", 11) != 0 && source_buf_appendf(&b, "refs/heads/%s", branch) == SOURCE_OK) {
-        ref = b.data;
-    }
+    const char *ref = branch_ref(&b, branch);
+    if (!ref) ref = branch;
     struct stat st;
     bool ok = (source_joined_stat(common_dir, ref, &st, false) && !S_ISDIR(st.st_mode)) ||
               source_scan_packed_refs(common_dir, ref, 0, 0, NULL) == SOURCE_OK;
@@ -382,7 +343,7 @@ SOURCE_REF_COLD bool source_refs_branch_exists(const char *common_dir, const cha
     return ok;
 }
 
-static SOURCE_REF_COLD bool same_ref(const char *dir, const char *held, const char *requested) {
+static SOURCE_COLD bool same_ref(const char *dir, const char *held, const char *requested) {
     if (strcmp(held, requested) == 0) {
         return true;
     }
@@ -402,39 +363,29 @@ static SOURCE_REF_COLD bool same_ref(const char *dir, const char *held, const ch
            a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
-static SOURCE_REF_COLD int admin_read_status(void) {
+static SOURCE_COLD int admin_read_status(void) {
     return errno == 0 || errno == ENOENT || errno == ENOTDIR ? SOURCE_OK : SOURCE_ERR_IO;
 }
 
-static SOURCE_REF_COLD bool ref_file_matches(const char *common_dir, const char *wt_gitdir, const char *name, const char *full_ref, bool bisect) {
-    char *buf = source_read_joined_trimmed_alloc(wt_gitdir, name);
-    if (buf == NULL) {
-        return errno == ENOMEM;
-    }
-    bool ok = false;
-    if (!bisect || buf[0] != '\0') {
-        if (bisect && strncmp(buf, "refs/heads/", 11) != 0) {
-            source_buf branch = {0};
-            ok = source_buf_appendf(&branch, "refs/heads/%s", buf) != SOURCE_OK ||
-                 same_ref(common_dir, branch.data, full_ref);
-            source_buf_free(&branch);
-        } else {
-            ok = same_ref(common_dir, buf, full_ref);
-        }
-    }
-    free(buf);
-    return ok;
-}
-
-static SOURCE_REF_COLD int check_gitdir_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref, char *cur) {
+static SOURCE_COLD int check_gitdir_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref, char *cur) {
     cur[0] = 0;
     int rc = resolve_ref_depth(wt_gitdir, common_dir, 0, "HEAD", NULL, cur, SOURCE_PATH_MAX, true);
     if (rc != SOURCE_OK) return rc;
     if (same_ref(common_dir, cur, full_ref)) return SOURCE_ERR_EXISTS;
-    if (ref_file_matches(common_dir, wt_gitdir, "rebase-merge/head-name", full_ref, false) ||
-        ref_file_matches(common_dir, wt_gitdir, "rebase-apply/head-name", full_ref, false) ||
-        ref_file_matches(common_dir, wt_gitdir, "BISECT_START", full_ref, true)) {
-        return SOURCE_ERR_EXISTS;
+    static const char states[] = "rebase-merge/head-name\0rebase-apply/head-name\0BISECT_START\0";
+    for (const char *name = states; *name; name += strlen(name) + 1) {
+        char *buf = source_read_joined_trimmed_alloc(wt_gitdir, name);
+        if (!buf) {
+            if (errno == ENOMEM) return SOURCE_ERR_EXISTS;
+            continue;
+        }
+        source_buf branch = {0};
+        bool bisect = !strcmp(name, "BISECT_START");
+        const char *ref = bisect && *buf ? branch_ref(&branch, buf) : buf;
+        bool held = (!bisect || *buf) && (!ref || same_ref(common_dir, ref, full_ref));
+        source_buf_free(&branch);
+        free(buf);
+        if (held) return SOURCE_ERR_EXISTS;
     }
     uint8_t *raw = NULL;
     size_t len = 0;
@@ -465,7 +416,7 @@ static SOURCE_REF_COLD int check_gitdir_ref(const char *common_dir, const char *
     return matched ? SOURCE_ERR_EXISTS : SOURCE_OK;
 }
 
-static SOURCE_REF_COLD int check_destination(const char *admin, const char *dest, char *root) {
+static SOURCE_COLD int check_destination(const char *admin, const char *dest, char *root) {
     errno = 0;
     if (!source_resolve_admin_wt_root(admin, 0u, root, SOURCE_PATH_MAX)) {
         return admin_read_status();
@@ -489,7 +440,7 @@ static SOURCE_REF_COLD int check_destination(const char *admin, const char *dest
     return SOURCE_OK;
 }
 
-SOURCE_REF_COLD int source_refs_check_worktrees(
+SOURCE_COLD int source_refs_check_worktrees(
     const char *common_dir,
     const char *full_ref,
     bool check_main_head,
@@ -547,7 +498,7 @@ SOURCE_REF_COLD int source_refs_check_worktrees(
     return rc;
 }
 
-SOURCE_REF_COLD int source_refs_finish(source_ref_lock *ref, bool publish) {
+SOURCE_COLD int source_refs_finish(source_ref_lock *ref, bool publish) {
     int rc = SOURCE_OK;
     if (publish && rename(ref->lock.data, ref->path))
         rc = SOURCE_ERR_IO;
@@ -558,7 +509,7 @@ SOURCE_REF_COLD int source_refs_finish(source_ref_lock *ref, bool publish) {
     return rc;
 }
 
-SOURCE_REF_COLD int source_refs_stage(source_ref_lock *ref, const char *dir, const char *name, const void *data, size_t len) {
+SOURCE_COLD int source_refs_stage(source_ref_lock *ref, const char *dir, const char *name, const void *data, size_t len) {
     ref->path = source_path_join_alloc(dir, name);
     if (!ref->path)
         return SOURCE_ERR_NOMEM;
@@ -588,7 +539,7 @@ SOURCE_REF_COLD int source_refs_stage(source_ref_lock *ref, const char *dir, con
     return rc;
 }
 
-SOURCE_REF_COLD int source_refs_write_branch(const char *common_dir, const char *full_ref, const source_oid *oid, bool allow_overwrite) {
+SOURCE_COLD int source_refs_write_branch(const char *common_dir, const char *full_ref, const source_oid *oid, bool allow_overwrite) {
     if (source_refs_has_df_conflict(common_dir, full_ref) ||
         (!allow_overwrite && source_refs_branch_exists(common_dir, full_ref)))
         return SOURCE_ERR_EXISTS;

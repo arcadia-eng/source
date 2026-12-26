@@ -24,13 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__clang__)
-#define SOURCE_UTIL_COLD __attribute__((cold, minsize))
-#else
-#define SOURCE_UTIL_COLD __attribute__((cold))
-#endif
-
-SOURCE_UTIL_COLD void source_buf_free(source_buf *b) {
+SOURCE_COLD void source_buf_free(source_buf *b) {
     free(b->data);
     *b = (source_buf){0};
 }
@@ -69,7 +63,7 @@ int source_buf_append_ch(source_buf *b, char c) {
     return source_buf_append(b, &c, 1);
 }
 
-SOURCE_UTIL_COLD int source_buf_vappendf(source_buf *b, const char *fmt, va_list ap) {
+SOURCE_COLD int source_buf_vappendf(source_buf *b, const char *fmt, va_list ap) {
     va_list ap_copy;
     va_copy(ap_copy, ap);
     int needed = vsnprintf(NULL, 0, fmt, ap_copy);
@@ -85,7 +79,7 @@ SOURCE_UTIL_COLD int source_buf_vappendf(source_buf *b, const char *fmt, va_list
     return SOURCE_OK;
 }
 
-SOURCE_UTIL_COLD int source_buf_appendf(source_buf *b, const char *fmt, ...) {
+SOURCE_COLD int source_buf_appendf(source_buf *b, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     int rc = source_buf_vappendf(b, fmt, ap);
@@ -93,7 +87,7 @@ SOURCE_UTIL_COLD int source_buf_appendf(source_buf *b, const char *fmt, ...) {
     return rc;
 }
 
-SOURCE_UTIL_COLD void source_arena_free(source_arena *a) {
+SOURCE_COLD void source_arena_free(source_arena *a) {
     source_arena_block *cur = a->head;
     while (cur != NULL) {
         source_arena_block *next = cur->next;
@@ -175,7 +169,7 @@ void source_put_be64(uint8_t *p, uint64_t v) {
     source_put_be32(p + 4, (uint32_t)(v & 0xffffffffu));
 }
 
-SOURCE_UTIL_COLD void source_oid_to_hex(const source_oid *oid, char *out) {
+SOURCE_COLD void source_oid_to_hex(const source_oid *oid, char *out) {
     static const char lut[] = "0123456789abcdef";
     for (size_t i = 0; i < oid->len; i++) {
         out[i * 2] = lut[oid->bytes[i] >> 4];
@@ -290,7 +284,7 @@ bool source_path_is_safe(const char *path, size_t len) {
     return true;
 }
 
-SOURCE_UTIL_COLD char *source_path_join_alloc(const char *a, const char *b) {
+SOURCE_COLD char *source_path_join_alloc(const char *a, const char *b) {
     int err = EINVAL;
     if (a != NULL && a[0] != '\0' && b != NULL) {
         char *p = malloc(SOURCE_PATH_MAX);
@@ -315,28 +309,26 @@ size_t source_path_trim_len(const char *s) {
     return len;
 }
 
-SOURCE_UTIL_COLD int source_path_join(char *out, size_t out_sz, const char *a, const char *b) {
-    size_t alen = source_path_trim_len(a);
-    while (*b == '/') {
-        b++;
-    }
-    size_t blen = strlen(b);
-    bool need_slash = !(alen == 1 && a[0] == '/');
-    size_t total = alen + (need_slash ? 1 : 0) + blen;
-    if (total + 1 > out_sz) {
-        return SOURCE_ERR_FORMAT;
-    }
-    memmove(out, a, alen);
-    size_t pos = alen;
-    if (need_slash) {
-        out[pos++] = '/';
-    }
-    memcpy(out + pos, b, blen);
-    out[pos + blen] = '\0';
+SOURCE_COLD int source_path_join(char *out, size_t out_sz, const char *a, const char *b) {
+    size_t n = source_path_trim_len(a);
+    while (*b == '/') b++;
+    size_t len = strlen(b);
+    bool slash = n != 1 || *a != '/';
+    if (n + slash + len >= out_sz) return SOURCE_ERR_FORMAT;
+    memmove(out, a, n);
+    if (slash) out[n++] = '/';
+    memcpy(out + n, b, len + 1);
     return SOURCE_OK;
 }
 
-SOURCE_UTIL_COLD int source_path_dirname(const char *path, char *out, size_t out_sz) {
+static SOURCE_COLD int copy_path(char *out, size_t size, const char *path, size_t len) {
+    if (len >= size) return SOURCE_ERR_FORMAT;
+    memmove(out, path, len);
+    out[len] = 0;
+    return SOURCE_OK;
+}
+
+SOURCE_COLD int source_path_dirname(const char *path, char *out, size_t out_sz) {
     size_t len = source_path_trim_len(path);
     while (len > 0 && path[len - 1] != '/') {
         len--;
@@ -345,30 +337,20 @@ SOURCE_UTIL_COLD int source_path_dirname(const char *path, char *out, size_t out
     if (len == 0) {
         path = ".";
     }
-    if (dlen >= out_sz) {
-        return SOURCE_ERR_FORMAT;
-    }
-    memmove(out, path, dlen);
-    out[dlen] = '\0';
-    return SOURCE_OK;
+    return copy_path(out, out_sz, path, dlen);
 }
 
-SOURCE_UTIL_COLD int source_path_realpath(const char *path, char *out, size_t out_sz) {
+SOURCE_COLD int source_path_realpath(const char *path, char *out, size_t out_sz) {
     char *tmp = realpath(path, NULL);
     if (tmp == NULL) {
         return SOURCE_ERR_IO;
     }
-    size_t len = strlen(tmp);
-    int rc = SOURCE_ERR_FORMAT;
-    if (len < out_sz) {
-        memcpy(out, tmp, len + 1);
-        rc = SOURCE_OK;
-    }
+    int rc = copy_path(out, out_sz, tmp, strlen(tmp));
     free(tmp);
     return rc;
 }
 
-SOURCE_UTIL_COLD void source_canonicalize_path_best(const char *path, char *out, size_t out_sz) {
+SOURCE_COLD void source_canonicalize_path_best(const char *path, char *out, size_t out_sz) {
     char (*b)[SOURCE_PATH_MAX] = malloc(2 * sizeof(*b));
     if (b == NULL) {
         source_copy_cstr(out, out_sz, path);
@@ -411,15 +393,10 @@ int source_path_make_abs(const char *path, char *out, size_t out_sz) {
             return SOURCE_ERR_FORMAT;
         path = cwd;
     }
-    size_t len = source_path_trim_len(path);
-    if (len >= out_sz)
-        return SOURCE_ERR_FORMAT;
-    memmove(out, path, len);
-    out[len] = '\0';
-    return SOURCE_OK;
+    return copy_path(out, out_sz, path, source_path_trim_len(path));
 }
 
-SOURCE_UTIL_COLD int source_mkdir_p(const char *path, mode_t mode) {
+SOURCE_COLD int source_mkdir_p(const char *path, mode_t mode) {
     size_t len = source_path_trim_len(path);
     if (len == 0 || len >= SOURCE_PATH_MAX) {
         return SOURCE_ERR_FORMAT;
@@ -447,7 +424,7 @@ SOURCE_UTIL_COLD int source_mkdir_p(const char *path, mode_t mode) {
     return rc;
 }
 
-SOURCE_UTIL_COLD DIR *source_opendir_at(int parent_fd, const char *name) {
+SOURCE_COLD DIR *source_opendir_at(int parent_fd, const char *name) {
     int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) {
         return NULL;
@@ -459,7 +436,7 @@ SOURCE_UTIL_COLD DIR *source_opendir_at(int parent_fd, const char *name) {
     return d;
 }
 
-static SOURCE_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
+static SOURCE_COLD int rm_rf_at(int parent_fd, const char *name) {
     struct stat st;
     if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
         return errno == ENOENT ? SOURCE_OK : SOURCE_ERR_IO;
@@ -482,7 +459,7 @@ static SOURCE_UTIL_COLD int rm_rf_at(int parent_fd, const char *name) {
     return (unlinkat(parent_fd, name, uflags) != 0 && errno != ENOENT) ? SOURCE_ERR_IO : child_rc;
 }
 
-SOURCE_UTIL_COLD int source_empty_dir(DIR *d) {
+SOURCE_COLD int source_empty_dir(DIR *d) {
     int fd = dirfd(d);
     int rc = SOURCE_OK;
     struct dirent *ent;
@@ -497,11 +474,11 @@ SOURCE_UTIL_COLD int source_empty_dir(DIR *d) {
     return rc;
 }
 
-SOURCE_UTIL_COLD int source_rm_rf(const char *path) {
+SOURCE_COLD int source_rm_rf(const char *path) {
     return rm_rf_at(AT_FDCWD, path);
 }
 
-SOURCE_UTIL_COLD int source_write_all(int fd, const void *data, size_t len) {
+SOURCE_COLD int source_write_all(int fd, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     size_t rem = len;
     while (rem > 0) {
@@ -518,7 +495,7 @@ SOURCE_UTIL_COLD int source_write_all(int fd, const void *data, size_t len) {
     return SOURCE_OK;
 }
 
-static SOURCE_UTIL_COLD int write_file_suffixed(const char *path, bool dotlock, const void *data, size_t len, mode_t mode) {
+static SOURCE_COLD int write_file_suffixed(const char *path, bool dotlock, const void *data, size_t len, mode_t mode) {
     char lock_path[SOURCE_PATH_MAX];
     int n = dotlock ? snprintf(lock_path, sizeof(lock_path), "%s.lock", path)
                     : snprintf(lock_path, sizeof(lock_path), "%s.source.%ld.tmp", path, (long)getpid());
@@ -542,11 +519,11 @@ static SOURCE_UTIL_COLD int write_file_suffixed(const char *path, bool dotlock, 
     return rc;
 }
 
-SOURCE_UTIL_COLD int source_write_file_dotlock(const char *path, const void *data, size_t len, mode_t mode) {
+SOURCE_COLD int source_write_file_dotlock(const char *path, const void *data, size_t len, mode_t mode) {
     return write_file_suffixed(path, true, data, len, mode);
 }
 
-SOURCE_UTIL_COLD int source_write_file_atomic(const char *path, const void *data, size_t len, mode_t mode) {
+SOURCE_COLD int source_write_file_atomic(const char *path, const void *data, size_t len, mode_t mode) {
     return write_file_suffixed(path, false, data, len, mode);
 }
 
@@ -571,7 +548,7 @@ int source_hash_blob_at(int parent, const char *path, source_hash_alg alg, uint6
     return rc;
 }
 
-SOURCE_UTIL_COLD int source_mmap_readonly(const char *path, size_t min_size, uint8_t **map_out, size_t *len_out, struct stat *st_out) {
+SOURCE_COLD int source_mmap_readonly(const char *path, size_t min_size, uint8_t **map_out, size_t *len_out, struct stat *st_out) {
     *map_out = NULL;
     *len_out = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -598,75 +575,51 @@ SOURCE_UTIL_COLD int source_mmap_readonly(const char *path, size_t min_size, uin
     return rc;
 }
 
-SOURCE_UTIL_COLD ssize_t source_read_prefix(const char *path, uint8_t *buf, size_t max_len) {
+static SOURCE_COLD int read_file(const char *path, uint8_t **data, size_t *len, size_t cap, bool grow) {
+    *len = 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return -1;
-    }
-    int saved = 0;
-    ssize_t got = 0;
-    while ((size_t)got < max_len) {
-        ssize_t r = read(fd, buf + got, max_len - (size_t)got);
-        if (r > 0) {
-            got += r;
-            continue;
-        }
-        if (r == 0) {
-            break;
-        }
-        saved = errno;
-        if (saved != EINTR) {
-            got = -1;
-            break;
-        }
-    }
-    close(fd);
-    if (got < 0) {
-        errno = saved;
-    }
-    return got;
-}
-
-SOURCE_UTIL_COLD int source_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len) {
-    *out_data = NULL;
-    *out_len = 0;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        return errno == ENOENT ? SOURCE_ERR_NOTFOUND : SOURCE_ERR_IO;
-    }
-    uint8_t *buf = NULL;
-    size_t cap = 0;
-    size_t len = 0;
+    if (fd < 0) return errno == ENOENT ? SOURCE_ERR_NOTFOUND : SOURCE_ERR_IO;
+    size_t used = 0;
     int rc = SOURCE_OK;
-    for (;;) {
-        if (len + 1 >= cap && !source_vec_grow((void **)&buf, &cap, len + 2, 1, 4096)) {
+    while (grow || used < cap) {
+        if (grow && used + 1 >= cap && !source_vec_grow((void **)data, &cap, used + 2, 1, 4096)) {
             rc = SOURCE_ERR_NOMEM;
             break;
         }
-        ssize_t r = read(fd, buf + len, cap - 1 - len);
-        if (r > 0) {
-            len += (size_t)r;
-        } else if (r == 0) {
-            break;
-        } else if (errno != EINTR) {
+        ssize_t n = read(fd, *data + used, cap - used - grow);
+        if (n > 0) used += (size_t)n;
+        else if (!n) break;
+        else if (errno != EINTR) {
             rc = SOURCE_ERR_IO;
             break;
         }
     }
     int saved = errno;
     close(fd);
-    if (rc != SOURCE_OK) {
-        free(buf);
+    if (rc) {
+        if (grow) {
+            free(*data);
+            *data = NULL;
+        }
         errno = saved;
         return rc;
     }
-    buf[len] = '\0';
-    *out_data = buf;
-    *out_len = len;
+    if (grow) (*data)[used] = 0;
+    *len = used;
     return SOURCE_OK;
 }
 
-static SOURCE_UTIL_COLD void exec_git_argv(const char *subcmd, const char *const *argv) {
+SOURCE_COLD ssize_t source_read_prefix(const char *path, uint8_t *buf, size_t max_len) {
+    size_t len;
+    return read_file(path, &buf, &len, max_len, false) ? -1 : (ssize_t)len;
+}
+
+SOURCE_COLD int source_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len) {
+    *out_data = NULL;
+    return read_file(path, out_data, out_len, 0, true);
+}
+
+static SOURCE_COLD void exec_git_argv(const char *subcmd, const char *const *argv) {
     size_t n = 0;
     while (argv[n] != NULL) {
         n++;
@@ -681,7 +634,7 @@ static SOURCE_UTIL_COLD void exec_git_argv(const char *subcmd, const char *const
     }
 }
 
-SOURCE_UTIL_COLD int source_error(bool json_output, const char *err_msg, int code) {
+SOURCE_COLD int source_error(bool json_output, const char *err_msg, int code) {
     if (json_output) {
         source_buf j = {0};
         source_json_append_kv(&j, "{\"ok\":false,\"error\":", err_msg);
@@ -693,7 +646,7 @@ SOURCE_UTIL_COLD int source_error(bool json_output, const char *err_msg, int cod
     return code;
 }
 
-SOURCE_UTIL_COLD int source_run_git(const char *cwd, const char *const *argv, source_buf *stdout_buf, source_buf *stderr_buf, const void *stdin_data, size_t stdin_len) {
+SOURCE_COLD int source_run_git(const char *cwd, const char *const *argv, source_buf *stdout_buf, source_buf *stderr_buf, const void *stdin_data, size_t stdin_len) {
     int pipes[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
     const void *io[3] = {stdin_data, stdout_buf, stderr_buf};
     for (int k = 0; k < 3; k++) {
@@ -831,13 +784,13 @@ fail_pipes:
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
-_Noreturn SOURCE_UTIL_COLD void source_exec_git_worktree(int argc, char **argv) {
+_Noreturn SOURCE_COLD void source_exec_git_worktree(int argc, char **argv) {
     exec_git_argv("worktree", (const char *const *)(argv + (argc > 0)));
     fprintf(stderr, "execvp git: %s\n", strerror(errno));
     _exit(127);
 }
 
-SOURCE_UTIL_COLD void source_json_append_escaped(source_buf *out, const char *s) {
+SOURCE_COLD void source_json_append_escaped(source_buf *out, const char *s) {
     static const char k_from[] = "\"\\\b\f\n\r\t";
     static const char k_to[] = "\"\\bfnrt";
     (void)source_buf_append_ch(out, '"');
@@ -855,7 +808,7 @@ SOURCE_UTIL_COLD void source_json_append_escaped(source_buf *out, const char *s)
     (void)source_buf_append_ch(out, '"');
 }
 
-SOURCE_UTIL_COLD void source_json_append_kv(source_buf *out, const char *prefix, const char *val) {
+SOURCE_COLD void source_json_append_kv(source_buf *out, const char *prefix, const char *val) {
     (void)source_buf_append_str(out, prefix);
     if (val == NULL) {
         (void)source_buf_append_str(out, "null");
@@ -875,7 +828,7 @@ bool source_path_is_within(const char *root_abs, const char *candidate_abs) {
     return candidate_abs[rlen] == '\0' || candidate_abs[rlen] == '/';
 }
 
-static SOURCE_UTIL_COLD size_t next_path_seg(const char **pp, const char **seg_out) {
+static SOURCE_COLD size_t next_path_seg(const char **pp, const char **seg_out) {
     const char *p = *pp;
     while (*p == '/') {
         p++;
@@ -888,7 +841,7 @@ static SOURCE_UTIL_COLD size_t next_path_seg(const char **pp, const char **seg_o
     return (size_t)(p - *seg_out);
 }
 
-static SOURCE_UTIL_COLD void normalize_abs_inplace(char *buf) {
+static SOURCE_COLD void normalize_abs_inplace(char *buf) {
     char *w = buf;
     const char *r = buf;
     const char *start;
@@ -912,7 +865,7 @@ static SOURCE_UTIL_COLD void normalize_abs_inplace(char *buf) {
     *w = '\0';
 }
 
-SOURCE_UTIL_COLD bool source_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target) {
+SOURCE_COLD bool source_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target) {
     if (root_real == NULL || root_real[0] != '/' || rel_path == NULL || link_target == NULL || link_target[0] == '\0') {
         return false;
     }
@@ -946,77 +899,60 @@ SOURCE_UTIL_COLD bool source_symlink_within_root(const char *root_real, const ch
     return ok;
 }
 
-static SOURCE_UTIL_COLD unsigned char glob_next_ch(const char *p, size_t plen, size_t *i) {
-    if (p[*i] == '\\' && *i + 1 < plen) {
-        (*i)++;
-    }
-    return (unsigned char)p[(*i)++];
+static SOURCE_COLD unsigned char glob_next_ch(const char **p, const char *end) {
+    if (**p == '\\' && *p + 1 < end) (*p)++;
+    return (unsigned char)*(*p)++;
 }
 
-static SOURCE_UTIL_COLD bool glob_char_class(const char *p, size_t plen, size_t *pos_io, char ch) {
-    size_t i = *pos_io + 1;
-    bool neg = i < plen && (p[i] == '!' || p[i] == '^');
-    if (neg) {
-        i++;
-    }
+static SOURCE_COLD bool glob_char_class(const char **pattern, const char *end, unsigned char ch) {
+    const char *p = *pattern + 1;
+    bool neg = p < end && (*p == '!' || *p == '^');
+    if (neg) p++;
     bool matched = false;
-    bool first = true;
-    unsigned char uch = (unsigned char)ch;
-    while (i < plen && (first || p[i] != ']')) {
-        first = false;
-        unsigned char lo = glob_next_ch(p, plen, &i);
-        unsigned char hi = lo;
-        if (i + 1 < plen && p[i] == '-' && p[i + 1] != ']') {
-            i++;
-            hi = glob_next_ch(p, plen, &i);
+    do {
+        if (p == end) return false;
+        unsigned char lo = glob_next_ch(&p, end), hi = lo;
+        if (end - p >= 2 && *p == '-' && p[1] != ']') {
+            p++;
+            hi = glob_next_ch(&p, end);
         }
-        if (uch >= lo && uch <= hi) {
-            matched = true;
-        }
-    }
-    if (i >= plen || p[i] != ']') {
-        return false;
-    }
-    *pos_io = i + 1;
+        if (ch >= lo && ch <= hi) matched = true;
+    } while (p < end && *p != ']');
+    if (p == end) return false;
+    *pattern = p + 1;
     return matched != neg;
 }
 
-static SOURCE_UTIL_COLD bool glob_seg_match(const char *p, size_t plen, const char *s, size_t slen) {
-    size_t pi = 0;
-    size_t si = 0;
-    size_t star_pi = SIZE_MAX;
-    size_t star_si = 0;
-    while (si < slen) {
-        if (pi < plen) {
-            if (p[pi] == '*') {
-                star_pi = pi++;
-                star_si = si;
+static SOURCE_COLD bool glob_seg_match(const char *p, size_t plen, const char *s, size_t slen) {
+    const char *end = p + plen, *stop = s + slen;
+    const char *star = NULL, *retry = NULL;
+    while (s < stop) {
+        if (p < end) {
+            if (*p == '*') {
+                star = ++p;
+                retry = s;
                 continue;
             }
-            size_t npi = pi;
-            bool ok = p[pi] == '?'
-                ? (npi = pi + 1, true)
-                : (p[pi] == '[' ? glob_char_class(p, plen, &npi, s[si])
-                                : glob_next_ch(p, plen, &npi) == (unsigned char)s[si]);
-            if (ok) {
-                pi = npi;
-                si++;
+            unsigned char ch = (unsigned char)*s;
+            if (*p == '?') {
+                p++;
+                s++;
+                continue;
+            }
+            if (*p == '[' ? glob_char_class(&p, end, ch) : glob_next_ch(&p, end) == ch) {
+                s++;
                 continue;
             }
         }
-        if (star_pi == SIZE_MAX) {
-            return false;
-        }
-        pi = star_pi + 1;
-        si = ++star_si;
+        if (!star) return false;
+        p = star;
+        s = ++retry;
     }
-    while (pi < plen && p[pi] == '*') {
-        pi++;
-    }
-    return pi == plen;
+    while (p < end && *p == '*') p++;
+    return p == end;
 }
 
-static SOURCE_UTIL_COLD bool gitignore_match_anchored(const char *p, const char *s, bool prefix_mode) {
+static SOURCE_COLD bool gitignore_match_anchored(const char *p, const char *s, bool prefix_mode) {
     const char *star_p = NULL;
     const char *star_s = NULL;
     bool any_s = false;
@@ -1053,7 +989,7 @@ static SOURCE_UTIL_COLD bool gitignore_match_anchored(const char *p, const char 
     }
 }
 
-SOURCE_UTIL_COLD bool source_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only) {
+SOURCE_COLD bool source_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only) {
     if ((dir_only && !is_dir) || pattern == NULL || pattern[0] == '\0' || rel_path == NULL || rel_path[0] == '\0') {
         return false;
     }
@@ -1065,7 +1001,7 @@ SOURCE_UTIL_COLD bool source_gitignore_match_path(const char *pattern, const cha
     return gitignore_match_anchored(pattern, rel_path, false);
 }
 
-SOURCE_UTIL_COLD bool source_gitignore_prefix_could_match(const char *pattern, const char *dir_rel, bool anchored) {
+SOURCE_COLD bool source_gitignore_prefix_could_match(const char *pattern, const char *dir_rel, bool anchored) {
     return !anchored || gitignore_match_anchored(pattern, dir_rel, true);
 }
 
@@ -1073,7 +1009,7 @@ static unsigned char source_ascii_lower(unsigned char c) {
     return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
 }
 
-SOURCE_UTIL_COLD void source_copy_cstr(char *dst, size_t dst_sz, const char *src) {
+SOURCE_COLD void source_copy_cstr(char *dst, size_t dst_sz, const char *src) {
     if (dst_sz == 0) {
         return;
     }
@@ -1085,14 +1021,14 @@ SOURCE_UTIL_COLD void source_copy_cstr(char *dst, size_t dst_sz, const char *src
     dst[n] = '\0';
 }
 
-SOURCE_UTIL_COLD void source_trim_ws_end(char *s) {
+SOURCE_COLD void source_trim_ws_end(char *s) {
     size_t n = strlen(s);
     while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
         s[--n] = '\0';
     }
 }
 
-SOURCE_UTIL_COLD bool source_read_trimmed_file(const char *path, char *out, size_t out_sz) {
+SOURCE_COLD bool source_read_trimmed_file(const char *path, char *out, size_t out_sz) {
     if (out_sz == 0) {
         return false;
     }
@@ -1105,11 +1041,11 @@ SOURCE_UTIL_COLD bool source_read_trimmed_file(const char *path, char *out, size
     return true;
 }
 
-SOURCE_UTIL_COLD bool source_str_eq_ci(const char *a, const char *b) {
+SOURCE_COLD bool source_str_eq_ci(const char *a, const char *b) {
     return source_str_eq_ci_n(a, strlen(a), b);
 }
 
-SOURCE_UTIL_COLD bool source_str_eq_ci_n(const char *a, size_t alen, const char *b) {
+SOURCE_COLD bool source_str_eq_ci_n(const char *a, size_t alen, const char *b) {
     for (size_t i = 0; i < alen; i++) {
         if (b[i] == '\0' || source_ascii_lower((unsigned char)a[i]) != source_ascii_lower((unsigned char)b[i])) {
             return false;
@@ -1118,7 +1054,7 @@ SOURCE_UTIL_COLD bool source_str_eq_ci_n(const char *a, size_t alen, const char 
     return b[alen] == '\0';
 }
 
-SOURCE_UTIL_COLD bool source_str_prefix_ci(const char *s, const char *pref) {
+SOURCE_COLD bool source_str_prefix_ci(const char *s, const char *pref) {
     for (; *pref != '\0'; s++, pref++) {
         if (source_ascii_lower((unsigned char)*s) != source_ascii_lower((unsigned char)*pref)) {
             return false;
@@ -1127,7 +1063,7 @@ SOURCE_UTIL_COLD bool source_str_prefix_ci(const char *s, const char *pref) {
     return true;
 }
 
-SOURCE_UTIL_COLD bool source_vec_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz, size_t init_cap) {
+SOURCE_COLD bool source_vec_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz, size_t init_cap) {
     if (need <= *cap) {
         return true;
     }
@@ -1151,7 +1087,7 @@ SOURCE_UTIL_COLD bool source_vec_grow(void **ptr, size_t *cap, size_t need, size
     return true;
 }
 
-SOURCE_UTIL_COLD char *source_strdup_n(const char *s, size_t len) {
+SOURCE_COLD char *source_strdup_n(const char *s, size_t len) {
     char *copy = malloc(len + 1);
     if (copy != NULL) {
         if (len > 0) {
@@ -1162,7 +1098,7 @@ SOURCE_UTIL_COLD char *source_strdup_n(const char *s, size_t len) {
     return copy;
 }
 
-SOURCE_UTIL_COLD bool source_next_line(const uint8_t *raw, size_t len, size_t *pos_io, const uint8_t **line_out, size_t *line_len_out) {
+SOURCE_COLD bool source_next_line(const uint8_t *raw, size_t len, size_t *pos_io, const uint8_t **line_out, size_t *line_len_out) {
     size_t i = *pos_io;
     if (i >= len) {
         return false;
@@ -1184,7 +1120,7 @@ SOURCE_UTIL_COLD bool source_next_line(const uint8_t *raw, size_t len, size_t *p
     return true;
 }
 
-static SOURCE_UTIL_COLD int word_index(const char *s, const char *words, bool icase) {
+static SOURCE_COLD int word_index(const char *s, const char *words, bool icase) {
     size_t len = strlen(s);
     for (int i = 0; *words; i++, words += strlen(words) + 1) {
         if (icase ? source_str_eq_ci_n(s, len, words) : !strcmp(s, words)) return i;
@@ -1192,15 +1128,15 @@ static SOURCE_UTIL_COLD int word_index(const char *s, const char *words, bool ic
     return -1;
 }
 
-SOURCE_UTIL_COLD int source_word_index(const char *s, const char *words) {
+SOURCE_COLD int source_word_index(const char *s, const char *words) {
     return word_index(s, words, false);
 }
 
-SOURCE_UTIL_COLD int source_word_index_ci(const char *s, const char *words) {
+SOURCE_COLD int source_word_index_ci(const char *s, const char *words) {
     return word_index(s, words, true);
 }
 
-SOURCE_UTIL_COLD int source_parse_git_bool(const char *v, bool allow_unit_suffix) {
+SOURCE_COLD int source_parse_git_bool(const char *v, bool allow_unit_suffix) {
     if (v == NULL || *v == '\0') {
         return v == NULL;
     }
@@ -1222,7 +1158,7 @@ SOURCE_UTIL_COLD int source_parse_git_bool(const char *v, bool allow_unit_suffix
     return -1;
 }
 
-SOURCE_UTIL_COLD bool source_resolve_tilde_path(const char *raw_path, const char *base_dir, bool require_home, char *out, size_t out_sz) {
+SOURCE_COLD bool source_resolve_tilde_path(const char *raw_path, const char *base_dir, bool require_home, char *out, size_t out_sz) {
     if (raw_path == NULL || raw_path[0] == '\0') {
         return false;
     }
@@ -1252,7 +1188,7 @@ copy_raw:
     return true;
 }
 
-SOURCE_UTIL_COLD bool source_env_any(const char *names) {
+SOURCE_COLD bool source_env_any(const char *names) {
     for (; *names; names += strlen(names) + 1) {
         if (getenv(names)) {
             return true;
@@ -1270,7 +1206,7 @@ const char *source_getenv_nonempty(const char *name) {
     return (v != NULL && v[0] != '\0') ? v : NULL;
 }
 
-SOURCE_UTIL_COLD int source_str_index(const char *s, const char *const *list, size_t n, bool icase) {
+SOURCE_COLD int source_str_index(const char *s, const char *const *list, size_t n, bool icase) {
     for (size_t i = 0; i < n; i++) {
         if (icase ? source_str_eq_ci(s, list[i]) : strcmp(s, list[i]) == 0) {
             return (int)i;
@@ -1280,22 +1216,15 @@ SOURCE_UTIL_COLD int source_str_index(const char *s, const char *const *list, si
 }
 
 bool source_path_join_rel(const char *base_dir, const char *rel, char *out, size_t out_sz) {
-    if (rel[0] == '/') {
-        size_t len = strlen(rel);
-        if (len >= out_sz) {
-            return false;
-        }
-        memcpy(out, rel, len + 1);
-        return true;
-    }
+    if (*rel == '/') return copy_path(out, out_sz, rel, strlen(rel)) == SOURCE_OK;
     return source_path_join(out, out_sz, base_dir, rel) == SOURCE_OK;
 }
 
-SOURCE_UTIL_COLD bool source_path_is_abs_or_tilde(const char *p) {
+SOURCE_COLD bool source_path_is_abs_or_tilde(const char *p) {
     return p != NULL && (p[0] == '/' || (p[0] == '~' && (p[1] == '/' || p[1] == '\0')));
 }
 
-SOURCE_UTIL_COLD bool source_joined_stat(const char *dir, const char *name, struct stat *st_out, bool follow) {
+SOURCE_COLD bool source_joined_stat(const char *dir, const char *name, struct stat *st_out, bool follow) {
     char *p = source_path_join_alloc(dir, name);
     if (p == NULL) {
         return false;
@@ -1307,7 +1236,7 @@ SOURCE_UTIL_COLD bool source_joined_stat(const char *dir, const char *name, stru
     return ok;
 }
 
-SOURCE_UTIL_COLD int source_joined_unlink(const char *dir, const char *name) {
+SOURCE_COLD int source_joined_unlink(const char *dir, const char *name) {
     char *p = source_path_join_alloc(dir, name);
     if (p == NULL) {
         return SOURCE_ERR_FORMAT;
@@ -1317,36 +1246,38 @@ SOURCE_UTIL_COLD int source_joined_unlink(const char *dir, const char *name) {
     return rc;
 }
 
-SOURCE_UTIL_COLD int source_read_joined_file(const char *dir, const char *name, uint8_t **out_data, size_t *out_len) {
-    char *p = source_path_join_alloc(dir, name);
-    if (p == NULL) {
-        return errno == ENOMEM ? SOURCE_ERR_NOMEM : SOURCE_ERR_FORMAT;
-    }
-    int rc = source_read_entire_file(p, out_data, out_len);
-    int *ep = &errno;
-    int saved = *ep;
-    free(p);
-    *ep = saved;
+static SOURCE_COLD int read_owned_path(char *path, uint8_t **data, size_t *len) {
+    if (!path) return errno == ENOMEM ? SOURCE_ERR_NOMEM : SOURCE_ERR_FORMAT;
+    int rc = source_read_entire_file(path, data, len);
+    int saved = errno;
+    free(path);
+    errno = saved;
     return rc;
 }
 
-SOURCE_UTIL_COLD char *source_read_joined_trimmed_alloc(const char *dir, const char *name) {
-    uint8_t *raw = NULL;
-    size_t len = 0;
-    if (source_read_joined_file(dir, name, &raw, &len) != SOURCE_OK) {
-        return NULL;
-    }
+SOURCE_COLD int source_read_joined_file(const char *dir, const char *name, uint8_t **out_data, size_t *out_len) {
+    return read_owned_path(source_path_join_alloc(dir, name), out_data, out_len);
+}
+
+static SOURCE_COLD char *read_trimmed_alloc(char *path) {
+    uint8_t *raw;
+    size_t len;
+    if (read_owned_path(path, &raw, &len)) return NULL;
     source_trim_ws_end((char *)raw);
     return (char *)raw;
 }
 
-SOURCE_UTIL_COLD void source_oid_zero_hex(source_hash_alg alg, char *out) {
+SOURCE_COLD char *source_read_joined_trimmed_alloc(const char *dir, const char *name) {
+    return read_trimmed_alloc(source_path_join_alloc(dir, name));
+}
+
+SOURCE_COLD void source_oid_zero_hex(source_hash_alg alg, char *out) {
     size_t n = source_oid_hexsz(alg);
     memset(out, '0', n);
     out[n] = '\0';
 }
 
-SOURCE_UTIL_COLD bool source_lines_contain(const char *buf, size_t buf_len, const char *item, size_t item_len) {
+SOURCE_COLD bool source_lines_contain(const char *buf, size_t buf_len, const char *item, size_t item_len) {
     size_t pos = 0;
     while (pos < buf_len) {
         const char *nl = memchr(buf + pos, '\n', buf_len - pos);
@@ -1359,13 +1290,13 @@ SOURCE_UTIL_COLD bool source_lines_contain(const char *buf, size_t buf_len, cons
     return false;
 }
 
-SOURCE_UTIL_COLD void source_ascii_tolower_buf(char *s, size_t len) {
+SOURCE_COLD void source_ascii_tolower_buf(char *s, size_t len) {
     for (size_t i = 0; i < len; i++) {
         s[i] = (char)source_ascii_lower((unsigned char)s[i]);
     }
 }
 
-SOURCE_UTIL_COLD bool source_xdg_git_path(const char *name, char *out, size_t out_sz) {
+SOURCE_COLD bool source_xdg_git_path(const char *name, char *out, size_t out_sz) {
     const char *xdg = source_getenv_nonempty("XDG_CONFIG_HOME");
     const char *base = xdg != NULL ? xdg : source_getenv_nonempty("HOME");
     return base != NULL &&
@@ -1373,11 +1304,11 @@ SOURCE_UTIL_COLD bool source_xdg_git_path(const char *name, char *out, size_t ou
            source_path_join(out, out_sz, out, name) == SOURCE_OK;
 }
 
-SOURCE_UTIL_COLD bool source_is_dot_dir(const char *name) {
+SOURCE_COLD bool source_is_dot_dir(const char *name) {
     return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
 }
 
-SOURCE_UTIL_COLD DIR *source_opendir_joined(const char *dir, const char *name, char *path_out, size_t path_sz) {
+SOURCE_COLD DIR *source_opendir_joined(const char *dir, const char *name, char *path_out, size_t path_sz) {
     if (path_out != NULL) {
         return source_path_join(path_out, path_sz, dir, name) == SOURCE_OK ? opendir(path_out) : NULL;
     }
@@ -1387,7 +1318,7 @@ SOURCE_UTIL_COLD DIR *source_opendir_joined(const char *dir, const char *name, c
     return d;
 }
 
-SOURCE_UTIL_COLD const char *source_readdir_joined(DIR *d, const char *dir, char *path_out, size_t path_sz) {
+SOURCE_COLD const char *source_readdir_joined(DIR *d, const char *dir, char *path_out, size_t path_sz) {
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (!source_is_dot_dir(ent->d_name) &&
@@ -1398,7 +1329,7 @@ SOURCE_UTIL_COLD const char *source_readdir_joined(DIR *d, const char *dir, char
     return NULL;
 }
 
-SOURCE_UTIL_COLD const char *source_strip_key_prefix(const char *s, const char *prefix) {
+SOURCE_COLD const char *source_strip_key_prefix(const char *s, const char *prefix) {
     size_t plen = strlen(prefix);
     if (strncmp(s, prefix, plen) != 0) {
         return NULL;
@@ -1410,25 +1341,21 @@ SOURCE_UTIL_COLD const char *source_strip_key_prefix(const char *s, const char *
     return s;
 }
 
-SOURCE_UTIL_COLD char *source_read_ref_alloc(const char *dir, const char *name) {
-    char path[SOURCE_PATH_MAX], target[SOURCE_PATH_MAX];
-    if (source_path_join(path, sizeof(path), dir, name) == SOURCE_OK) {
-        ssize_t n = readlink(path, target, sizeof(target) - 1);
-        if (n > 5 && memcmp(target, "refs/", 5) == 0) {
-            target[n] = '\0';
-            source_buf ref = {0};
-            if (source_buf_appendf(&ref, "ref: %s", target) != SOURCE_OK) {
-                source_buf_free(&ref);
-                errno = ENOMEM;
-            }
-            return ref.data;
-        }
+SOURCE_COLD char *source_read_ref_alloc(const char *dir, const char *name) {
+    char *path = source_path_join_alloc(dir, name);
+    if (!path) return NULL;
+    char target[SOURCE_PATH_MAX + 5];
+    ssize_t n = readlink(path, target + 5, SOURCE_PATH_MAX - 1);
+    if (n > 5 && !memcmp(target + 5, "refs/", 5)) {
+        free(path);
+        memcpy(target, "ref: ", 5);
+        return source_strdup_n(target, (size_t)n + 5);
     }
     errno = 0;
-    return source_read_joined_trimmed_alloc(dir, name);
+    return read_trimmed_alloc(path);
 }
 
-static SOURCE_UTIL_COLD char *read_symref_raw(const char *dir, const char *name, const char **target_out) {
+static SOURCE_COLD char *read_symref_raw(const char *dir, const char *name, const char **target_out) {
     char *raw = source_read_ref_alloc(dir, name);
     if (raw == NULL) {
         return NULL;
@@ -1443,7 +1370,7 @@ static SOURCE_UTIL_COLD char *read_symref_raw(const char *dir, const char *name,
     return raw;
 }
 
-SOURCE_UTIL_COLD bool source_read_symref_joined(const char *dir, const char *name, char *out, size_t out_sz) {
+SOURCE_COLD bool source_read_symref_joined(const char *dir, const char *name, char *out, size_t out_sz) {
     const char *t = NULL;
     char *raw = read_symref_raw(dir, name, &t);
     if (raw == NULL) {
@@ -1456,7 +1383,7 @@ SOURCE_UTIL_COLD bool source_read_symref_joined(const char *dir, const char *nam
     return true;
 }
 
-SOURCE_UTIL_COLD bool source_read_head_symref(const char *git_dir, char *short_out, size_t short_sz, char *full_out, size_t full_sz) {
+SOURCE_COLD bool source_read_head_symref(const char *git_dir, char *short_out, size_t short_sz, char *full_out, size_t full_sz) {
     if (short_out != NULL && short_sz > 0) {
         short_out[0] = '\0';
     }
@@ -1480,7 +1407,7 @@ SOURCE_UTIL_COLD bool source_read_head_symref(const char *git_dir, char *short_o
     return ok;
 }
 
-SOURCE_UTIL_COLD void source_flush_buf_stdout(source_buf *b) {
+SOURCE_COLD void source_flush_buf_stdout(source_buf *b) {
     if (b->data != NULL) {
         size_t ignored = fwrite(b->data, 1, b->len, stdout);
         (void)ignored;
@@ -1488,7 +1415,7 @@ SOURCE_UTIL_COLD void source_flush_buf_stdout(source_buf *b) {
     source_buf_free(b);
 }
 
-SOURCE_UTIL_COLD bool source_resolve_admin_wt_root(const char *admin, unsigned flags, char *wt_root, size_t wt_sz) {
+SOURCE_COLD bool source_resolve_admin_wt_root(const char *admin, unsigned flags, char *wt_root, size_t wt_sz) {
     if ((flags & 8u) != 0u) {
         char *lraw = source_read_joined_trimmed_alloc(admin, "locked");
         bool init_lock = lraw != NULL && strcmp(lraw, "initializing") == 0;
@@ -1516,21 +1443,21 @@ SOURCE_UTIL_COLD bool source_resolve_admin_wt_root(const char *admin, unsigned f
     return true;
 }
 
-SOURCE_UTIL_COLD bool source_path_step_parent(char *buf, size_t sz) {
+SOURCE_COLD bool source_path_step_parent(char *buf, size_t sz) {
     size_t old_len = strlen(buf);
     return !(old_len == 1 && buf[0] == '/') &&
            source_path_dirname(buf, buf, sz) == SOURCE_OK &&
            strlen(buf) != old_len;
 }
 
-SOURCE_UTIL_COLD int source_run_git_capture(const char *cwd, const char *const *argv, bool silence_err, source_buf *out) {
+SOURCE_COLD int source_run_git_capture(const char *cwd, const char *const *argv, bool silence_err, source_buf *out) {
     source_buf eb = {0};
     int rc = source_run_git(cwd, argv, out, silence_err ? &eb : NULL, NULL, 0);
     source_buf_free(&eb);
     return rc;
 }
 
-SOURCE_UTIL_COLD bool source_run_git_trimmed(const char *cwd, const char *const *argv, bool silence_err, source_buf *out) {
+SOURCE_COLD bool source_run_git_trimmed(const char *cwd, const char *const *argv, bool silence_err, source_buf *out) {
     source_buf_reset(out);
     if (source_run_git_capture(cwd, argv, silence_err, out) != 0 || out->len == 0) {
         return false;
@@ -1540,7 +1467,7 @@ SOURCE_UTIL_COLD bool source_run_git_trimmed(const char *cwd, const char *const 
     return out->len > 0;
 }
 
-SOURCE_UTIL_COLD int source_scan_packed_refs(const char *common_dir, const char *refname, int mode, int alg, source_oid *oid_out) {
+SOURCE_COLD int source_scan_packed_refs(const char *common_dir, const char *refname, int mode, int alg, source_oid *oid_out) {
     uint8_t *raw = NULL;
     size_t len = 0;
     int rc = source_read_joined_file(common_dir, "packed-refs", &raw, &len);
@@ -1583,7 +1510,7 @@ SOURCE_UTIL_COLD int source_scan_packed_refs(const char *common_dir, const char 
     return found;
 }
 
-SOURCE_UTIL_COLD bool source_has_complex_wildmatch(const char *p, size_t len, bool icase) {
+SOURCE_COLD bool source_has_complex_wildmatch(const char *p, size_t len, bool icase) {
     bool in_b = false;
     for (size_t i = 0; i < len; i++) {
         char c = p[i];
@@ -1614,14 +1541,14 @@ SOURCE_UTIL_COLD bool source_has_complex_wildmatch(const char *p, size_t len, bo
     return false;
 }
 
-SOURCE_UTIL_COLD void source_free_pattern_rules(source_pattern_rule *rules, size_t count) {
+SOURCE_COLD void source_free_pattern_rules(source_pattern_rule *rules, size_t count) {
     for (size_t i = 0; i < count; i++) {
         free(rules[i].pat);
     }
     free(rules);
 }
 
-SOURCE_UTIL_COLD int source_parse_pattern_rules(
+SOURCE_COLD int source_parse_pattern_rules(
     const uint8_t *raw,
     size_t len,
     unsigned flags,
