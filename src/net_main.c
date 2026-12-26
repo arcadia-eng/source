@@ -711,6 +711,9 @@ static bool list_refs(source_clone *c) {
             if (eq(name, s->tag) || (!s->match && eq(name, s->branch))) s->match = ref;
         }
         if (is_tag && follow) {
+            source_oid old;
+            if (tag_mode == FOLLOW_TAGS && !source_refs_resolve_ref(repo.git_dir, repo.common_dir, alg, name, &old) &&
+                !source_read_symref_joined(repo.common_dir, name, NULL, 0)) continue;
             *tail = ref;
             tail = &ref->next;
         } else if (!is_tag && !nwanted && (!spec || eq(name, spec))) {
@@ -777,24 +780,34 @@ static bool receive_pack(void) {
     return !source_odb_open(&odb, repo.common_dir, alg);
 }
 
-static bool download(Result *r, size_t first) {
-    if (first == count) return true;
-    command("fetch");
-    emit("ofs-delta", "");
-    emit("thin-pack", "");
-    if (quiet || json) emit("no-progress", "");
-    if (tags && tag_mode != ALL_TAGS && !first) emit("include-tag", "");
+static bool have_object(const source_oid *oid) {
+    source_obj_type type;
+    return !source_odb_read_header(&odb, oid, &type);
+}
+
+static bool download(Result *r, size_t first, advertised *follow) {
     bool need_pack = false;
     for (size_t i = first; i < count; i++) {
         source_fetch_ref_update *u = updates + i;
-        source_obj_type type;
-        if (source_odb_read_header(&odb, &u->new_oid, &type)) {
+        if (!have_object(&u->new_oid)) {
+            if (!need_pack) {
+                command("fetch");
+                emit("ofs-delta", "");
+                emit("thin-pack", "");
+                if (quiet || json) emit("no-progress", "");
+                if (follow) emit("include-tag", "");
+                need_pack = true;
+            }
             emit_oid("want ", &u->new_oid);
-            need_pack = true;
         }
         if (need_pack || !u->has_old || !source_oid_eq(&u->new_oid, &u->old_oid)) r->outcome = FETCHED;
     }
-    return !need_pack || receive_pack();
+    if (!need_pack) return true;
+    for (advertised *t = follow; t; t = t->next) {
+        if (t->peeled.len && have_object(&t->peeled) && !have_object(&t->oid))
+            emit_oid("want ", &t->oid);
+    }
+    return receive_pack();
 }
 
 static int transfer_refs(Result *r, const char *key, source_clone *c) {
@@ -803,13 +816,12 @@ static int transfer_refs(Result *r, const char *key, source_clone *c) {
     if (r->outcome == DELEGATE) return 0;
     if (r->outcome == ERROR || (c && source_odb_open(&odb, repo.common_dir, alg)) || !list_refs(c)) return 1;
     size_t branches = count;
-    if (tag_mode != ALL_TAGS && !download(r, 0)) return 1;
+    if (tag_mode != ALL_TAGS && !download(r, 0, tags)) return 1;
     for (advertised *t = tags; t; t = t->next) {
-        source_obj_type type;
-        if (tag_mode != ALL_TAGS && source_odb_read_header(&odb, t->peeled.len ? &t->peeled : &t->oid, &type)) continue;
+        if (tag_mode != ALL_TAGS && !have_object(t->peeled.len ? &t->peeled : &t->oid)) continue;
         if (!listed(t, true)) return 1;
     }
-    if (!download(r, tag_mode == ALL_TAGS ? 0 : branches)) return 1;
+    if (!download(r, tag_mode == ALL_TAGS ? 0 : branches, NULL)) return 1;
     if (r->outcome == FETCHED && source_fetch_verify_connectivity(&odb, updates, count)) return 1;
     if (c) {
         c->refs = updates;
@@ -876,9 +888,6 @@ static int finish(int rc, bool shared) {
 static int coordinate(const char *common) {
     char key[65], id[65];
     if (!configure(key)) return delegate();
-    int rc = source_odb_open(&odb, common, alg);
-    if (rc == SOURCE_ERR_UNSUPPORTED || odb.has_promisor_pack) return delegate();
-    if (rc) return finish(1, false);
     source_hash_ctx ctx;
     source_hash_init(&ctx, SOURCE_HASH_SHA256, false);
     hash_text(&ctx, str("%s:%d:%d:%s", key, tag_mode, no_write, !nwanted && merge_ref ? merge_ref : ""));
@@ -896,6 +905,12 @@ static int coordinate(const char *common) {
         return finish(1, false);
     if (flock(lock_fd, LOCK_EX)) return finish(1, false);
     if (reusable()) return finish(summary.status, true);
+    int rc = source_odb_open(&odb, common, alg);
+    if (rc == SOURCE_ERR_UNSUPPORTED || odb.has_promisor_pack) {
+        close(lock_fd);
+        return delegate();
+    }
+    if (rc) return finish(1, false);
     summary = (Result){0};
     if (source_buf_append(&result, &summary, sizeof summary)) return finish(1, false);
     summary.status = update(&summary, key);

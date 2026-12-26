@@ -32,12 +32,17 @@ static bool loose_oid(const char *path, source_hash_alg alg, source_oid *oid) {
     return source_read_trimmed_file(path, hex, sizeof(hex)) && !source_oid_from_hex(hex, strlen(hex), alg, oid);
 }
 
+static bool known_have(const have_list *list, const source_oid *oid) {
+    for (size_t i = 0; i < list->count; i++)
+        if (source_oid_eq(list->tips + i, oid)) return true;
+    return false;
+}
+
 static void add_have(have_list *list, source_oid *oid) {
     source_obj_type type;
-    if (source_odb_read_header(list->odb, oid, &type) ||
-        (type != SOURCE_OBJ_COMMIT && (type != SOURCE_OBJ_TAG || source_refs_peel_tip(list->odb, oid)))) return;
-    for (size_t i = 0; i < list->count; i++)
-        if (source_oid_eq(list->tips + i, oid)) return;
+    if (known_have(list, oid) || source_odb_read_header(list->odb, oid, &type)) return;
+    if (type != SOURCE_OBJ_COMMIT &&
+        (type != SOURCE_OBJ_TAG || source_refs_peel_tip(list->odb, oid) || known_have(list, oid))) return;
     list->tips[list->count++] = *oid;
 }
 
