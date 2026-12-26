@@ -34,23 +34,14 @@ static void copy_be32_10(void *dst, const void *src) {
 }
 
 static void parse_tree_ext_root(const uint8_t *data, size_t len, size_t rawsz, source_index *idx) {
-    if (len < 6 || data[0] != '\0') {
-        return;
-    }
-    const uint8_t *nl = memchr(data + 1, '\n', len - 1);
-    if (nl == NULL) {
-        return;
-    }
+    if (len < rawsz + 2 || data[0]) return;
     const uint8_t *p = data + 1;
-    while (p < nl && (*p == ' ' || *p == '\t')) {
-        p++;
-    }
-    size_t oid_pos = (size_t)(nl - data) + 1;
-    if (p == nl || *p == '-' || rawsz > len - oid_pos) {
-        return;
-    }
+    const uint8_t *nl = memchr(p, '\n', len - rawsz - 1);
+    if (!nl) return;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p == nl || *p == '-') return;
     idx->root_tree_oid.len = (uint8_t)rawsz;
-    memcpy(idx->root_tree_oid.bytes, data + oid_pos, rawsz);
+    memcpy(idx->root_tree_oid.bytes, nl + 1, rawsz);
     idx->has_root_tree = true;
 }
 
@@ -235,10 +226,8 @@ bool source_index_entry_matches_stat_ex(const source_index_entry *e, const struc
         ? S_ISLNK(st->st_mode)
         : ((e->mode == 0100644u || e->mode == 0100755u) && S_ISREG(st->st_mode) &&
            (!file_mode || ((e->mode == 0100755u) == ((st->st_mode & 0100u) != 0))));
-    uint32_t want_sz = check_size ? (uint32_t)st->st_size : ce_size_from_stat(st->st_size);
     if (!mode_ok || st->st_size < 0 ||
-        (check_size && (uint64_t)st->st_size >= 0x100000000ULL) ||
-        want_sz != e->file_size ||
+        (check_size ? (uint64_t)st->st_size : ce_size_from_stat(st->st_size)) != e->file_size ||
         (((uint32_t)st->st_ino ^ e->ino) | ((uint32_t)st->st_dev ^ e->dev) |
          ((uint32_t)st->st_uid ^ e->uid) | ((uint32_t)st->st_gid ^ e->gid)) != 0) {
         return false;

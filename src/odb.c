@@ -18,15 +18,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__clang__)
-#define SOURCE_ODB_COLD __attribute__((cold, minsize))
-#elif defined(__GNUC__)
-#define SOURCE_ODB_COLD __attribute__((cold))
-#else
-#define SOURCE_ODB_COLD
-#endif
-
-static SOURCE_ODB_COLD void unmap_pack(const source_pack *p) {
+static SOURCE_COLD void unmap_pack(const source_pack *p) {
     if (p->pack_map != NULL) {
         munmap(p->pack_map, p->pack_len);
     }
@@ -35,7 +27,7 @@ static SOURCE_ODB_COLD void unmap_pack(const source_pack *p) {
     }
 }
 
-static SOURCE_ODB_COLD size_t find_pack_by_idx_path(const source_odb *odb, const char *idx_path) {
+static SOURCE_COLD size_t find_pack_by_idx_path(const source_odb *odb, const char *idx_path) {
     for (size_t i = 0; i < odb->pack_count; i++) {
         if (strcmp(odb->packs[i].idx_path, idx_path) == 0) {
             return i;
@@ -44,7 +36,7 @@ static SOURCE_ODB_COLD size_t find_pack_by_idx_path(const source_odb *odb, const
     return SIZE_MAX;
 }
 
-static SOURCE_ODB_COLD bool read_fanout(const uint8_t *table, uint32_t *count) {
+static SOURCE_COLD bool read_fanout(const uint8_t *table, uint32_t *count) {
     uint32_t prev = 0;
     for (size_t i = 0; i < 256; i++) {
         uint32_t cur = source_get_be32(table + i * 4);
@@ -57,7 +49,7 @@ static SOURCE_ODB_COLD bool read_fanout(const uint8_t *table, uint32_t *count) {
     return true;
 }
 
-static SOURCE_ODB_COLD bool valid_offsets(const uint8_t *offsets, size_t stride, size_t count, size_t large_len) {
+static SOURCE_COLD bool valid_offsets(const uint8_t *offsets, size_t stride, size_t count, size_t large_len) {
     if (large_len % 8 != 0 || large_len / 8 > count) {
         return false;
     }
@@ -69,7 +61,7 @@ static SOURCE_ODB_COLD bool valid_offsets(const uint8_t *offsets, size_t stride,
     return true;
 }
 
-static SOURCE_ODB_COLD int map_pack(const source_odb *odb, source_pack *p) {
+static SOURCE_COLD int map_pack(const source_odb *odb, source_pack *p) {
     size_t rawsz = source_oid_rawsz(odb->hash_alg);
     char *suffix = p->idx_path + strlen(p->idx_path) - 4;
     memcpy(suffix, ".pack", 6);
@@ -89,25 +81,16 @@ static SOURCE_ODB_COLD int map_pack(const source_odb *odb, source_pack *p) {
     return SOURCE_OK;
 }
 
-static SOURCE_ODB_COLD int add_pack_from_dir(source_odb *odb, const char *pack_dir, const char *idx_name) {
+static SOURCE_COLD int add_pack_from_dir(source_odb *odb, const char *pack_dir, const char *idx_name) {
     if (!source_vec_grow((void **)&odb->packs, &odb->pack_cap, odb->pack_count + 1, sizeof(source_pack), 16)) {
         return SOURCE_ERR_NOMEM;
     }
     source_pack *cand = &odb->packs[odb->pack_count];
     *cand = (source_pack){0};
-    int rc = SOURCE_OK;
-    if (source_path_join(cand->idx_path, sizeof(cand->idx_path), pack_dir, idx_name) != SOURCE_OK ||
-        find_pack_by_idx_path(odb, cand->idx_path) != SIZE_MAX) {
-        goto done;
-    }
-    size_t ilen = strlen(cand->idx_path);
-    if (ilen + 2 > sizeof(cand->idx_path)) {
-        goto done;
-    }
-    if (source_mmap_readonly(cand->idx_path, 1, &cand->idx_map, &cand->idx_len, NULL) != SOURCE_OK) {
-        goto done;
-    }
-    rc = SOURCE_ERR_UNSUPPORTED;
+    if (source_path_join(cand->idx_path, sizeof(cand->idx_path) - 1, pack_dir, idx_name) ||
+        find_pack_by_idx_path(odb, cand->idx_path) != SIZE_MAX ||
+        source_mmap_readonly(cand->idx_path, 1, &cand->idx_map, &cand->idx_len, NULL)) return SOURCE_OK;
+    int rc = SOURCE_ERR_UNSUPPORTED;
     size_t rawsz = source_oid_rawsz(odb->hash_alg);
     if (cand->idx_len < 256 * 4 + 2 * rawsz) {
         goto done;
@@ -139,7 +122,7 @@ done:
     return rc;
 }
 
-static SOURCE_ODB_COLD int scan_pack_dir(source_odb *odb, const char *obj_dir) {
+static SOURCE_COLD int scan_pack_dir(source_odb *odb, const char *obj_dir) {
     char *pack_dir = source_path_join_alloc(obj_dir, "pack");
     DIR *d = pack_dir != NULL ? opendir(pack_dir) : NULL;
     int rc = SOURCE_OK;
@@ -161,15 +144,15 @@ static SOURCE_ODB_COLD int scan_pack_dir(source_odb *odb, const char *obj_dir) {
     return rc;
 }
 
-static SOURCE_ODB_COLD void destroy_midx(source_midx *mx) {
+static SOURCE_COLD void destroy_midx(source_midx *mx) {
     if (mx != NULL) {
-        munmap(mx->map, mx->len);
+        if (mx->map) munmap(mx->map, mx->len);
         free(mx->pack_map_idx);
         free(mx);
     }
 }
 
-static SOURCE_ODB_COLD void free_midx(source_odb *odb) {
+static SOURCE_COLD void free_midx(source_odb *odb) {
     for (size_t i = 0; i < odb->pack_count; i++) {
         odb->packs[i].covered = false;
     }
@@ -177,15 +160,13 @@ static SOURCE_ODB_COLD void free_midx(source_odb *odb) {
     odb->midx = NULL;
 }
 
-static SOURCE_ODB_COLD void load_midx(source_odb *odb, const char *obj_dir) {
+static SOURCE_COLD void load_midx(source_odb *odb, const char *obj_dir) {
     char *path_buf = source_path_join_alloc(obj_dir, "pack/multi-pack-index");
-    uint8_t *map = NULL;
-    size_t len = 0;
-    if (path_buf == NULL || source_mmap_readonly(path_buf, 12, &map, &len, NULL) != SOURCE_OK) {
-        free(path_buf);
-        return;
-    }
-    source_midx *mx = NULL;
+    if (!path_buf) return;
+    source_midx *mx = calloc(1, sizeof(*mx));
+    if (!mx || source_mmap_readonly(path_buf, 12, &mx->map, &mx->len, NULL)) goto fail;
+    const uint8_t *map = mx->map;
+    size_t len = mx->len;
     size_t rawsz = source_oid_rawsz(odb->hash_alg);
     uint8_t want_ver = odb->hash_alg == SOURCE_HASH_SHA256 ? 2 : 1;
     uint8_t chunk_count = map[6];
@@ -194,12 +175,6 @@ static SOURCE_ODB_COLD void load_midx(source_odb *odb, const char *obj_dir) {
         map[5] != want_ver || table_end + rawsz > len) {
         goto fail;
     }
-    mx = calloc(1, sizeof(*mx));
-    if (mx == NULL) {
-        goto fail;
-    }
-    mx->map = map;
-    mx->len = len;
     mx->pack_count = source_get_be32(map + 8);
     const uint8_t *pnam = NULL;
     size_t pnam_len = 0, oidl_len = 0, ooff_len = 0;
@@ -241,17 +216,12 @@ static SOURCE_ODB_COLD void load_midx(source_odb *odb, const char *obj_dir) {
     }
     char *base = strrchr(path_buf, '/') + 1;
     size_t rem_sz = SOURCE_PATH_MAX - (size_t)(base - path_buf);
-    size_t pos = 0;
+    const uint8_t *end = pnam + pnam_len;
     for (uint32_t pi = 0; pi < mx->pack_count; pi++) {
-        if (pos >= pnam_len) {
-            goto fail;
-        }
-        const char *idx_name = (const char *)(pnam + pos);
-        pos += strnlen(idx_name, pnam_len - pos) + 1;
-        if (pos > pnam_len) {
-            goto fail;
-        }
-        source_copy_cstr(base, rem_sz, idx_name);
+        const uint8_t *nul = memchr(pnam, 0, (size_t)(end - pnam));
+        if (!nul || (size_t)(nul - pnam) >= rem_sz) goto fail;
+        memcpy(base, pnam, (size_t)(nul - pnam) + 1);
+        pnam = nul + 1;
         size_t found = find_pack_by_idx_path(odb, path_buf);
         if (found == SIZE_MAX) {
             goto fail;
@@ -265,15 +235,11 @@ static SOURCE_ODB_COLD void load_midx(source_odb *odb, const char *obj_dir) {
     free(path_buf);
     return;
 fail:
-    if (mx != NULL) {
-        destroy_midx(mx);
-    } else {
-        munmap(map, len);
-    }
+    destroy_midx(mx);
     free(path_buf);
 }
 
-static SOURCE_ODB_COLD bool dir_has_any_file(const char *dir_path, int depth) {
+static SOURCE_COLD bool dir_has_any_file(const char *dir_path, int depth) {
     if (depth >= 32) {
         return true;
     }
@@ -299,7 +265,7 @@ static SOURCE_ODB_COLD bool dir_has_any_file(const char *dir_path, int depth) {
     return found;
 }
 
-static SOURCE_ODB_COLD bool has_replace_refs(const char *common_dir) {
+static SOURCE_COLD bool has_replace_refs(const char *common_dir) {
     if (getenv("GIT_NO_REPLACE_OBJECTS") != NULL) {
         return false;
     }
@@ -312,7 +278,7 @@ static SOURCE_ODB_COLD bool has_replace_refs(const char *common_dir) {
     return has || source_scan_packed_refs(common_dir, "refs/replace/", 2, 0, NULL) != SOURCE_ERR_NOTFOUND;
 }
 
-static SOURCE_ODB_COLD const char *parse_alt_entry(const char *p, const char *end, char *out) {
+static SOURCE_COLD const char *parse_alt_entry(const char *p, const char *end, char *out) {
     bool env = end == NULL;
     if (*p != '"') {
         size_t len = env ? strcspn(p, ":") : (size_t)(end - p);
@@ -350,9 +316,9 @@ static SOURCE_ODB_COLD const char *parse_alt_entry(const char *p, const char *en
     return *p == ':' ? p + 1 : NULL;
 }
 
-static SOURCE_ODB_COLD int load_alternates_rec(source_odb *odb, const char *obj_dir, int depth, const char *root_key, char *tmp);
+static SOURCE_COLD int load_alternates_rec(source_odb *odb, const char *obj_dir, int depth, const char *root_key, char *tmp);
 
-static SOURCE_ODB_COLD int register_alternate_dir(source_odb *odb, const char *resolved, int depth, const char *root_key, char *tmp) {
+static SOURCE_COLD int register_alternate_dir(source_odb *odb, const char *resolved, int depth, const char *root_key, char *tmp) {
     const char *key = source_path_realpath(resolved, tmp, SOURCE_PATH_MAX) == SOURCE_OK ? tmp : resolved;
     if (strcmp(root_key, key) == 0) {
         return SOURCE_OK;
@@ -377,7 +343,7 @@ static SOURCE_ODB_COLD int register_alternate_dir(source_odb *odb, const char *r
     return rc;
 }
 
-static SOURCE_ODB_COLD int load_alternates_rec(source_odb *odb, const char *obj_dir, int depth, const char *root_key, char *tmp) {
+static SOURCE_COLD int load_alternates_rec(source_odb *odb, const char *obj_dir, int depth, const char *root_key, char *tmp) {
     uint8_t *raw = NULL;
     size_t len = 0;
     if (depth >= 5 || source_read_joined_file(obj_dir, "info/alternates", &raw, &len) != SOURCE_OK) {
@@ -399,7 +365,7 @@ static SOURCE_ODB_COLD int load_alternates_rec(source_odb *odb, const char *obj_
     return rc;
 }
 
-static SOURCE_ODB_COLD int load_alternates(source_odb *odb) {
+static SOURCE_COLD int load_alternates(source_odb *odb) {
     char *mem = malloc(SOURCE_PATH_MAX * 3u);
     if (mem == NULL) {
         return SOURCE_ERR_NOMEM;
@@ -429,7 +395,7 @@ static SOURCE_ODB_COLD int load_alternates(source_odb *odb) {
     return rc;
 }
 
-SOURCE_ODB_COLD int source_odb_prepare(source_odb *odb, const char *common_dir, source_hash_alg alg) {
+SOURCE_COLD int source_odb_prepare(source_odb *odb, const char *common_dir, source_hash_alg alg) {
     memset(odb, 0, sizeof(*odb));
     odb->hash_alg = alg;
     odb->lazy = true;
@@ -458,7 +424,7 @@ SOURCE_ODB_COLD int source_odb_prepare(source_odb *odb, const char *common_dir, 
     return SOURCE_OK;
 }
 
-SOURCE_ODB_COLD int source_odb_index(source_odb *odb) {
+SOURCE_COLD int source_odb_index(source_odb *odb) {
     if (odb->indexed)
         return SOURCE_OK;
     int rc = scan_pack_dir(odb, odb->objects_dir);
@@ -470,7 +436,7 @@ SOURCE_ODB_COLD int source_odb_index(source_odb *odb) {
     return rc;
 }
 
-SOURCE_ODB_COLD int source_odb_open(source_odb *odb, const char *common_dir, source_hash_alg alg) {
+SOURCE_COLD int source_odb_open(source_odb *odb, const char *common_dir, source_hash_alg alg) {
     int rc = source_odb_prepare(odb, common_dir, alg);
     if (rc)
         return rc;
@@ -489,7 +455,7 @@ struct source_delta_cache_entry {
     uint8_t data[];
 };
 
-SOURCE_ODB_COLD void source_odb_close(source_odb *odb) {
+SOURCE_COLD void source_odb_close(source_odb *odb) {
     for (size_t i = 0; i < odb->alt_count; i++) {
         free(odb->alt_dirs[i]);
     }
@@ -836,7 +802,7 @@ static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset
     return SOURCE_OK;
 }
 
-static SOURCE_ODB_COLD int parse_loose_header(
+static SOURCE_COLD int parse_loose_header(
     const uint8_t *buf,
     size_t buf_len,
     source_obj_type *type_out,
@@ -866,7 +832,7 @@ static SOURCE_ODB_COLD int parse_loose_header(
     return SOURCE_OK;
 }
 
-static SOURCE_ODB_COLD int query_loose_from_dir(const char *obj_dir, const char *rel, odb_request request, odb_object *obj) {
+static SOURCE_COLD int query_loose_from_dir(const char *obj_dir, const char *rel, odb_request request, odb_object *obj) {
     char *full = source_path_join_alloc(obj_dir, rel);
     if (!full) return SOURCE_ERR_NOTFOUND;
     uint8_t hdr[64];
@@ -949,7 +915,7 @@ static int odb_query_by_oid(source_odb *odb, const source_oid *oid, int depth, o
     return SOURCE_ERR_NOTFOUND;
 }
 
-static SOURCE_ODB_COLD bool odb_rescan_packs(source_odb *odb, uint64_t seen_gen) {
+static SOURCE_COLD bool odb_rescan_packs(source_odb *odb, uint64_t seen_gen) {
     pthread_rwlock_wrlock(&odb->packs_lock);
     bool did = odb->pack_gen == seen_gen;
     if (did) {

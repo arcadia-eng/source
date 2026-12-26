@@ -142,14 +142,21 @@ uint16_t source_get_be16(const uint8_t *p) {
 }
 
 uint32_t source_get_be32(const uint8_t *p) {
-    return ((uint32_t)p[0] << 24) |
-           ((uint32_t)p[1] << 16) |
-           ((uint32_t)p[2] << 8) |
-           (uint32_t)p[3];
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap32(v);
+#endif
+    return v;
 }
 
 uint64_t source_get_be64(const uint8_t *p) {
-    return ((uint64_t)source_get_be32(p) << 32) | (uint64_t)source_get_be32(p + 4);
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    v = __builtin_bswap64(v);
+#endif
+    return v;
 }
 
 void source_put_be16(uint8_t *p, uint16_t v) {
@@ -1019,12 +1026,7 @@ SOURCE_COLD bool source_str_eq_ci_n(const char *a, size_t alen, const char *b) {
 }
 
 SOURCE_COLD bool source_str_prefix_ci(const char *s, const char *pref) {
-    for (; *pref != '\0'; s++, pref++) {
-        if (source_ascii_lower((unsigned char)*s) != source_ascii_lower((unsigned char)*pref)) {
-            return false;
-        }
-    }
-    return true;
+    return source_str_eq_ci_n(s, strlen(pref), pref);
 }
 
 SOURCE_COLD bool source_vec_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz, size_t init_cap) {
@@ -1039,10 +1041,9 @@ SOURCE_COLD bool source_vec_grow(void **ptr, size_t *cap, size_t need, size_t el
         }
         ncap *= 2;
     }
-    if (elem_sz > 1 && ncap > SIZE_MAX / elem_sz) {
-        return false;
-    }
-    void *np = realloc(*ptr, ncap * elem_sz);
+    size_t bytes;
+    if (__builtin_mul_overflow(ncap, elem_sz, &bytes)) return false;
+    void *np = realloc(*ptr, bytes);
     if (np == NULL) {
         return false;
     }
