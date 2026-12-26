@@ -23,8 +23,7 @@ static int watch_dir(const char *path, unsigned depth) {
     size_t old = capacity;
     if (!source_vec_grow((void **)&dirs, &capacity, (size_t)wd + 1, sizeof(*dirs), 16))
         return -1;
-    if (capacity > old)
-        memset(dirs + old, 0, (capacity - old) * sizeof(*dirs));
+    memset(dirs + old, 0, (capacity - old) * sizeof(*dirs));
     if (dirs[wd] || !(dirs[wd] = strdup(path)))
         return -1;
     DIR *d = opendir(path);
@@ -38,9 +37,8 @@ static int watch_dir(const char *path, unsigned depth) {
             rc = errno ? -1 : 0;
             break;
         }
-        if (source_is_dot_dir(e->d_name) || !strcmp(e->d_name, ".git"))
-            continue;
-        if (e->d_type != DT_DIR && e->d_type != DT_UNKNOWN)
+        if ((e->d_type != DT_DIR && e->d_type != DT_UNKNOWN) ||
+            source_is_dot_dir(e->d_name) || !strcmp(e->d_name, ".git"))
             continue;
         char child[SOURCE_PATH_MAX];
         struct stat st;
@@ -80,13 +78,12 @@ int monitor_flush(void) {
             if ((size_t)n - i < sizeof(struct inotify_event))
                 return -1;
             const struct inotify_event *e = (const void *)(buf + i);
-            if (e->len > (size_t)n - i - sizeof(*e))
-                return -1;
-            i += sizeof(*e) + e->len;
-            if ((e->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) ||
+            if (e->len > (size_t)n - i - sizeof(*e) ||
+                (e->mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)) ||
                 !e->len || !memchr(e->name, '\0', e->len) ||
                 e->wd < 0 || (size_t)e->wd >= capacity || !dirs[e->wd])
                 return -1;
+            i += sizeof(*e) + e->len;
             char path[SOURCE_PATH_MAX];
             if (source_path_join(path, sizeof(path), dirs[e->wd], e->name))
                 return -1;
