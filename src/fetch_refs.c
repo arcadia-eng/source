@@ -27,19 +27,24 @@ static bool has_type(source_odb *odb, const source_oid *oid, source_obj_type wan
     return !source_odb_read_header(odb, oid, &type) && type == want;
 }
 
-static void add_have(have_list *list, source_oid oid) {
+static bool loose_oid(const char *path, source_hash_alg alg, source_oid *oid) {
+    char hex[SOURCE_OID_MAX_HEXSZ + 3];
+    return source_read_trimmed_file(path, hex, sizeof(hex)) && !source_oid_from_hex(hex, strlen(hex), alg, oid);
+}
+
+static void add_have(have_list *list, source_oid *oid) {
     source_obj_type type;
-    if (source_odb_read_header(list->odb, &oid, &type) ||
-        (type != SOURCE_OBJ_COMMIT && (type != SOURCE_OBJ_TAG || source_refs_peel_tip(list->odb, &oid)))) return;
+    if (source_odb_read_header(list->odb, oid, &type) ||
+        (type != SOURCE_OBJ_COMMIT && (type != SOURCE_OBJ_TAG || source_refs_peel_tip(list->odb, oid)))) return;
     for (size_t i = 0; i < list->count; i++)
-        if (source_oid_eq(list->tips + i, &oid)) return;
-    list->tips[list->count++] = oid;
+        if (source_oid_eq(list->tips + i, oid)) return;
+    list->tips[list->count++] = *oid;
 }
 
 static void loose_haves(have_list *list, const char *dir, unsigned depth) {
     DIR *d = source_opendir_at(AT_FDCWD, dir);
     if (!d) return;
-    char path[SOURCE_PATH_MAX], hex[SOURCE_OID_MAX_HEXSZ + 3];
+    char path[SOURCE_PATH_MAX];
     struct stat st;
     source_oid oid;
     const char *name;
@@ -47,9 +52,8 @@ static void loose_haves(have_list *list, const char *dir, unsigned depth) {
         if (!source_refs_is_valid_branch_name(name) || lstat(path, &st)) continue;
         if (depth && S_ISDIR(st.st_mode))
             loose_haves(list, path, depth - 1);
-        else if (S_ISREG(st.st_mode) && source_read_trimmed_file(path, hex, sizeof(hex)) &&
-                 !source_oid_from_hex(hex, strlen(hex), list->odb->hash_alg, &oid))
-            add_have(list, oid);
+        else if (S_ISREG(st.st_mode) && loose_oid(path, list->odb->hash_alg, &oid))
+            add_have(list, &oid);
     }
     closedir(d);
 }
@@ -63,7 +67,7 @@ int source_fetch_collect_haves(const source_repo *repo, source_odb *odb, source_
         if (!refs[i]) continue;
         if (i < 2) {
             if (!source_refs_resolve_ref(repo->git_dir, repo->common_dir, alg, refs[i], &oid))
-                add_have(&list, oid);
+                add_have(&list, &oid);
         } else {
             char path[SOURCE_PATH_MAX];
             if (!source_path_join(path, sizeof(path), repo->common_dir, refs[i]))
@@ -79,7 +83,7 @@ int source_fetch_collect_haves(const source_repo *repo, source_odb *odb, source_
             if (n > hex + 6 && !memcmp(line + hex, " refs/", 6) &&
                 !source_oid_from_hex((const char *)line, hex, alg, &oid) &&
                 !source_joined_stat(repo->common_dir, (const char *)line + hex + 1, NULL, false))
-                add_have(&list, oid);
+                add_have(&list, &oid);
         }
         free(raw);
     }
@@ -109,18 +113,7 @@ static bool enqueue(commit_queue *q, const source_oid *oid) {
     return true;
 }
 
-static const char *const types[] = {"", "commit", "tree", "blob", "tag"};
-
-static bool read_object(source_odb *odb, const source_oid *oid, source_obj_type want,
-                        source_obj_type *type, uint8_t **raw, size_t *len) {
-    source_oid actual;
-    if (source_odb_read(odb, oid, type, raw, len)) return false;
-    if ((!want || *type == want) && *type >= SOURCE_OBJ_COMMIT && *type <= SOURCE_OBJ_TAG &&
-        !source_hash_git_object(odb->hash_alg, types[*type], *raw, *len, false, &actual) &&
-        source_oid_eq(oid, &actual)) return true;
-    free(*raw);
-    return false;
-}
+static const char types[][sizeof("commit")] = {"", "commit", "tree", "blob", "tag"};
 
 static bool check_entries(source_odb *odb, const uint8_t *p, size_t len) {
     source_oid entry = {.len = (uint8_t)source_oid_rawsz(odb->hash_alg)};
@@ -139,21 +132,27 @@ static bool check_entries(source_odb *odb, const uint8_t *p, size_t len) {
     return true;
 }
 
-static bool check_root(source_odb *odb, source_oid *tree, bool tip) {
-    if (!tip) return has_type(odb, tree, SOURCE_OBJ_TREE);
-    uint8_t *raw;
-    size_t len;
-    source_obj_type type;
-    if (!read_object(odb, tree, SOURCE_OBJ_TREE, &type, &raw, &len)) return false;
-    bool ok = check_entries(odb, raw, len);
-    free(raw);
-    return ok;
+static bool identities(const uint8_t *p, size_t len) {
+    size_t off = 0, n;
+    const uint8_t *line;
+    const char *key = "author \0committer \0";
+    while (*key) {
+        size_t prefix = strlen(key);
+        if (!source_next_line(p, len, &off, &line, &n) || n <= prefix || memcmp(line, key, prefix)) return false;
+        key += prefix + 1;
+    }
+    return true;
+}
+
+static bool unchanged(const source_fetch_ref_update *u) {
+    return u->has_old && source_oid_eq(&u->new_oid, &u->old_oid);
 }
 
 static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue *q) {
-    bool unchanged = u->has_old && source_oid_eq(&u->new_oid, &u->old_oid);
+    bool stop_at_parents = unchanged(u);
     size_t pos = q->count;
-    source_oid oid = u->new_oid;
+    const source_oid *oid = &u->new_oid;
+    source_oid next;
     source_obj_type want = u->is_tag ? SOURCE_OBJ_NONE : SOURCE_OBJ_COMMIT;
     unsigned tags = 0;
     bool tip = true;
@@ -161,41 +160,42 @@ static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue 
         uint8_t *raw;
         size_t len;
         source_obj_type type;
-        if (!read_object(odb, &oid, want, &type, &raw, &len)) return SOURCE_ERR_FORMAT;
+        source_oid actual;
+        if (source_odb_read(odb, oid, &type, &raw, &len)) return SOURCE_ERR_FORMAT;
         const uint8_t *p = raw;
-        if (type == SOURCE_OBJ_TAG) {
-            bool ok = source_refs_take_oid(odb, &p, &len, "object ", &oid);
+        bool ok = (!want || type == want) && type >= SOURCE_OBJ_COMMIT && type <= SOURCE_OBJ_TAG &&
+                  !source_hash_git_object(odb->hash_alg, types[type], raw, len, false, &actual) &&
+                  source_oid_eq(oid, &actual);
+        if (ok && type == SOURCE_OBJ_TAG) {
+            static const char headers[][sizeof("type commit\ntag ")] = {
+                "", "type commit\ntag ", "type tree\ntag ", "type blob\ntag ", "type tag\ntag "
+            };
+            ok = ++tags <= 16 && source_refs_take_oid(odb, &p, &len, "object ", &next);
             for (want = SOURCE_OBJ_COMMIT; want <= SOURCE_OBJ_TAG; want++) {
-                size_t n = strlen(types[want]);
-                if (len > 9 + n && !memcmp(p, "type ", 5) && !memcmp(p + 5, types[want], n) &&
-                    !memcmp(p + 5 + n, "\ntag ", 5)) break;
+                size_t n = strlen(headers[want]);
+                if (len >= n && !memcmp(p, headers[want], n)) break;
             }
-            free(raw);
-            if (!ok || want > SOURCE_OBJ_TAG || ++tags > 16) return SOURCE_ERR_FORMAT;
-            continue;
-        }
-        if (type != SOURCE_OBJ_COMMIT) {
-            bool ok = type != SOURCE_OBJ_TREE || check_entries(odb, raw, len);
-            free(raw);
-            return ok ? SOURCE_OK : SOURCE_ERR_FORMAT;
-        }
-        source_oid id;
-        bool ok = source_refs_take_oid(odb, &p, &len, "tree ", &id) && check_root(odb, &id, tip);
-        while (ok && len >= 7 && !memcmp(p, "parent ", 7)) {
-            ok = source_refs_take_oid(odb, &p, &len, "parent ", &id);
-            if (!ok) break;
-            if (unchanged || (u->has_old && source_oid_eq(&id, &u->old_oid))) {
-                ok = has_type(odb, &id, SOURCE_OBJ_COMMIT);
-            } else ok = enqueue(q, &id);
-        }
-        size_t off = 0, n;
-        const uint8_t *line;
-        ok = ok && source_next_line(p, len, &off, &line, &n) && n > 7 && !memcmp(line, "author ", 7) &&
-             source_next_line(p, len, &off, &line, &n) && n > 10 && !memcmp(line, "committer ", 10);
+            ok = ok && want <= SOURCE_OBJ_TAG;
+        } else if (ok && type == SOURCE_OBJ_COMMIT) {
+            ok = source_refs_take_oid(odb, &p, &len, "tree ", &next) && (tip || has_type(odb, &next, SOURCE_OBJ_TREE));
+            while (ok && len >= 7 && !memcmp(p, "parent ", 7)) {
+                source_oid id;
+                ok = source_refs_take_oid(odb, &p, &len, "parent ", &id);
+                if (!ok) break;
+                if (stop_at_parents || (u->has_old && source_oid_eq(&id, &u->old_oid))) ok = has_type(odb, &id, SOURCE_OBJ_COMMIT);
+                else ok = enqueue(q, &id);
+            }
+            ok = ok && identities(p, len);
+            want = SOURCE_OBJ_TREE;
+        } else if (ok && type == SOURCE_OBJ_TREE) ok = check_entries(odb, raw, len);
         free(raw);
         if (!ok) return SOURCE_ERR_FORMAT;
+        if (type == SOURCE_OBJ_TAG || (type == SOURCE_OBJ_COMMIT && tip)) {
+            oid = &next;
+            continue;
+        }
         if (pos == q->count) return SOURCE_OK;
-        oid = q->items[pos++].oid;
+        oid = &q->items[pos++].oid;
         want = SOURCE_OBJ_COMMIT;
         tip = false;
     }
@@ -235,19 +235,15 @@ typedef struct {
 
 static int open_log(pending_ref *ref, const char *dir, bool create) {
     char name[sizeof(ref->update->local_ref) + 5], path[SOURCE_PATH_MAX];
-    strcpy(name, "logs/");
-    strcat(name, ref->update->local_ref);
+    memcpy(name, "logs/", 5);
+    strcpy(name + 5, ref->update->local_ref);
+    if (source_path_join(path, sizeof(path), dir, name)) return SOURCE_ERR_IO;
     struct stat st;
-    if (source_joined_stat(dir, name, &st, false)) {
+    if (!lstat(path, &st)) {
         if (!S_ISREG(st.st_mode)) return SOURCE_ERR_IO;
     } else if (errno != ENOENT) return SOURCE_ERR_IO;
     else if (!create) return SOURCE_OK;
-    if (source_refs_has_df_conflict(dir, name) || source_path_join(path, sizeof(path), dir, name))
-        return SOURCE_ERR_IO;
-    char *slash = strrchr(path, '/');
-    *slash = 0;
-    if (source_mkdir_p(path, 0777)) return SOURCE_ERR_IO;
-    *slash = '/';
+    if (source_refs_has_df_conflict(dir, name) || source_mkdir_parent(path)) return SOURCE_ERR_IO;
     ref->log_fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0666);
     return ref->log_fd < 0 ? SOURCE_ERR_IO : SOURCE_OK;
 }
@@ -265,13 +261,14 @@ static bool matches(const char *dir, const source_fetch_ref_update *u, const cha
     source_oid oid;
     struct stat st;
     if (!lstat(path, &st)) {
-        char hex[SOURCE_OID_MAX_HEXSZ + 3];
-        return u->has_old && S_ISREG(st.st_mode) && source_read_trimmed_file(path, hex, sizeof(hex)) &&
-               !source_oid_from_hex(hex, strlen(hex), alg, &oid) && source_oid_eq(&oid, &u->old_oid);
+        if (!u->has_old || !S_ISREG(st.st_mode) || !loose_oid(path, alg, &oid)) return false;
+    } else {
+        if (errno != ENOENT) return false;
+        int rc = source_scan_packed_refs(dir, u->local_ref, 0, (int)alg, &oid);
+        if (!u->has_old) return rc == SOURCE_ERR_NOTFOUND;
+        if (rc) return false;
     }
-    if (errno != ENOENT) return false;
-    int rc = source_scan_packed_refs(dir, u->local_ref, 0, (int)alg, &oid);
-    return u->has_old ? !rc && source_oid_eq(&oid, &u->old_oid) : rc == SOURCE_ERR_NOTFOUND;
+    return source_oid_eq(&oid, &u->old_oid);
 }
 
 static int fetch_head(source_buf *head, const source_fetch_ref_update *u, const char *hex, const char *url) {
@@ -305,7 +302,8 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
     if (!locks) return SOURCE_ERR_NOMEM;
     size_t start = result->len;
     source_buf msg = {0};
-    size_t staged = 0;
+    pending_ref *end = locks;
+    const char *dir = repo->common_dir;
     for (size_t i = 0; i < count && !rc; i++) {
         const source_fetch_ref_update *u = &updates[i];
         const char *ref = u->local_ref;
@@ -313,31 +311,31 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
         source_oid_to_hex(&u->new_oid, hex);
         if (strpbrk(u->remote_ref, "\r\n\t")) rc = SOURCE_ERR_FORMAT;
         else if (!no_write_fetch_head) rc = fetch_head(result, u, hex, display_url);
-        if (rc || !*ref || (u->has_old && source_oid_eq(&u->new_oid, &u->old_oid))) continue;
+        if (rc || !*ref || unchanged(u)) continue;
         if (strncmp(ref, "refs/", 5) || !source_refs_is_valid_branch_name(ref)) rc = SOURCE_ERR_FORMAT;
-        else if (source_refs_has_df_conflict(repo->common_dir, ref)) rc = SOURCE_ERR_EXISTS;
+        else if (source_refs_has_df_conflict(dir, ref)) rc = SOURCE_ERR_EXISTS;
         else {
             size_t len = source_oid_hexsz(alg);
             hex[len++] = '\n';
-            locks[staged] = (pending_ref){.update = u, .log_fd = -1};
-            rc = source_refs_stage(&locks[staged].lock, repo->common_dir, ref, hex, len);
-            if (!rc) staged++;
+            end->update = u;
+            end->log_fd = -1;
+            rc = source_refs_stage(&end->lock, dir, ref, hex, len);
+            if (!rc) end++;
         }
     }
     if (!rc && !no_write_fetch_head) {
-        locks[staged].log_fd = -1;
-        rc = source_refs_stage(&locks[staged].lock, repo->git_dir, "FETCH_HEAD", result->data + start, result->len - start);
-        if (!rc) staged++;
+        end->log_fd = -1;
+        const char *data = result->data ? result->data + start : NULL;
+        rc = source_refs_stage(&end->lock, repo->git_dir, "FETCH_HEAD", data, result->len - start);
+        if (!rc) end++;
     }
-    for (size_t i = 0; i < staged && !rc; i++) {
-        pending_ref *ref = &locks[i];
+    for (pending_ref *ref = locks; ref < end && !rc; ref++) {
         if (!ref->update) continue;
-        if (!matches(repo->common_dir, ref->update, ref->lock.path, alg)) rc = SOURCE_ERR_EXISTS;
-        else rc = open_log(ref, repo->common_dir, log_all_ref_updates);
+        if (!matches(dir, ref->update, ref->lock.path, alg)) rc = SOURCE_ERR_EXISTS;
+        else rc = open_log(ref, dir, log_all_ref_updates);
         if (!rc && ref->log_fd >= 0 && !msg.len) rc = log_message(repo, remote, &msg);
     }
-    for (size_t i = 0; i < staged; i++) {
-        pending_ref *ref = &locks[i];
+    for (pending_ref *ref = locks; ref < end; ref++) {
         if (ref->log_fd >= 0) {
             if (!rc) rc = append_log(ref, alg, msg.data);
             if (close(ref->log_fd)) rc = SOURCE_ERR_IO;
