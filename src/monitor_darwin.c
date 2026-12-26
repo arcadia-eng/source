@@ -1,5 +1,6 @@
 #define _DARWIN_C_SOURCE
 #include "sync.h"
+#include "util.h"
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
@@ -62,7 +63,7 @@ static void receive_events(ConstFSEventStreamRef source, void *context, size_t c
     (void)source;
     (void)ids;
     const char *root = context;
-    size_t len = strlen(root), runtime_len = strlen(runtime_dir);
+    size_t len = strlen(root);
     bool matched = false;
     for (size_t i = 0; i < count; i++) {
         const char *p = ((char **)paths)[i];
@@ -73,21 +74,33 @@ static void receive_events(ConstFSEventStreamRef source, void *context, size_t c
             status_event(NULL, 0);
             continue;
         }
-        if (!strncmp(p, runtime_dir, runtime_len) && (!p[runtime_len] || p[runtime_len] == '/')) {
+        if (source_path_is_within(runtime_dir, p)) {
             if (marker && !strcmp(p, marker)) {
                 marker = NULL;
                 matched = true;
             }
             continue;
         }
-        if (strncmp(p, root, len) || p[len] != '/') {
+        if (strncmp(p, root, len) || p[len] != '/')
             status_event(NULL, 0);
-            continue;
-        }
-        status_event(p + len + 1, (flags[i] & kFSEventStreamEventFlagItemIsDir) != 0);
+        else
+            status_event(p + len + 1, (flags[i] & kFSEventStreamEventFlagItemIsDir) != 0);
     }
     if (matched)
         dispatch_semaphore_signal(observed);
+}
+
+static void release_stream(void) {
+    monitor_FSEventStreamRelease(stream);
+    stream = NULL;
+    if (queue) {
+        dispatch_release(queue);
+        queue = NULL;
+    }
+    if (observed) {
+        dispatch_release(observed);
+        observed = NULL;
+    }
 }
 
 static int start_stream(const char *root) {
@@ -122,16 +135,7 @@ static int start_stream(const char *root) {
             return 0;
         monitor_FSEventStreamInvalidate(stream);
     }
-    monitor_FSEventStreamRelease(stream);
-    stream = NULL;
-    if (queue) {
-        dispatch_release(queue);
-        queue = NULL;
-    }
-    if (observed) {
-        dispatch_release(observed);
-        observed = NULL;
-    }
+    release_stream();
     return -1;
 }
 
@@ -178,11 +182,6 @@ void monitor_stop(void) {
     monitor_FSEventStreamStop(stream);
     monitor_FSEventStreamInvalidate(stream);
     dispatch_sync_f(queue, NULL, set_marker);
-    monitor_FSEventStreamRelease(stream);
-    dispatch_release(queue);
-    dispatch_release(observed);
-    queue = NULL;
-    observed = NULL;
-    stream = NULL;
+    release_stream();
     rmdir(runtime_dir);
 }

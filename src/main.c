@@ -34,23 +34,8 @@ static SOURCE_MAIN_COLD void print_usage(void) {
     );
 }
 
-static SOURCE_MAIN_COLD int cli_index(const char *arg, const char *names) {
-    for (int i = 0; *names != '\0'; i++, names += strlen(names) + 1) {
-        if (strcmp(arg, names) == 0) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static SOURCE_MAIN_COLD bool opt_val(
-    const char *a,
-    const char *name,
-    int argc,
-    char **argv,
-    int *ip,
-    const char **out
-) {
+static SOURCE_MAIN_COLD bool opt_val(char ***arg, const char *name, const char **out) {
+    const char *a = **arg;
     while (*name != '\0') {
         if (*a++ != *name++) {
             return false;
@@ -58,20 +43,20 @@ static SOURCE_MAIN_COLD bool opt_val(
     }
     if (*a == '=') {
         *out = a + 1;
-        return true;
-    }
-    if (*a != '\0') {
+    } else if (*a == '\0') {
+        (*arg)++;
+        *out = **arg;
+    } else {
         return false;
     }
-    *out = ++(*ip) < argc ? argv[*ip] : NULL;
     return true;
 }
 
-static SOURCE_MAIN_COLD int delegate_cli_add(const source_add_opts *o, int scan_start, const char *reason) {
+static SOURCE_MAIN_COLD int delegate_cli_add(const source_add_opts *o, char **rest, const char *reason) {
     bool require_cow = o->require_cow;
     bool json_out = o->json_output;
-    for (int i = scan_start; i < o->orig_argc; i++) {
-        int si = cli_index(o->orig_argv[i], "--\0--require-cow\0--json\0");
+    for (; *rest; rest++) {
+        int si = source_word_index(*rest, "--\0--require-cow\0--json\0");
         if (si == 0) {
             break;
         }
@@ -97,8 +82,8 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
     unsigned bmask = 0;
     const char *bad_opt = NULL;
 
-    for (int i = 2; i < argc; i++) {
-        const char *a = argv[i];
+    for (char **arg = argv + 2; *arg; arg++) {
+        const char *a = *arg;
         bad_opt = a;
         if (!end_of_opts && a[0] == '-' && a[1] != '\0') {
             if (a[1] == '-' && a[2] == '\0') {
@@ -117,14 +102,14 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     } else if (c == 'b' || c == 'B') {
                         bmask |= c == 'B' ? 2u : 1u;
                         opts.force_branch = c == 'B';
-                        opts.new_branch = a[j + 1] != '\0' ? a + j + 1 : (++i < argc ? argv[i] : NULL);
+                        opts.new_branch = a[j + 1] != '\0' ? a + j + 1 : *++arg;
                         if (opts.new_branch == NULL) {
                             goto bad129;
                         }
                         break;
                     } else {
                     delegate_flag:
-                        return delegate_cli_add(&opts, i + 1, "flag_delegated");
+                        return delegate_cli_add(&opts, arg + 1, "flag_delegated");
                     }
                 }
                 continue;
@@ -148,7 +133,7 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
             _Static_assert(offsetof(source_add_opts, relative_paths_explicit) + 1 == offsetof(source_add_opts, relative_paths_value), "layout");
             _Static_assert(offsetof(source_add_opts, include_explicit) + 1 == offsetof(source_add_opts, include_ignored), "layout");
             bool neg = strncmp(a + 2, "no-", 3) == 0;
-            int bi = cli_index(a + (neg ? 5 : 2), k_bool_names);
+            int bi = source_word_index(a + (neg ? 5 : 2), k_bool_names);
             if (bi >= 0 && (!neg || bi >= 7)) {
                 if (bi == 0) {
                     opts.force++;
@@ -167,7 +152,7 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                     goto delegate_flag;
                 }
                 const char *v = NULL;
-                if (!opt_val(a, k_val_opts[k], argc, argv, &i, &v)) {
+                if (!opt_val(&arg, k_val_opts[k], &v)) {
                     continue;
                 }
                 if (v == NULL) {
@@ -176,7 +161,7 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
                 if (k == 0) {
                     opts.lock_reason = v;
                 } else if (k == 1) {
-                    int vm = cli_index(v, "stat\0hash\0");
+                    int vm = source_word_index(v, "stat\0hash\0");
                     if (vm < 0) {
                             goto bad129;
                     }
@@ -207,7 +192,7 @@ static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
         return source_error(false, emsg, 128);
     }
     if (opts.dest_path == NULL) {
-        return delegate_cli_add(&opts, argc, "missing_path");
+        return delegate_cli_add(&opts, argv + argc, "missing_path");
     }
     return source_cmd_add(&opts);
 bad129: {
@@ -227,7 +212,10 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     while (cmd < argc && !strncmp(argv[cmd], "-C", 2)) {
         cmd += argv[cmd][2] ? 1 : 2;
     }
-    if (cmd < argc && cli_index(argv[cmd], "fetch\0switch\0status\0diff\0lane\0rev-list\0log\0merge-base\0") >= 0) {
+    int ci = cmd < argc ? source_word_index(argv[cmd],
+        "-h\0--help\0help\0-V\0--version\0version\0add\0dedupe\0doctor\0include\0gc\0attic\0prune\0"
+        "fetch\0switch\0status\0diff\0lane\0rev-list\0log\0merge-base\0") : -1;
+    if (ci > 12) {
         char path[SOURCE_PATH_MAX];
 #ifdef __APPLE__
         uint32_t size = sizeof(path);
@@ -245,8 +233,8 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         return source_error(false, "cannot execute src-sync", 1);
     }
     int argi = 1;
-    while (argi < argc && argv[argi][0] == '-' && argv[argi][1] == 'C') {
-        const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : (++argi < argc ? argv[argi] : NULL);
+    while (argi < cmd) {
+        const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : argv[++argi];
         if (dir == NULL) {
             return source_error(false, "No directory given for -C.", 129);
         }
@@ -263,15 +251,14 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     argv += argi - 1;
     argc -= argi - 1;
 
-    int ci = cli_index(argv[1], "-h\0--help\0help\0-V\0--version\0version\0add\0dedupe\0doctor\0include\0gc\0attic\0");
-    if (ci < 0) {
-        if (strcmp(argv[1], "prune") == 0) {
+    if (ci < 0 || ci == 12) {
+        if (ci == 12) {
             bool dry = false;
             bool verbose = false;
             const char *expire = "1.hour.ago";
-            int i = 2;
-            for (; i < argc; i++) {
-                const char *a = argv[i];
+            char **arg = argv + 2;
+            for (; *arg; arg++) {
+                const char *a = *arg;
                 if (strcmp(a, "--dry-run") == 0) {
                     dry = true;
                 } else if (strcmp(a, "--verbose") == 0) {
@@ -279,11 +266,11 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
                 } else if (a[0] == '-' && a[1] && !a[1 + strspn(a + 1, "nv")]) {
                     dry |= strchr(a, 'n') != NULL;
                     verbose |= strchr(a, 'v') != NULL;
-                } else if (!opt_val(a, "--expire", argc, argv, &i, &expire) || !expire) {
+                } else if (!opt_val(&arg, "--expire", &expire) || !expire) {
                     break;
                 }
             }
-            if (i == argc && expire != NULL) {
+            if (!*arg && expire != NULL) {
                 return source_cmd_prune(argv, dry, verbose, expire);
             }
         }
@@ -315,7 +302,7 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         if (argc < 3) {
             return source_error(false, "missing attic subcommand", 128);
         }
-        sub = cli_index(argv[2], "list\0restore\0drop\0");
+        sub = source_word_index(argv[2], "list\0restore\0drop\0");
         if (sub >= 0) {
             start = 3;
             max_pos = sub ? 3 - sub : 0;
@@ -324,24 +311,28 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         }
     }
 
-    for (int i = start; i < argc; i++) {
-        const char *a = argv[i];
+    for (char **arg = argv + start; *arg; arg++) {
+        const char *a = *arg;
         if (!end_opts) {
             if (max_pos > 0 && strcmp(a, "--") == 0) {
                 end_opts = true;
                 continue;
             }
-            int di = cli_index(a, "--json\0-h\0--help\0--apply\0-q\0--quiet\0--dry-run\0-n\0--attic\0");
+            int di = source_word_index(a, "--json\0-h\0--help\0--apply\0-q\0--quiet\0--dry-run\0-n\0--attic\0");
             if (di >= 0 && (di < 3 || (di < 6 ? ci == 7 : ci == 10))) {
                 seen |= (uint16_t)(1u << (unsigned)di);
                 continue;
             }
             const char *v = NULL;
-            if (ci == 10 && opt_val(a, "--older-than", argc, argv, &i, &v)) {
-                if (v == NULL || source_parse_duration(v, &older_than) != SOURCE_OK) {
-                    if (v != NULL) {
-                        a = v;
+            if (ci == 10 && opt_val(&arg, "--older-than", &v)) {
+                if (v == NULL) {
+                    if (bad == NULL) {
+                        bad = a;
                     }
+                    break;
+                }
+                if (source_parse_duration(v, &older_than) != SOURCE_OK) {
+                    a = v;
                     goto bad_opt;
                 }
                 continue;
