@@ -67,13 +67,6 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
             if (p->covered)
                 continue;
             const uint8_t *fan = p->idx_map + 8;
-            if (pair) {
-                size_t b = id->bytes[0] * 4u;
-                uint32_t lo = b ? source_get_be32(fan + b - 4) : 0;
-                uint32_t hi = source_get_be32(fan + b);
-                if (lo > hi || hi > p->obj_count || hi > (p->idx_len - 1032) / id->len)
-                    return false;
-            }
             neighbors(id, fan, fan + 1024, p->obj_count, &n->width);
         }
         n->next = buckets[id->bytes[0]];

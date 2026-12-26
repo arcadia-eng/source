@@ -21,7 +21,7 @@ typedef struct {
 
 typedef struct {
     item *items;
-    size_t len, cap, serial, active;
+    size_t len, cap, serial, active, positive;
     bool display, merge;
 } queue;
 
@@ -69,7 +69,11 @@ static bool push(queue *q, commit *c, unsigned marks) {
         return true;
     if (c->queued && active(q, c))
         q->active--;
-    c->marks |= marks;
+    if (!q->display) {
+        q->positive -= c->marks == POSITIVE;
+        c->marks |= marks;
+        q->positive += c->marks == POSITIVE;
+    }
     if (active(q, c))
         q->active++;
     if (c->queued)
@@ -146,8 +150,13 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
                 min_pos_date = c->date;
         }
         if (q->merge && marks == (POSITIVE | NEGATIVE)) {
+            bool tip = c == r->tips.items[0] || c == r->excluded.items[0];
+            if (tip)
+                bases->len = 0;
             if (!append(bases, c))
                 return false;
+            if (tip)
+                return true;
             marks = STALE;
         }
         if (!q->merge && marks == (POSITIVE | NEGATIVE))
@@ -171,48 +180,44 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
     return true;
 }
 
-static bool membership(history *h, commit *tip, list *rows, queue *q) {
-    size_t need = 0;
+static bool reachable(history *h, list *walk, list *targets, bool first, uint64_t limit) {
     uint32_t min = UINT32_MAX;
-    for (size_t i = 0; i < rows->len; i++) {
-        commit *c = rows->items[i];
-        if (!(c->marks & WANT)) {
-            c->marks |= WANT;
-            need++;
-        }
+    size_t need = targets ? targets->len : 0;
+    for (size_t i = 0; i < need; i++) {
+        commit *c = targets->items[i];
+        c->marks |= WANT;
         if (c->generation < min)
             min = c->generation;
     }
-    if (!need)
-        return true;
-    if (tip->marks & WANT)
-        need--;
-    if (!push(q, tip, PUSHED))
-        return false;
-    while (q->len && need) {
-        commit *c = pop(q);
-        if (c->generation < min || (c->generation == min && min < 0x3fffffff))
+    size_t count = 0, priority = 0;
+    for (size_t i = 0; i < walk->len && count < limit; i++) {
+        commit *c = walk->items[i];
+        if (c->marks & PUSHED)
+            continue;
+        c->marks |= PUSHED;
+        if ((c->marks & WANT) && !--need)
             break;
+        if (++count == limit)
+            break;
+        if (targets && (c->generation < min || (c->generation == min && min < 0x3fffffff)))
+            continue;
         if (!source_graph_load(h, c))
             return false;
-        for (size_t i = 0; i < c->count; i++) {
-            commit *p = c->parents[i];
-            bool hit = (p->marks & (WANT | PUSHED)) == WANT;
-            if (!push(q, p, PUSHED))
+        if (priority <= i)
+            priority = i + 1;
+        for (size_t j = 0; j < c->count && (!first || !j); j++) {
+            commit *p = c->parents[j];
+            if (p->marks & PUSHED)
+                continue;
+            if (!append(walk, p))
                 return false;
-            if (hit) {
-                if (!--need)
-                    return true;
-                if (p->generation == min) {
-                    min = UINT32_MAX;
-                    for (size_t j = 0; j < rows->len; j++)
-                        if (!(rows->items[j]->marks & PUSHED) && rows->items[j]->generation < min)
-                            min = rows->items[j]->generation;
-                }
+            if (p->marks & WANT) {
+                walk->items[walk->len - 1] = walk->items[priority];
+                walk->items[priority++] = p;
             }
         }
     }
-    return true;
+    return targets || !source_buf_appendf(&h->out, "%zu\n", count);
 }
 
 static bool enqueue(history *h, queue *q, commit *c) {
@@ -245,39 +250,21 @@ static bool display(history *h, query *r, queue *q, list *rows) {
 static int emit_id(history *h, commit *c) {
     char hex[SOURCE_OID_MAX_HEXSZ + 1];
     source_oid_to_hex(&c->oid, hex);
-    return source_buf_append(&h->out, hex, (size_t)c->oid.len * 2) ||
-           source_buf_append_ch(&h->out, '\n');
+    size_t len = (size_t)c->oid.len * 2;
+    hex[len] = '\n';
+    return source_buf_append(&h->out, hex, len + 1);
 }
 
 static int execute(history *h, query *r, list *rows) {
-    if (h->format == BASE) {
-        commit *a = r->tips.items[0], *b = r->excluded.items[0];
-        for (size_t side = 0; side < 2; side++) {
-            commit *goal = side ? a : b;
-            commit *c = side ? b : a;
-            for (size_t i = 0; i < h->used; i++) {
-                if (c == goal)
-                    return r->ancestor ? !side && a != b : emit_id(h, goal);
-                if (!c->loaded || !c->count)
-                    break;
-                c = c->parents[0];
-            }
-        }
-    }
-    if (r->ancestor) {
-        queue q = {0};
-        bool ok = membership(h, r->excluded.items[0], &r->tips, &q);
-        clear(&q);
-        return ok ? !(r->tips.items[0]->marks & PUSHED) : -1;
-    }
-    size_t count = 0;
-    if (r->excluded.len || (h->format == COUNT && r->limit == UINT64_MAX)) {
+    if (r->excluded.len) {
         queue q = {.merge = h->format == BASE};
         bool ok = paint(h, r, &q, rows);
         clear(&q);
         if (!ok)
             return -1;
         if (q.merge) {
+            if (r->ancestor)
+                return !(r->tips.items[0]->marks & NEGATIVE);
             commit *best = NULL;
             bool tied = false;
             for (size_t i = 0; i < rows->len; i++) {
@@ -290,19 +277,17 @@ static int execute(history *h, query *r, list *rows) {
             return tied ? -1 : best ? emit_id(h, best) : 1;
         }
         if (h->format == COUNT) {
-            for (size_t i = 0; i < h->capacity && count < r->limit; i++)
-                if (h->table[i] && h->table[i]->marks == POSITIVE)
-                    count++;
+            size_t count = q.positive < r->limit ? q.positive : (size_t)r->limit;
             return source_buf_appendf(&h->out, "%zu\n", count);
         }
     }
+    if (h->format == COUNT)
+        return reachable(h, &r->tips, NULL, r->first, r->limit) ? 0 : -1;
     queue q = {.display = true};
     bool ok = display(h, r, &q, rows);
     clear(&q);
     if (!ok)
         return -1;
-    if (h->format == COUNT)
-        return source_buf_appendf(&h->out, "%zu\n", rows->len);
     for (size_t i = 0, j = rows->len; r->reverse && i + 1 < j; i++) {
         commit *tmp = rows->items[i];
         rows->items[i] = rows->items[--j];
@@ -315,9 +300,9 @@ static int execute(history *h, query *r, list *rows) {
         return 0;
     }
     if (h->upstream && rows->len) {
-        queue flags = {0};
-        ok = membership(h, h->upstream, rows, &flags);
-        clear(&flags);
+        h->cache_left = 0;
+        r->excluded.len = 0;
+        ok = append(&r->excluded, h->upstream) && reachable(h, &r->excluded, rows, false, UINT64_MAX);
     }
     return ok && source_history_log(h, rows->items, rows->len) ? 0 : -1;
 }

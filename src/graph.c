@@ -12,6 +12,7 @@
 struct graph_layer {
     uint8_t *map;
     size_t len, base, count, edges;
+    commit **nodes;
     const uint8_t *fan, *oids, *data, *edge;
 };
 
@@ -117,8 +118,10 @@ bool source_graph_open(history *h) {
 }
 
 void source_graph_close(history *h) {
-    for (size_t i = 0; i < h->depth; i++)
+    for (size_t i = 0; i < h->depth; i++) {
         munmap(h->layers[i].map, h->layers[i].len);
+        free(h->layers[i].nodes);
+    }
     free(h->layers);
     for (size_t i = 0; i < h->capacity; i++)
         if (h->table[i] && h->table[i]->text)
@@ -135,17 +138,6 @@ static commit **slot(commit **table, size_t cap, const source_oid *oid) {
     return &table[i];
 }
 
-static bool index_commit(commit *c, graph_layer *g, size_t pos) {
-    size_t width = c->oid.len;
-    const uint8_t *r = g->data + pos * (width + 16) + width;
-    c->record = r;
-    c->layer = g;
-    uint64_t times = source_get_be64(r + 8);
-    c->date = times & 0x3ffffffffull;
-    c->generation = (uint32_t)(times >> 34);
-    return c->generation != 0;
-}
-
 size_t source_oid_lower_bound(const source_oid *id, const uint8_t *fan, const uint8_t *list) {
     size_t b = id->bytes[0] * 4u;
     size_t lo = b ? source_get_be32(fan + b - 4) : 0;
@@ -160,7 +152,47 @@ size_t source_oid_lower_bound(const source_oid *id, const uint8_t *fan, const ui
     return lo;
 }
 
-static commit *lookup(history *h, const source_oid *oid, graph_layer *layer, size_t pos) {
+static commit *allocate(history *h, commit **ptr, const source_oid *oid) {
+    typedef struct {
+        commit node;
+        commit *parents[2];
+    } entry;
+    entry *e = source_arena_alloc(&h->arena, sizeof(*e), _Alignof(entry));
+    if (!e)
+        return NULL;
+    e->node = (commit){.oid = *oid, .generation = UINT32_MAX, .parents = e->parents};
+    *ptr = &e->node;
+    return *ptr;
+}
+
+static commit *indexed(history *h, graph_layer *g, size_t pos) {
+    if (!g->nodes) {
+        g->nodes = calloc(g->count, sizeof(*g->nodes));
+        if (!g->nodes)
+            return NULL;
+    }
+    commit **ptr = g->nodes + pos;
+    if (*ptr)
+        return *ptr;
+    size_t width = source_oid_rawsz(h->odb.hash_alg);
+    const uint8_t *r = g->data + pos * (width + 16) + width;
+    uint64_t times = source_get_be64(r + 8);
+    uint32_t generation = (uint32_t)(times >> 34);
+    if (!generation)
+        return NULL;
+    source_oid id = {.len = (uint8_t)width};
+    memcpy(id.bytes, g->oids + pos * width, width);
+    commit *c = allocate(h, ptr, &id);
+    if (c) {
+        c->record = r;
+        c->layer = g;
+        c->date = times & 0x3ffffffffull;
+        c->generation = generation;
+    }
+    return c;
+}
+
+commit *source_graph_commit(history *h, const source_oid *oid) {
     if (h->used * 2 >= h->capacity) {
         size_t cap = h->capacity ? h->capacity * 2 : 256;
         commit **table = calloc(cap, sizeof(*table));
@@ -178,34 +210,24 @@ static commit *lookup(history *h, const source_oid *oid, graph_layer *layer, siz
     commit **ptr = slot(h->table, h->capacity, oid);
     if (*ptr)
         return *ptr;
-    commit *c = source_arena_alloc(&h->arena, sizeof(*c), _Alignof(commit));
-    if (!c)
-        return NULL;
-    *ptr = c;
-    h->used++;
-    *c = (commit){.oid = *oid, .generation = UINT32_MAX};
-    for (size_t i = h->depth; !layer && i;) {
+    for (size_t i = h->depth; i;) {
         graph_layer *g = &h->layers[--i];
-        pos = source_oid_lower_bound(oid, g->fan, g->oids);
+        size_t pos = source_oid_lower_bound(oid, g->fan, g->oids);
         if (pos < g->count && !memcmp(g->oids + pos * oid->len, oid->bytes, oid->len))
-            layer = g;
+            return indexed(h, g, pos);
     }
-    return !layer || index_commit(c, layer, pos) ? c : NULL;
-}
-
-commit *source_graph_commit(history *h, const source_oid *oid) {
-    return lookup(h, oid, NULL, 0);
+    h->used++;
+    return allocate(h, ptr, oid);
 }
 
 static bool parent(history *h, commit *c, commit *node) {
     size_t n = c->count;
-    if (!n || !(n & (n - 1))) {
-        size_t bytes = sizeof(commit *) * (n ? n * 2 : 1);
+    if (n >= 2 && !(n & (n - 1))) {
+        size_t bytes = sizeof(commit *) * n * 2;
         commit **p = source_arena_alloc(&h->arena, bytes, _Alignof(commit *));
         if (!p)
             return false;
-        if (n)
-            memcpy(p, c->parents, n * sizeof(*p));
+        memcpy(p, c->parents, n * sizeof(*p));
         c->parents = p;
     }
     if (!node || node == c || (c->record && (node->generation > c->generation ||
@@ -221,9 +243,7 @@ static bool by_position(history *h, commit *c, uint32_t pos) {
         g--;
     if (pos - g->base >= g->count)
         return false;
-    source_oid id = {.len = c->oid.len};
-    memcpy(id.bytes, g->oids + (pos - g->base) * id.len, id.len);
-    return parent(h, c, lookup(h, &id, g, pos - g->base));
+    return parent(h, c, indexed(h, g, pos - g->base));
 }
 
 static bool indexed_parents(history *h, commit *c) {
