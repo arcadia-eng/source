@@ -146,9 +146,16 @@ static SOURCE_COLD enum result collect(const source_buf *buf, enum stream kind) 
     return sides ? UNAVAILABLE : KNOWN;
 }
 
-static SOURCE_COLD enum result run(enum stream kind, const char *const *args) {
+static SOURCE_COLD enum result run(enum stream kind, const char *words) {
+    const char *args[16];
+    size_t n = 0;
+    for (const char *p = words; *p; p += strlen(p) + 1) {
+        if (n + 1 == sizeof args / sizeof *args) return UNAVAILABLE;
+        args[n++] = !strcmp(p, "BASE") ? g.base : !strcmp(p, "HEAD") ? g.head : p;
+    }
+    args[n] = NULL;
     source_buf buf = {0};
-    int status = source_run_git_capture(NULL, args, false, &buf);
+    int status = source_run_git(NULL, args, &buf, NULL, NULL, 0);
     enum result err = collect(&buf, kind);
     source_buf_free(&buf);
     if (!status || err || (kind == CHECK && status == 1)) return err;
@@ -350,14 +357,12 @@ static bool attributes(const char *path) {
 }
 
 static enum result unstaged(void) {
-    static const char *const ordered[] = {"diff", "--raw", "-z", "--no-color", "--no-renames", "--no-ext-diff",
-                                          "--no-textconv", "--ignore-submodules=none", "--", NULL};
-    static const char *const modified[] = {"ls-files", "--modified", "-z", NULL};
+    static const char ordered[] = "diff\0--raw\0-z\0--no-color\0--no-renames\0--no-ext-diff\0--no-textconv\0--ignore-submodules=none\0--\0";
     for (size_t i = 0; i < g.index.count; i++) {
         if (g.clean[i]) continue;
         if (g.ordered) return run(RAW, ordered);
         if (g.complex || attributes(g.index.entries[i].path) ||
-            source_joined_stat(g.repo.common_dir, "info/attributes", NULL, false)) return run(MODIFIED, modified);
+            source_joined_stat(g.repo.common_dir, "info/attributes", NULL, false)) return run(MODIFIED, "ls-files\0--modified\0-z\0");
     }
     for (size_t i = 0; i < g.index.count; i++) {
         if (g.clean[i]) continue;
@@ -391,7 +396,7 @@ static enum result scan_worktree(bool first) {
     return err;
 }
 
-static enum result changes(const source_diff *diff, bool raw, const char *const *args) {
+static enum result changes(const source_diff *diff, bool raw, const char *args) {
     if (raw) return run(RAW, args);
     for (size_t i = 0; i < diff->count; i++) {
         enum result err = insert(diff->items[i].before.path);
@@ -413,12 +418,10 @@ static SOURCE_COLD enum result render_paths(source_buf *out) {
 }
 
 static enum result read_set(source_buf *out, bool first) {
-#define DIFF "--raw", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-C", "--find-copies-harder"
-    static const char *const staged[] = {"diff", "--cached", "--no-color", DIFF, g.head, "--", NULL};
-    static const char *const tree[] = {"diff-tree", "-r", DIFF, g.base, g.head, "--", NULL};
-    enum result err = changes(&g.diff, g.raw_tree, tree);
+#define DIFF "--raw\0-z\0--no-ext-diff\0--no-textconv\0--ignore-submodules=none\0-C\0--find-copies-harder\0"
+    enum result err = changes(&g.diff, g.raw_tree, "diff-tree\0-r\0" DIFF "BASE\0HEAD\0--\0");
     if (!err) err = scan_worktree(first);
-    if (!err) err = changes(&g.cached, g.raw_index, staged);
+    if (!err) err = changes(&g.cached, g.raw_index, "diff\0--cached\0--no-color\0" DIFF "HEAD\0--\0");
     if (err) return err;
     qsort(g.name, g.count, sizeof(char *), cmp);
     return render_paths(out);
@@ -438,10 +441,9 @@ static SOURCE_COLD enum result check_base(const char *base, const source_oid *he
     bool has_parent = false;
     if (commit && source_refs_commit_tree(&odb, head, &g.tree, &parent, &has_parent)) err = UNSUPPORTED;
     if (!err && strcmp(base, g.head)) {
-        static const char *const ancestor[] = {"merge-base", "--is-ancestor", g.base, g.head, NULL};
         if (!has_parent || !source_oid_eq(&parent, &oid) ||
             source_joined_stat(g.repo.common_dir, "shallow", NULL, false) ||
-            source_joined_stat(g.repo.common_dir, "info/grafts", NULL, false)) err = run(ANCESTOR, ancestor);
+            source_joined_stat(g.repo.common_dir, "info/grafts", NULL, false)) err = run(ANCESTOR, "merge-base\0--is-ancestor\0BASE\0HEAD\0");
         source_oid from;
         g.raw_tree = err || g.complex || source_refs_commit_tree(&odb, &oid, &from, NULL, NULL) ||
                 source_tree_diff(&odb, &from, &g.tree, NULL, &g.diff);
@@ -480,8 +482,8 @@ static SOURCE_COLD bool config(int pass) {
     g.alg = SOURCE_HASH_SHA1;
     if (!pass && simple_config()) return true;
     g.complex = true;
-    static const char *const keys[] = {"config", "-z", "--get-regexp",
-               "^(diff\\.orderfile|filter\\.|remote\\..*\\.promisor|extensions\\.|include(if)?\\.|core\\.(splitindex|worktree|filemode))", NULL};
+    static const char keys[] = "config\0-z\0--get-regexp\0"
+               "^(diff\\.orderfile|filter\\.|remote\\..*\\.promisor|extensions\\.|include(if)?\\.|core\\.(splitindex|worktree|filemode))\0";
     return !run(CHECK, keys);
 }
 

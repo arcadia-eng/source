@@ -9,6 +9,7 @@
 #include "fetch_refs.h"
 #include "push.h"
 #include "pack_index.h"
+#include "show.h"
 #include "util.h"
 #include <dirent.h>
 #include <errno.h>
@@ -35,7 +36,12 @@ bool source_push_core(const char *key, const char *value);
 bool source_net_branch_ref(const char *name);
 bool source_net_tag_ref(const char *name);
 bool source_net_ref(const char *name);
+void source_push_included(source_push_remote *t, const char **refspec);
 int source_push_defaults(source_push_remote *t, bool tracking_lease, bool upstream_opt, const char **implicit);
+bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
+                             bool (*visit)(void *, const char *, const source_oid *), void *ctx);
+bool source_list_refs(const source_repo *r, source_hash_alg format, bool reverse,
+                      bool (*visit)(void *, const char *, const source_oid *), void *ctx);
 bool source_visit_refs(const source_repo *r, source_hash_alg format, const char *prefix,
                        bool (*visit)(void *, const char *, const source_oid *), void *ctx);
 
@@ -229,8 +235,7 @@ static int delegate(void) {
     }
     source_buf output = {0};
     const char *const *args = (const char *const *)(git_args + 1);
-    int rc = json ? source_run_git_capture(NULL, args, false, &output)
-                  : source_run_git(NULL, args, NULL, NULL, NULL, 0);
+    int rc = source_run_git(NULL, args, json ? &output : NULL, NULL, NULL, 0);
     source_buf_free(&output);
     if (rc < 0)
         rc = 1;
@@ -352,20 +357,24 @@ enum {
     INCLUDE, INCLUDE_IF, UPLOADPACK, TRANSFER, HOOK, PUSH, URL
 };
 
-static const char *included_keys(int section, const char *subsection) {
-    if (subsection && section != CREDENTIAL) return NULL;
-    switch (section) {
-    case CREDENTIAL: return "helper\0username\0usehttppath\0";
-    case USER: return "name\0email\0signingkey\0";
-    case CORE: return "editor\0pager\0quotepath\0";
-    case INIT: return "defaultbranch\0";
-    case PULL: return "ff\0rebase\0";
-    case FETCH: return "prune\0";
-    default: return NULL;
-    }
-}
+#define CONFIG_KEYS(X) \
+    X(refstorage) X(worktreeconfig) X(receivepack) X(mirror) X(push) X(pushdefault) X(pushremote) X(sshcommand) X(pushurl) \
+    X(url) X(fetch) X(prune) X(tagopt) X(uploadpack) X(serveroption) X(remote) X(merge) X(default) X(objectformat) \
+    X(name) X(email) X(logallrefupdates) X(hiderefs) X(promisor) X(repositoryformatversion) X(insteadof) X(path) \
+    X(helper) X(username) X(usehttppath) X(signingkey) X(editor) X(pager) X(quotepath) X(defaultbranch) X(ff) X(rebase)
 
-static bool push_setting(remote_config *cfg, int section, const char *sub, char *key, char *value) {
+#define KEY_ID(name) KEY_##name,
+#define KEY_NAME(name) #name "\0"
+enum { CONFIG_KEYS(KEY_ID) };
+static const char config_keys[] = CONFIG_KEYS(KEY_NAME);
+static const unsigned char included_section[] = {
+    [KEY_prune] = FETCH, [KEY_name] = USER, [KEY_email] = USER, [KEY_signingkey] = USER,
+    [KEY_helper] = CREDENTIAL, [KEY_username] = CREDENTIAL, [KEY_usehttppath] = CREDENTIAL,
+    [KEY_editor] = CORE, [KEY_pager] = CORE, [KEY_quotepath] = CORE, [KEY_defaultbranch] = INIT,
+    [KEY_ff] = PULL, [KEY_rebase] = PULL
+};
+
+static bool push_setting(remote_config *cfg, int section, const char *sub, int key, char *value) {
     push_defaults *d = cfg->push;
     if (section < 0 || (section > EXTENSIONS && section != PUSH)) return true;
     if (*value == '"') {
@@ -376,27 +385,26 @@ static bool push_setting(remote_config *cfg, int section, const char *sub, char 
     if (strpbrk(value, "\"#;")) return false;
     if (section == PUSH) {
         int mode = source_word_index_ci(value, "simple\0current\0");
-        if (sub || !source_str_eq_ci(key, "default") || mode < 0) return false;
+        if (sub || key != KEY_default || mode < 0) return false;
         d->configured = true;
         d->current = mode == 1;
     } else if (section == EXTENSIONS) {
-        if (!source_str_eq_ci(key, "objectformat") || !source_str_eq_ci(value, "sha256")) return false;
+        if (key != KEY_objectformat || !source_str_eq_ci(value, "sha256")) return false;
         cfg->format = SOURCE_HASH_SHA256;
     } else if (section == BRANCH && sub && !strcmp(sub, cfg->branch)) {
-        int k = source_word_index_ci(key, "remote\0merge\0");
-        if (!k) d->upstream = value;
-        if (k == 1) {
+        if (key == KEY_remote) d->upstream = value;
+        if (key == KEY_merge) {
             if (d->merge) return false;
             d->merge = value;
         }
-    } else if (section == REMOTE && d->tracking_lease && source_str_eq_ci(key, "fetch")) {
+    } else if (section == REMOTE && d->tracking_lease && key == KEY_fetch) {
         if (!sub || !*sub) return false;
         if (cfg->name && strcmp(cfg->name, sub)) return true;
         char refmap[1024];
         if (d->mapped || (size_t)snprintf(refmap, sizeof refmap, "refs/heads/*:refs/remotes/%s/*", sub) >= sizeof refmap ||
             strcmp(value + (*value == '+'), refmap)) return false;
         d->mapped = sub;
-    } else if (section == REMOTE && source_str_eq_ci(key, "url")) {
+    } else if (section == REMOTE && key == KEY_url) {
         if (!sub || !*sub || !*value) return false;
         push_remote *r = source_arena_alloc(cfg->storage, sizeof *r, _Alignof(push_remote));
         if (!r) return false;
@@ -408,7 +416,6 @@ static bool push_setting(remote_config *cfg, int section, const char *sub, char 
 
 static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *out, const char *path, unsigned level) {
     bool include = false, active = true, pushing = cfg->push != NULL;
-    const char *keys = NULL;
     int section = -1;
     char *subsection = NULL, *rest = data;
     const char *keep = raw;
@@ -455,8 +462,8 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             } else if (patterns) {
                 if (section > URL) return false;
             } else if (level) {
-                keys = included_keys(section, subsection);
-                if (!keys) return false;
+                if (section < CORE || section > PULL || section == EXTENSIONS ||
+                    (subsection && section != CREDENTIAL)) return false;
             } else if (section >= (cfg->fetch_key ? URL : HOOK)) return false;
             continue;
         }
@@ -467,14 +474,15 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             source_trim_ws_end(p);
             value += strspn(value, " \t");
         } else value = "true";
+        int key = source_word_index_ci(p, config_keys);
         if (include) {
             cfg->has_include = true;
-            if (!source_str_eq_ci(p, "path") ||
+            if (key != KEY_path ||
                 (!out && active && !include_config(cfg, path, value, level))) return false;
             continue;
         }
         if (patterns && section == URL) {
-            if (source_str_eq_ci(p, "insteadof")) {
+            if (key == KEY_insteadof) {
                 url_rule *rule = source_arena_alloc(&arena, sizeof(*rule), _Alignof(url_rule));
                 value = config_string(value);
                 if (!rule || !subsection || !value) return false;
@@ -483,9 +491,9 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             }
             continue;
         }
-        if (level && !patterns && (!keys || source_word_index_ci(p, keys) < 0)) return false;
+        if (level && !patterns && (key < 0 || included_section[key] != section)) return false;
         if (cfg->collect) {
-            if (section == REMOTE && subsection && source_str_eq_ci(p, "url")) {
+            if (section == REMOTE && subsection && key == KEY_url) {
                 if (!source_refs_is_valid_branch_name(subsection) ||
                     !source_vec_grow((void **)&cfg->names, &cfg->cap, cfg->len + 1, sizeof(char *), 4)) return false;
                 cfg->names[cfg->len++] = subsection;
@@ -493,81 +501,74 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             continue;
         }
         if (cfg->local_clone && section != EXTENSIONS) {
-            if (((section == UPLOADPACK || section == TRANSFER) && (!patterns || source_str_eq_ci(p, "hiderefs"))) ||
-                source_str_eq_ci(p, "promisor") ||
-                (source_str_eq_ci(p, "repositoryformatversion") && !eq(value, "0") && !eq(value, "1"))) return false;
+            if (((section == UPLOADPACK || section == TRANSFER) && (!patterns || key == KEY_hiderefs)) ||
+                key == KEY_promisor ||
+                (key == KEY_repositoryformatversion && !eq(value, "0") && !eq(value, "1"))) return false;
             continue;
         }
         if (!cfg->fetch_key && !cfg->local_clone && !patterns) {
             if (section == CORE && !source_push_core(p, value)) return false;
-            int k = source_word_index_ci(p, "refstorage\0worktreeconfig\0pushurl\0receivepack\0mirror\0"
-                                            "push\0pushdefault\0pushremote\0sshcommand\0");
-            if (k >= (int)pushing) return false;
+            if (key >= (int)pushing && key <= KEY_pushurl) return false;
             if (pushing) {
-                if (!push_setting(cfg, section, subsection, p, value)) return false;
+                if (!push_setting(cfg, section, subsection, key, value)) return false;
                 continue;
             }
         }
         if (section == REMOTE && eq(subsection, cfg->name)) {
-            int k = source_word_index_ci(p, "url\0fetch\0prune\0tagopt\0pushurl\0uploadpack\0serveroption\0");
             if (patterns) {
-                if (k >= 5) return false;
-                if (k || cfg->address) continue;
+                if (key == KEY_uploadpack || key == KEY_serveroption) return false;
+                if (key != KEY_url || cfg->address) continue;
                 value = config_string(value);
                 if (!value) return false;
             } else if (strpbrk(value, "\\\"#;")) return false;
-            if (!k) {
+            if (key == KEY_url) {
                 if (cfg->address || !*value) return false;
                 cfg->address = value;
             } else if (!cfg->fetch_key) continue;
-            else if (k == 1) {
+            else if (key == KEY_fetch) {
                 if (empty_refmap) continue;
                 if (spec) return false;
                 map_force = *value == '+';
                 spec = value + map_force;
-            } else if (k == 2) {
+            } else if (key == KEY_prune) {
                 int flag = source_parse_git_bool(value, false);
                 if (flag < 0) return false;
                 cfg->remote_prune = flag ? ENABLE : DISABLE;
-            } else if (k == 3 && eq(value, "--no-tags")) {
+            } else if (key == KEY_tagopt && eq(value, "--no-tags")) {
                 if (tag_mode == FOLLOW_TAGS) tag_mode = NO_TAGS;
-            } else if (k != 4) return false;
+            } else if (key != KEY_pushurl) return false;
         } else if (section == BRANCH && eq(subsection, cfg->branch)) {
-            int k = source_word_index_ci(p, "remote\0merge\0");
-            if (patterns && k == 1) continue;
-            if (out && k >= 0) {
+            if (key != KEY_remote && (key != KEY_merge || patterns)) continue;
+            if (out) {
                 size_t n = (size_t)(raw + (start_line - data) - keep);
                 if (fwrite(keep, 1, n, out) != n) return false;
                 keep = raw + (rest ? rest - data : (ptrdiff_t)strlen(raw));
-            } else if (k >= 0) {
+            } else {
                 value = config_string(value);
-                if (!value || (k == 1 && !cfg->fetch_key && merge_ref)) return false;
-                if (k == 0) branch_remote = value;
+                if (!value || (key == KEY_merge && !cfg->fetch_key && merge_ref)) return false;
+                if (key == KEY_remote) branch_remote = value;
                 else merge_ref = value;
             }
         } else if (section == EXTENSIONS) {
-            int k = source_word_index_ci(p, "objectformat\0refstorage\0");
-            if (!k && eq(value, "sha256")) cfg->format = SOURCE_HASH_SHA256;
-            else if (k != 1 || !eq(value, "files")) return false;
+            if (key == KEY_objectformat && eq(value, "sha256")) cfg->format = SOURCE_HASH_SHA256;
+            else if (key != KEY_refstorage || !eq(value, "files")) return false;
         } else if (patterns) {
-            if (section == CORE && source_str_eq_ci(p, "sshcommand")) custom_ssh = true;
+            if (section == CORE && key == KEY_sshcommand) custom_ssh = true;
         } else if (!cfg->fetch_key) continue;
         else if (section == USER && !subsection) {
-            int k = source_word_index_ci(p, "name\0email\0");
-            if (k >= 0) {
+            if (key == KEY_name || key == KEY_email) {
                 value = config_string(value);
                 if (!value || strlen(value) >= 256) return false;
-                source_fetch_user[k] = value;
+                source_fetch_user[key == KEY_email] = value;
             }
         } else if (section == FETCH) {
             int flag = source_parse_git_bool(value, false);
-            if (source_str_eq_ci(p, "prune") && flag >= 0) cfg->global_prune = flag ? ENABLE : DISABLE;
+            if (key == KEY_prune && flag >= 0) cfg->global_prune = flag ? ENABLE : DISABLE;
             else if (flag) return false;
         }
         else if (section == CORE) {
-            int k = source_word_index_ci(p, "sshcommand\0logallrefupdates\0");
-            if (!k) custom_ssh = true;
-            if (k == 1) log_refs = source_parse_git_bool(value, false) != 0;
+            if (key == KEY_sshcommand) custom_ssh = true;
+            if (key == KEY_logallrefupdates) log_refs = source_parse_git_bool(value, false) != 0;
         }
     }
     return !out || fputs(keep, out) >= 0;
@@ -584,6 +585,19 @@ static bool config_file(remote_config *cfg, const char *path, FILE *out, unsigne
     if (out) free(data);
     free(raw);
     return ok;
+}
+
+bool source_net_repo_format(const source_repo *r, source_hash_alg *alg_out);
+bool source_net_repo_format(const source_repo *r, source_hash_alg *alg_out) {
+    if (source_joined_stat(r->common_dir, "reftable", NULL, false) ||
+        source_joined_stat(r->git_dir, "reftable", NULL, false))
+        return false;
+    remote_config cfg = {.storage = &arena, .format = SOURCE_HASH_SHA1, .local_clone = true, .git_dir = r->git_dir};
+    char path[SOURCE_PATH_MAX];
+    if (source_path_join(path, sizeof path, r->common_dir, "config") || !config_file(&cfg, path, NULL, 0))
+        return false;
+    *alg_out = cfg.format;
+    return true;
 }
 
 static bool read_config(remote_config *cfg, const char *dir) {
@@ -1281,15 +1295,17 @@ typedef struct {
 typedef struct {
     local_ref *refs;
     size_t len, cap;
+    bool remote;
 } local_list;
 
 static bool collect_ref(void *ctx, const char *name, const source_oid *packed) {
     local_list *list = ctx;
+    if (!list->remote && !source_refs_is_valid_branch_name(name)) return true;
     if (!source_vec_grow((void **)&list->refs, &list->cap, list->len + 1, sizeof(local_ref), 16)) return false;
     local_ref *r = list->refs + list->len;
     *r = (local_ref){.name = str("%s", name), .packed = packed != NULL};
     if (packed) r->oid = *packed;
-    else {
+    else if (list->remote) {
         char target[SOURCE_PATH_MAX];
         int rc;
         if (eq(name, "HEAD")) {
@@ -1306,9 +1322,11 @@ static bool collect_ref(void *ctx, const char *name, const source_oid *packed) {
     return true;
 }
 
+static bool reverse_names;
+
 static int local_order(const void *a, const void *b) {
     const local_ref *x = a, *y = b;
-    int order = strcmp(x->name, y->name);
+    int order = reverse_names ? strcmp(y->name, x->name) : strcmp(x->name, y->name);
     return order ? order : x->packed - y->packed;
 }
 
@@ -1341,20 +1359,31 @@ static bool local_listing(void) {
     remote_config cfg = {.storage = &arena, .local_clone = true, .git_dir = repo.git_dir};
     if (!read_config(&cfg, repo.common_dir)) return false;
     alg = cfg.format;
-    local_list list = {0};
-    bool ok = collect_ref(&list, "HEAD", NULL) && source_visit_refs(&repo, alg, "refs/", collect_ref, &list);
+    return source_list_refs(&repo, alg, false, NULL, NULL);
+}
+
+bool source_list_refs(const source_repo *r, source_hash_alg format, bool reverse,
+                      bool (*visit)(void *, const char *, const source_oid *), void *ctx) {
+    local_list list = {.remote = !visit};
+    bool ok = (visit ? eq(r->git_dir, r->common_dir) || source_visit_loose_refs(r->git_dir, "refs/", 0, collect_ref, &list)
+                     : collect_ref(&list, "HEAD", NULL)) && source_visit_refs(r, format, "refs/", collect_ref, &list);
     if (ok && list.len) {
+        reverse_names = reverse;
         qsort(list.refs, list.len, sizeof(local_ref), local_order);
-        for (size_t i = 0; i < list.len; i++) {
-            local_ref *r = list.refs + i;
-            if (i && eq(r->name, r[-1].name)) continue;
+        for (size_t i = 0; ok && i < list.len; i++) {
+            local_ref *ref = list.refs + i;
+            if (i && eq(ref->name, ref[-1].name)) continue;
+            if (visit) {
+                ok = visit(ctx, ref->name, ref->packed ? &ref->oid : NULL);
+                continue;
+            }
             char hex[65];
-            source_oid_to_hex(&r->oid, hex);
-            print_ref(r->name, hex, r->target);
+            source_oid_to_hex(&ref->oid, hex);
+            print_ref(ref->name, hex, ref->target);
             if (refs_only) continue;
-            const char *peeled = str("%s^{}", r->name);
-            if (matches(peeled) && peel_local(&r->oid)) {
-                source_oid_to_hex(&r->oid, hex);
+            const char *peeled = str("%s^{}", ref->name);
+            if (matches(peeled) && peel_local(&ref->oid)) {
+                source_oid_to_hex(&ref->oid, hex);
                 print_ref(peeled, hex, NULL);
             }
         }
@@ -1908,32 +1937,15 @@ static const char *clone_destination(const char *dest, bool bare) {
     return read_config(&cfg, NULL) ? dest : NULL;
 }
 
-static int push_command(int argc, char **argv) {
-    char *name = NULL;
-    bool group = false;
-    for (int i = 1; i < argc; i++) {
-        char *arg = argv[i];
-        if (*arg != '-' && !name) name = arg;
-        else {
-            int k = source_word_index(arg, "--all\0--tags\0--quiet\0-q\0--dry-run\0-n\0--force\0-f\0--atomic\0--porcelain\0");
-            if (k < 0) return source_cmd_push(argc, argv, json);
-            if (k < 2) group = true;
-        }
-    }
+void source_push_included(source_push_remote *t, const char **refspec) {
     char branch[512], ref[sizeof branch + 11];
-    remote_config cfg = {.storage = &arena, .git_dir = repo.git_dir, .branch = branch};
-    if (!(group && name) && !source_repo_env() && !source_repo_discover(NULL, &repo) &&
-        source_read_head_symref(repo.git_dir, branch, sizeof branch, ref, sizeof ref) &&
-        read_config(&cfg, repo.common_dir) && cfg.has_include && source_refs_is_valid_branch_name(branch_remote) &&
-        !strpbrk(branch_remote, "/\"#;") && (!name || eq(name, branch_remote)) && (group || eq(ref, merge_ref))) {
-        char **args = source_arena_alloc(&arena, ((size_t)argc + 2) * sizeof *args, _Alignof(char *));
-        if (!args) return SOURCE_ERR_FALLBACK;
-        memcpy(args, argv, (size_t)argc * sizeof *args);
-        if (!name) args[argc++] = branch_remote;
-        if (!group) args[argc++] = ref;
-        argv = args;
+    remote_config cfg = {.storage = &t->storage, .git_dir = t->repo.git_dir, .branch = branch};
+    if (source_read_head_symref(t->repo.git_dir, branch, sizeof branch, ref, sizeof ref) &&
+        read_config(&cfg, t->repo.common_dir) && cfg.has_include && source_refs_is_valid_branch_name(branch_remote) &&
+        !strpbrk(branch_remote, "/\"#;") && (!t->name || eq(t->name, branch_remote)) && (!refspec || eq(ref, merge_ref))) {
+        t->name = branch_remote;
+        if (refspec) *refspec = merge_ref;
     }
-    return source_cmd_push(argc, argv, json);
 }
 
 static int run(int argc, char **argv) {
@@ -2029,7 +2041,7 @@ static int run(int argc, char **argv) {
     git_args[out] = NULL;
     if (getenv("GIT_CONFIG") || !safe_config()) return delegate();
     if (pushing) {
-        int rc = push_command(out - 1, argv + 1);
+        int rc = source_cmd_push(out - 1, argv + 1, json);
         return rc == SOURCE_ERR_FALLBACK ? delegate() : rc;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -2116,7 +2128,7 @@ int main(int argc, char **argv) {
         return source_cmd_lane(argv[2], argv[6]);
     }
     int i = 1;
-    while (i < argc && !strncmp(argv[i], "-C", 2)) {
+    while (i < cmd) {
         const char *dir = argv[i] + 2;
         if (!*dir)
             dir = argv[++i];
@@ -2132,8 +2144,16 @@ int main(int argc, char **argv) {
         return 129;
     argc -= i - 1;
     argv += i - 1;
-    lock_fd = head_fd = reader.peer = -1;
     arena.default_block_size = 4096;
+    if (!strcmp(argv[1], "for-each-ref")) {
+        int rc = getenv("GIT_CONFIG") || !safe_config() ? -1 : source_refs_list_main(argv + 1);
+        source_arena_free(&arena);
+        if (rc >= 0) return rc;
+        argv[0] = "git";
+        execvp("git", argv);
+        return 127;
+    }
+    lock_fd = head_fd = reader.peer = -1;
     int status = run(argc, argv);
     if (head_fd >= 0) close(head_fd);
     if (reader.peer >= 0) close(reader.peer);

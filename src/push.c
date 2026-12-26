@@ -21,6 +21,7 @@ bool source_push_core(const char *key, const char *value);
 bool source_net_branch_ref(const char *name);
 bool source_net_tag_ref(const char *name);
 bool source_net_ref(const char *name);
+void source_push_included(source_push_remote *t, const char **refspec);
 int source_push_defaults(source_push_remote *t, bool tracking_lease, bool upstream_opt, const char **implicit);
 bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
                              bool (*visit)(void *, const char *, const source_oid *), void *ctx);
@@ -1114,13 +1115,17 @@ static int execute(push *p, bool atomic) {
     return 0;
 }
 
-static int prepare(push *p, bool implicit) {
+static int prepare(push *p, bool implicit, bool included) {
     source_push_remote *t = &p->target;
     char path[SOURCE_PATH_MAX];
     if (source_repo_env() || source_env_any("GIT_SSH\0GIT_SSH_COMMAND\0GIT_OBJECT_DIRECTORY\0GIT_NAMESPACE\0"
             "GIT_ALLOW_PROTOCOL\0GIT_PROTOCOL_FROM_USER\0") || source_repo_discover(NULL, &t->repo)) return SOURCE_ERR_FALLBACK;
     if (!source_hooks_disabled && (source_path_join(path, sizeof path, t->repo.common_dir, "hooks/pre-push") ||
             !access(path, X_OK) || (errno != ENOENT && errno != EACCES))) return SOURCE_ERR_FALLBACK;
+    if (included && (implicit || !t->name)) {
+        source_push_included(t, implicit ? &p->refs->spec : NULL);
+        if (p->refs->spec) implicit = false;
+    }
     bool tracking_lease = p->lease && !strchr(p->lease, ':');
     if (!implicit && !tracking_lease && t->name && source_push_prepare(t)) return 0;
     return source_push_defaults(t, tracking_lease, p->opt[UPSTREAM], implicit ? &p->refs->spec : NULL);
@@ -1164,7 +1169,8 @@ static int command(push *p, int argc, char **argv) {
     if (p->opt[REMOVE] && (tags || next == p->refs)) return source_error(p->json, "Specify refs to delete", 128);
     if (tags && p->opt[UPSTREAM]) return SOURCE_ERR_FALLBACK;
     bool implicit = !tags && !all && next == p->refs;
-    int prepared = prepare(p, implicit);
+    bool included = options && next == p->refs && !p->lease && !p->opt[UPSTREAM] && !p->opt[REMOVE];
+    int prepared = prepare(p, implicit, included);
     if (prepared) return prepared;
     if (implicit) next++;
     p->http = p->target.url.scheme <= SOURCE_NET_HTTPS;
