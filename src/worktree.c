@@ -117,12 +117,15 @@ SOURCE_WT_NOINLINE int source_read_dotgit_gitdir(const char *dir, char *out, siz
 
 static SOURCE_WT_COLD int resolve_common_dir(const char *git_dir, char *common_out, size_t common_sz) {
     char *rel = source_read_joined_trimmed_alloc(git_dir, "commondir");
-    if (rel == NULL) {
-        return source_path_realpath(git_dir, common_out, common_sz);
+    if (rel != NULL) {
+        bool ok = source_path_join_rel(git_dir, rel, common_out, common_sz);
+        free(rel);
+        if (!ok) {
+            return SOURCE_ERR_FORMAT;
+        }
+        git_dir = common_out;
     }
-    bool ok = source_path_join_rel(git_dir, rel, common_out, common_sz);
-    free(rel);
-    return ok ? source_path_realpath(common_out, common_out, common_sz) : SOURCE_ERR_FORMAT;
+    return source_path_realpath(git_dir, common_out, common_sz);
 }
 
 static SOURCE_WT_COLD size_t ceiling_prefix_len(const char *cur, char *ent) {
@@ -130,13 +133,11 @@ static SOURCE_WT_COLD size_t ceiling_prefix_len(const char *cur, char *ent) {
     if (env == NULL) {
         return 0;
     }
-    size_t cur_len = strlen(cur);
     size_t best = 0;
     bool resolve_symlinks = true;
     const char *p = env;
     for (;;) {
-        const char *sep = strchr(p, ':');
-        size_t elen = sep != NULL ? (size_t)(sep - p) : strlen(p);
+        size_t elen = strcspn(p, ":");
         if (elen == 0) {
             resolve_symlinks = false;
         } else if (p[0] == '/' && elen < SOURCE_PATH_MAX) {
@@ -147,14 +148,15 @@ static SOURCE_WT_COLD size_t ceiling_prefix_len(const char *cur, char *ent) {
                 (void)source_path_realpath(ent, ent, SOURCE_PATH_MAX);
             }
             size_t nlen = source_path_trim_len(ent);
-            if (nlen > best && cur_len > nlen && memcmp(cur, ent, nlen) == 0 && (nlen == 1 || cur[nlen] == '/')) {
+            if (nlen > best && source_path_is_within(ent, cur) && cur[nlen] != '\0') {
                 best = nlen;
             }
         }
-        if (sep == NULL) {
+        p += elen;
+        if (*p == '\0') {
             break;
         }
-        p = sep + 1;
+        p++;
     }
     return best;
 }
@@ -972,22 +974,25 @@ static SOURCE_WT_COLD bool has_dwim_remote_branch(const char *repo_cwd, const ch
         return false;
     }
     source_buf out = {0};
-    static const char *const argv[] = {"for-each-ref", "--format=%(refname)", "refs/remotes", NULL};
+    static const char *const argv[] = {"for-each-ref", "--format=%(refname:strip=2)", "refs/remotes", NULL};
     int matches = 0;
     bool default_matched = false;
     if (source_run_git_trimmed(repo_cwd, argv, false, &out)) {
-        size_t blen = strlen(branch);
-        size_t dlen = default_remote != NULL ? strlen(default_remote) : 0;
-        size_t i = 0;
-        const uint8_t *lp = NULL;
-        size_t l = 0;
-        while (source_next_line((const uint8_t *)out.data, out.len, &i, &lp, &l)) {
-            const char *line = (const char *)lp;
-            const char *slash = (l > 13 && memcmp(line, "refs/remotes/", 13) == 0) ? memchr(line + 13, '/', l - 13) : NULL;
-            if (slash != NULL && (size_t)((line + l) - (slash + 1)) == blen && memcmp(slash + 1, branch, blen) == 0) {
+        char *next = out.data;
+        while (*next) {
+            char *line = next;
+            next += strcspn(line, "\r\n");
+            if (*next) {
+                *next++ = '\0';
+            }
+            char *slash = strchr(line, '/');
+            if (slash != NULL && strcmp(slash + 1, branch) == 0) {
                 matches++;
-                default_matched = default_matched ||
-                    (dlen > 0 && (size_t)(slash - (line + 13)) == dlen && memcmp(line + 13, default_remote, dlen) == 0);
+                *slash = '\0';
+                if (default_remote != NULL && default_remote[0] != '\0' && strcmp(line, default_remote) == 0) {
+                    default_matched = true;
+                    break;
+                }
             }
         }
     }
@@ -1254,22 +1259,12 @@ static SOURCE_WT_NOINLINE int delegate_git_worktree_add(const source_add_opts *o
     }
     size_t k = 0;
     argv[k++] = "worktree";
-    static const char *const k_strip[6] = {"--json", "--include", "--no-include", "--require-cow", "--verify", "--index-version"};
     for (int i = 1; i < opts->orig_argc; i++) {
         const char *a = opts->orig_argv[i];
-        int idx = source_str_index(a, k_strip, 6, false);
+        int idx = source_word_index(a, "--json\0--include\0--no-include\0--require-cow\0--verify\0--index-version\0");
         if (idx >= 0) {
             i += idx >= 4;
-            continue;
-        }
-        bool eq_opt = false;
-        for (int j = 4; j < 6; j++) {
-            size_t sl = strlen(k_strip[j]);
-            if (strncmp(a, k_strip[j], sl) == 0 && a[sl] == '=') {
-                eq_opt = true;
-            }
-        }
-        if (!eq_opt) {
+        } else if (strncmp(a, "--verify=", 9) != 0 && strncmp(a, "--index-version=", 16) != 0) {
             argv[k++] = a;
         }
     }
@@ -1419,7 +1414,7 @@ typedef struct {
             const char *repo_cwd;
             const char *common_dir;
             const char *git_dir;
-            const char *cleanup_del_reason;
+            const char *delegate_reason;
             size_t donor_count;
             int fail_exit_code;
             bool branch_created;
@@ -1431,7 +1426,6 @@ typedef struct {
             bool create_new_branch;
             bool overwrite_branch;
             bool check_admin_change;
-            bool src_has_gitdir;
             char target_hex[SOURCE_OID_MAX_HEXSZ + 1];
             source_stats stats;
             source_plan plan;
@@ -1466,6 +1460,11 @@ typedef struct {
 _Static_assert(offsetof(add_ctx, cfg.hash_alg) < SOURCE_PATH_MAX, "add_ctx cfg scalars exceed 4096");
 _Static_assert(offsetof(add_ctx, dest_abs) == 7 * SOURCE_PATH_MAX, "add_ctx path slots not 4K aligned");
 
+static SOURCE_WT_COLD int delegate_add(add_ctx *a, const char *reason) {
+    a->delegate_reason = reason;
+    return SOURCE_ERR_FALLBACK;
+}
+
 static SOURCE_WT_NOINLINE bool branch_moved_fallback(add_ctx *a) {
     if (a->detach || a->create_new_branch || a->target_full_ref[0] == '\0') {
         return false;
@@ -1473,7 +1472,7 @@ static SOURCE_WT_NOINLINE bool branch_moved_fallback(add_ctx *a) {
     source_oid cur_branch_oid;
     if (source_refs_resolve_ref(a->git_dir, a->common_dir, a->cfg.hash_alg, a->target_full_ref, &cur_branch_oid) != SOURCE_OK ||
         !source_oid_eq(&cur_branch_oid, &a->target_commit)) {
-        a->cleanup_del_reason = "branch_moved_concurrently";
+        a->delegate_reason = "branch_moved_concurrently";
         return true;
     }
     return false;
@@ -1481,7 +1480,7 @@ static SOURCE_WT_NOINLINE bool branch_moved_fallback(add_ctx *a) {
 
 static SOURCE_WT_COLD bool admin_dir_changed(add_ctx *a) {
     if (a->check_admin_change && a->planned_admin[0] != '\0' && strcmp(a->admin_dir, a->planned_admin) != 0) {
-        a->cleanup_del_reason = "admin_dir_changed";
+        a->delegate_reason = "admin_dir_changed";
         return true;
     }
     return false;
@@ -1490,8 +1489,7 @@ static SOURCE_WT_COLD bool admin_dir_changed(add_ctx *a) {
 static SOURCE_WT_NOINLINE int check_registration(add_ctx *a, const source_add_opts *opts, bool preflight) {
     bool branch = !a->detach && a->target_full_ref[0] != '\0';
     if (preflight && branch && source_read_symref_joined(a->common_dir, a->target_full_ref, NULL, 0)) {
-        a->cleanup_del_reason = "symref_branch";
-        return SOURCE_ERR_FALLBACK;
+        return delegate_add(a, "symref_branch");
     }
     if (a->create_new_branch) {
         if (preflight && source_refs_has_df_conflict(a->common_dir, a->target_full_ref)) {
@@ -1527,8 +1525,7 @@ static SOURCE_WT_NOINLINE int check_registration(add_ctx *a, const source_add_op
     } else if (!preflight) {
         (void)fatal_err("'%s' is already registered as a worktree", opts->dest_path);
     } else if (opts->force >= (locked ? 2 : 1)) {
-        a->cleanup_del_reason = "missing_registered_worktree";
-        return SOURCE_ERR_FALLBACK;
+        return delegate_add(a, "missing_registered_worktree");
     } else {
         (void)fatal_err(
             "'%s' is a missing but %s worktree;\nuse 'add %s' to override, or %s'prune' or 'remove' to clear",
@@ -1634,7 +1631,6 @@ static SOURCE_WT_COLD bool target_tree_has_delegated_hook(const source_config *c
     if (hlen == 1 && hp[0] == '.') {
         hlen = 0;
     }
-    static const char *const names[2] = {"post-index-change", "reference-transaction"};
     for (size_t pi = 0; pi < plan->count; pi++) {
         const source_target_entry *pe = &plan->entries[pi];
         if ((pe->mode & 0111u) == 0 && !S_ISLNK(pe->mode)) {
@@ -1645,7 +1641,7 @@ static SOURCE_WT_COLD bool target_tree_has_delegated_hook(const source_config *c
             continue;
         }
         if (hlen == 0 || (pe->path_len > hlen && pe->path[hlen] == '/')) {
-            if (source_str_index(pe->path + (hlen > 0 ? hlen + 1 : 0), names, 2, false) >= 0) {
+            if (source_word_index(pe->path + (hlen > 0 ? hlen + 1 : 0), "post-index-change\0reference-transaction\0") >= 0) {
                 return true;
             }
         } else if (S_ISLNK(pe->mode) && pe->path_len > 0 && (pe->path_len == hlen || hp[pe->path_len] == '/')) {
@@ -1753,8 +1749,7 @@ static SOURCE_WT_COLD int register_worktree_native(add_ctx *a, const source_add_
                 : !a->repo.is_bare);
             need_log = want_log && (!had_old_branch || !source_oid_eq(&old_branch_oid, &a->target_commit));
             if (need_log && !reflog_path_writable(full_log, log_exists, &log_st, a->scratch2)) {
-                a->cleanup_del_reason = "reflog_unwritable";
-                return SOURCE_ERR_FALLBACK;
+                return delegate_add(a, "reflog_unwritable");
             }
         }
         if (source_refs_write_branch(a->common_dir, a->target_full_ref, &a->target_commit, a->overwrite_branch) != SOURCE_OK) {
@@ -1886,33 +1881,9 @@ static SOURCE_WT_NOINLINE double stamp_ms(double *prev) {
     return dt;
 }
 
-SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
-    double t_start = opts->json_output ? source_now_ms() : 0;
-    double t_prev = t_start;
-    source_bump_nofile();
-
-    if (opts->dest_path == NULL || opts->dest_path[0] == '\0') {
-        return fatal_err("missing worktree path");
-    }
-    if (opts->detach && opts->new_branch != NULL) {
-        return fatal_err("options '-b', '-B', and '--detach' cannot be used together");
-    }
-    const char *del_reason = preflight_delegate_reason(opts);
-    if (del_reason != NULL) {
-        return delegate_git_worktree_add(opts, del_reason, t_start);
-    }
-
-    add_ctx *a = calloc(1, sizeof(*a));
-    if (a == NULL) {
-        return 1;
-    }
-    int ret = 128;
-    bool odb_open = false;
-    bool plan_built = false;
-
+static SOURCE_WT_NOINLINE int prepare_add(add_ctx *a, const source_add_opts *opts, double *t_prev) {
     if (source_repo_discover(NULL, &a->repo) != SOURCE_OK) {
-        ret = fatal_err("not a git repository (or any of the parent directories): .git");
-        goto out;
+        return fatal_err("not a git repository (or any of the parent directories): .git");
     }
 
     a->common_dir = a->repo.common_dir;
@@ -1936,41 +1907,34 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
         &a->cfg,
         &a->cfg_extra
     );
-    del_reason = config_delegate_reason(&a->cfg, &a->cfg_extra, a->common_dir, repo_cwd, false, a->scratch);
-    if (del_reason != NULL) {
-        goto do_delegate;
+    a->delegate_reason = config_delegate_reason(&a->cfg, &a->cfg_extra, a->common_dir, repo_cwd, false, a->scratch);
+    if (a->delegate_reason != NULL) {
+        return SOURCE_ERR_FALLBACK;
     }
-    const char *src_hooks = a->cfg.hooks_path;
-    a->src_has_gitdir = a->cfg_extra.has_gitdir_include;
+    a->check_admin_change = a->cfg_extra.has_gitdir_include;
 
     if (source_path_make_abs(opts->dest_path, a->dest_abs, sizeof(a->dest_abs)) != SOURCE_OK) {
-        ret = fatal_err("invalid destination path");
-        goto out;
+        return fatal_err("invalid destination path");
     }
 
-    struct stat dst_st;
-    if (lstat(a->dest_abs, &dst_st) == 0) {
-        del_reason = "existing_destination";
-        goto do_delegate;
+    struct stat st;
+    if (lstat(a->dest_abs, &st) == 0) {
+        return delegate_add(a, "existing_destination");
     }
 
     if (source_path_dirname(a->dest_abs, a->dest_parent, sizeof(a->dest_parent)) != SOURCE_OK) {
-        ret = fatal_err("invalid destination parent");
-        goto out;
+        return fatal_err("invalid destination parent");
     }
 
-    struct stat dest_parent_st;
-    if (find_existing_ancestor_dir(a->dest_parent, a->scratch, sizeof(a->scratch), &dest_parent_st) != SOURCE_OK) {
-        del_reason = "dest_parent_stat";
-        goto do_delegate;
+    if (find_existing_ancestor_dir(a->dest_parent, a->scratch, sizeof(a->scratch), &st) != SOURCE_OK) {
+        return delegate_add(a, "dest_parent_stat");
     }
 
-    a->donor_count = load_donors(&a->repo, &a->cfg, dest_parent_st.st_dev, a->cfg.hash_alg, a->donors, a->scratch2, a->target_full_ref, a->resolved_branch_ref);
+    a->donor_count = load_donors(&a->repo, &a->cfg, st.st_dev, a->cfg.hash_alg, a->donors, a->scratch2, a->target_full_ref, a->resolved_branch_ref);
     a->target_full_ref[0] = '\0';
     a->resolved_branch_ref[0] = '\0';
     if (a->repo.is_bare && a->donor_count == 0) {
-        del_reason = "bare_repo_no_donor";
-        goto do_delegate;
+        return delegate_add(a, "bare_repo_no_donor");
     }
 
     const char *probe_donor_dir = a->donor_count > 0 ? a->donors[0].root_dir : repo_cwd;
@@ -1983,44 +1947,41 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
 #endif
     const char *allow_copy = getenv("SOURCE_ALLOW_COPY_FALLBACK");
     if (!a->probe.supported && (opts->require_cow || !(allow_copy != NULL && strcmp(allow_copy, "1") == 0))) {
-        del_reason = a->probe.detail[0] != '\0' ? a->probe.detail : "cow_unsupported";
-        goto do_delegate;
+        return delegate_add(a, a->probe.detail[0] != '\0' ? a->probe.detail : "cow_unsupported");
     }
 
     a->relative = opts->relative_paths_explicit ? opts->relative_paths_value : a->cfg.relative_worktrees;
 
     if (opts->json_output) {
-        a->stats.ms_preflight = stamp_ms(&t_prev);
+        a->stats.ms_preflight = stamp_ms(t_prev);
     }
 
     if (source_odb_open(&a->odb, a->common_dir, a->cfg.hash_alg) != SOURCE_OK) {
-        del_reason = "odb_open_failed";
-        goto do_delegate;
+        return delegate_add(a, "odb_open_failed");
     }
-    odb_open = true;
 
+    return SOURCE_OK;
+}
+
+static SOURCE_WT_COLD int add_worktree(add_ctx *a, const source_add_opts *opts, double t_start, double t_prev) {
+    const char *repo_cwd = a->repo_cwd;
+    const char *src_hooks = a->cfg.hooks_path;
     if (a->odb.has_promisor_pack) {
-        del_reason = "promisor_repo";
-        goto do_delegate;
+        return delegate_add(a, "promisor_repo");
     }
 
-    bool have_head = false;
-    if (source_refs_read_head(a->git_dir, a->common_dir, a->cfg.hash_alg, &a->head_commit, NULL, 0) == SOURCE_OK &&
-        source_refs_commit_tree(&a->odb, &a->head_commit, &a->head_tree, NULL, NULL) == SOURCE_OK) {
-        have_head = true;
-    }
+    bool have_head = source_refs_read_head(a->git_dir, a->common_dir, a->cfg.hash_alg, &a->head_commit, NULL, 0) == SOURCE_OK &&
+                     source_refs_commit_tree(&a->odb, &a->head_commit, &a->head_tree, NULL, NULL) == SOURCE_OK;
 
     a->detach = opts->detach;
     const char *spec = opts->commit_ish != NULL ? opts->commit_ish : "HEAD";
 
     if (!have_head && !a->detach && opts->commit_ish == NULL) {
-        del_reason = "unborn_head";
-        goto do_delegate;
+        return delegate_add(a, "unborn_head");
     }
 
     const char *branch_src = NULL;
     if (opts->new_branch != NULL) {
-        a->detach = false;
         a->create_new_branch = true;
         a->overwrite_branch = opts->force_branch;
         branch_src = opts->new_branch;
@@ -2036,32 +1997,26 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
         snprintf(a->target_full_ref, sizeof(a->target_full_ref), "refs/heads/%s", branch_src);
         if (opts->new_branch == NULL) {
             if (opts->commit_ish != NULL || source_refs_branch_exists(a->common_dir, a->target_full_ref)) {
-                a->create_new_branch = false;
                 spec = a->target_full_ref;
             } else if (a->cfg_extra.guess_remote) {
-                del_reason = "guess_remote";
-                goto do_delegate;
+                return delegate_add(a, "guess_remote");
             } else {
                 a->create_new_branch = true;
-                spec = "HEAD";
             }
         }
     }
 
     if (a->create_new_branch && !source_refs_is_valid_branch_name(a->target_short_branch)) {
-        ret = fatal_err("'%s' is not a valid branch name", a->target_short_branch);
-        goto out;
+        return fatal_err("'%s' is not a valid branch name", a->target_short_branch);
     }
     if (opts->new_branch != NULL && opts->commit_ish != NULL) {
         int amb = is_ambiguous_start_point(a->git_dir, a->common_dir, a->cfg.hash_alg, opts->commit_ish);
         if (amb > 0) {
             (void)fatal_err("ambiguous object name: '%s'", opts->commit_ish);
-            ret = 255;
-            goto out;
+            return 255;
         }
         if (amb < 0) {
-            del_reason = "ref_fallback";
-            goto do_delegate;
+            return delegate_add(a, "ref_fallback");
         }
     }
 
@@ -2078,11 +2033,9 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
         if (opts->new_branch == NULL && !a->detach && opts->commit_ish != NULL &&
             (a->cfg_extra.has_custom_fetch ||
              has_dwim_remote_branch(repo_cwd, opts->commit_ish, a->cfg_extra.default_remote))) {
-            del_reason = "guess_remote";
-            goto do_delegate;
+            return delegate_add(a, "guess_remote");
         }
-        ret = fatal_err("invalid reference: %s", spec);
-        goto out;
+        return fatal_err("invalid reference: %s", spec);
     }
     source_oid_to_hex(&a->target_commit, a->target_hex);
 
@@ -2099,17 +2052,14 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
     const char *up_ref = NULL;
     if (a->create_new_branch) {
         if (a->cfg_extra.auto_setup_merge == SOURCE_ASM_INHERIT) {
-            del_reason = "auto_setup_merge_inherit";
-            goto do_delegate;
+            return delegate_add(a, "auto_setup_merge_inherit");
         }
         if (a->cfg_extra.has_custom_fetch && a->cfg_extra.auto_setup_merge != SOURCE_ASM_FALSE) {
-            del_reason = "custom_fetch_tracking";
-            goto do_delegate;
+            return delegate_add(a, "custom_fetch_tracking");
         }
         up_ref = upstream_ref_for_new_branch(a, opts);
         if (up_ref != NULL && source_joined_stat(a->common_dir, "config.lock", NULL, false)) {
-            del_reason = "config_locked";
-            goto do_delegate;
+            return delegate_add(a, "config_locked");
         }
     }
 
@@ -2129,16 +2079,15 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
             &a->cfg,
             &a->cfg_extra
         );
-        del_reason = config_delegate_reason(&a->cfg, &a->cfg_extra, a->common_dir, repo_cwd, true, a->scratch);
-        if (del_reason != NULL) {
-            goto do_delegate;
+        a->delegate_reason = config_delegate_reason(&a->cfg, &a->cfg_extra, a->common_dir, repo_cwd, true, a->scratch);
+        if (a->delegate_reason != NULL) {
+            return SOURCE_ERR_FALLBACK;
         }
     }
 
     int brc = check_registration(a, opts, true);
     if (brc != SOURCE_OK) {
-        del_reason = a->cleanup_del_reason;
-        goto out;
+        return a->delegate_reason != NULL ? SOURCE_ERR_FALLBACK : 128;
     }
 
     int rc = source_plan_build(
@@ -2155,19 +2104,15 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
         &a->plan
     );
     if (rc != SOURCE_OK) {
-        del_reason = "plan_build_fallback";
-        goto do_delegate;
+        return delegate_add(a, "plan_build_fallback");
     }
-    plan_built = true;
 
     if (target_tree_has_delegated_hook(&a->cfg, &a->plan)) {
-        del_reason = "target_tree_hook";
-        goto do_delegate;
+        return delegate_add(a, "target_tree_hook");
     }
 
     if (source_mkdir_p(a->dest_parent, 0777) != SOURCE_OK) {
-        ret = fatal_err("could not create parent directory '%s'", a->dest_parent);
-        goto out;
+        return fatal_err("could not create parent directory '%s'", a->dest_parent);
     }
 
     if (source_path_realpath(a->dest_parent, a->dest_parent, sizeof(a->dest_parent)) == SOURCE_OK &&
@@ -2182,8 +2127,8 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
     struct sigaction old_sa[3];
     set_cancel_signals(true, old_sa);
 
-    a->cleanup_del_reason = "materialize_fallback";
-    a->check_admin_change = a->src_has_gitdir || a->cfg_extra.has_gitdir_include;
+    a->delegate_reason = "materialize_fallback";
+    a->check_admin_change |= a->cfg_extra.has_gitdir_include;
     a->admin_dir[0] = '\0';
 
     int lock_fd = -1;
@@ -2291,15 +2236,13 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
 
     set_cancel_signals(false, old_sa);
     if (g_source_cancel) {
-        ret = propagate_cancel();
-        goto out;
+        return propagate_cancel();
     }
     if (opts->json_output) {
         a->stats.ms_total = source_now_ms() - t_start;
     }
     emit_add_summary(a, opts, hook_rc);
-    ret = hook_rc;
-    goto out;
+    return hook_rc;
 
 cleanup_fail:
     bool branch_delete_failed = false;
@@ -2319,34 +2262,51 @@ cleanup_fail:
     set_cancel_signals(false, old_sa);
 
     if (g_source_cancel) {
-        ret = propagate_cancel();
-        goto out;
+        return propagate_cancel();
     }
     if (a->fail_exit_code != 0) {
-        ret = a->fail_exit_code;
-        goto out;
+        return a->fail_exit_code;
     }
     if (rc == SOURCE_ERR_NOTFOUND || rc == SOURCE_ERR_FORMAT || a->branch_reset || branch_delete_failed) {
-        ret = add_error(opts->json_output, NULL, "failed to materialize worktree");
-        goto out;
+        return add_error(opts->json_output, NULL, "failed to materialize worktree");
     }
-    del_reason = a->cleanup_del_reason;
+    return SOURCE_ERR_FALLBACK;
+}
 
-do_delegate:
-out:
-    if (plan_built) {
-        source_plan_free(&a->plan);
+SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
+    double t_start = opts->json_output ? source_now_ms() : 0;
+    source_bump_nofile();
+
+    if (opts->dest_path == NULL || opts->dest_path[0] == '\0') {
+        return fatal_err("missing worktree path");
     }
-    free_donors(a->donors, a->donor_count);
-    if (odb_open) {
+    if (opts->detach && opts->new_branch != NULL) {
+        return fatal_err("options '-b', '-B', and '--detach' cannot be used together");
+    }
+    const char *del_reason = preflight_delegate_reason(opts);
+    if (del_reason != NULL) {
+        return delegate_git_worktree_add(opts, del_reason, t_start);
+    }
+
+    add_ctx *a = calloc(1, sizeof(*a));
+    if (a == NULL) {
+        return 1;
+    }
+    double t_prev = t_start;
+    int ret = prepare_add(a, opts, &t_prev);
+    if (ret == SOURCE_OK) {
+        ret = add_worktree(a, opts, t_start, t_prev);
+        source_plan_free(&a->plan);
         source_odb_close(&a->odb);
     }
-    if (del_reason != NULL) {
-        ret = delegate_git_worktree_add(opts, del_reason, t_start);
+    free_donors(a->donors, a->donor_count);
+    if (ret == SOURCE_ERR_FALLBACK) {
+        ret = delegate_git_worktree_add(opts, a->delegate_reason, t_start);
     }
     free(a);
     return ret;
 }
+
 SOURCE_WT_COLD int source_cmd_include(const char *dest_wt_path, bool json_output) {
     struct {
         source_config cfg;
