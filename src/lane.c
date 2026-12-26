@@ -19,12 +19,14 @@
 enum { MAX_NAMES = 4096, MAX_JSON = 262144 };
 enum stream { CHECK, ANCESTOR, RAW, STATUS, ALIAS };
 
+enum result { KNOWN, UNSUPPORTED, LIMIT, UNSTABLE, UNAVAILABLE, BASE, NOT_LANE };
+
 static struct {
     size_t count;
     size_t bytes;
-    source_arena arena;
-    char head[65];
+    char head[65], base[65];
     source_hash_alg alg;
+    enum result aliases;
     bool fold, recheck, staged, complex, raw;
     struct stat config;
     source_index index;
@@ -34,9 +36,6 @@ static struct {
     source_repo repo;
     char *name[MAX_NAMES];
 } g;
-
-static const char unsupported[] = "unsupported", limit[] = "limit", unstable[] = "unstable";
-static const char unavailable[] = "unavailable", bad_base[] = "base";
 
 static bool utf8(const unsigned char *p) {
     while (*p) {
@@ -56,7 +55,7 @@ static bool safe(char *path) {
     for (char *p = path; ok;) {
         char *slash = strchr(p, '/');
         if (slash) *slash = 0;
-        ok = *p && !source_is_dot_dir(p) && strcasecmp(p, ".git");
+        ok = source_path_is_safe(p, strlen(p));
         if (ok && fd != -1) {
             struct stat st;
             int sub = -1;
@@ -84,67 +83,67 @@ static bool alias(const char *path) {
     return false;
 }
 
-static const char *insert(char *path) {
+static enum result insert(const char *path) {
     size_t n = strlen(path);
-    if (n > 4096) return limit;
-    if (!utf8((unsigned char *)path)) return unsupported;
+    if (n > 4096) return LIMIT;
+    if (!utf8((const unsigned char *)path)) return UNSUPPORTED;
     for (size_t i = 0; i < g.count; i++)
-        if (!strcasecmp(g.name[i], path)) return strcmp(g.name[i], path) ? unsupported : NULL;
-    if (g.count == MAX_NAMES || (g.bytes += n + 3) > MAX_JSON) return limit;
-    if (!safe(path) || alias(path)) return unsupported;
-    char *name = source_arena_strndup(&g.arena, path, n);
-    if (!name) return unavailable;
+        if (!strcasecmp(g.name[i], path)) return strcmp(g.name[i], path) ? UNSUPPORTED : KNOWN;
+    if (g.count == MAX_NAMES || (g.bytes += n + 3) > MAX_JSON) return LIMIT;
+    char *name = source_arena_strndup(&g.index.arena, path, n);
+    if (!name) return UNAVAILABLE;
+    if (!safe(name) || alias(name)) return UNSUPPORTED;
     g.name[g.count++] = name;
-    return NULL;
+    return KNOWN;
 }
 
-static const char *collect(const source_buf *buf, enum stream kind) {
+static enum result collect(const source_buf *buf, enum stream kind) {
     int sides = 0;
     for (size_t pos = 0; pos < buf->len;) {
         char *record = buf->data + pos;
         size_t n = strlen(record);
-        if (n >= 4096 + 256) return limit;
+        if (n >= 4096 + 256) return LIMIT;
         pos += n + 1;
-        if (pos > buf->len) return unavailable;
+        if (pos > buf->len) return UNAVAILABLE;
         if (kind == CHECK) {
             int key = source_word_index(record, "extensions.objectformat\nsha256\0extensions.objectformat\nsha1\0");
             if (!key) g.alg = SOURCE_HASH_SHA256;
             if (key < 0) {
                 record[strcspn(record, "\n")] = 0;
                 key = source_word_index(record, "extensions.relativeworktrees\0extensions.worktreeconfig\0");
-                if (key < 0 && strncmp(record, "include", 7)) return unsupported;
+                if (key < 0 && strncmp(record, "include", 7)) return UNSUPPORTED;
                 if (key) g.recheck = true;
             }
         } else if (kind == ALIAS) {
-            if (alias(record)) return unsupported;
+            if (alias(record)) return UNSUPPORTED;
         } else if (kind == RAW && !sides) {
             char *status = strrchr(record, ' ');
             if (n < 16 || !status || record[0] != ':' || record[2] != '0' || record[9] != '0')
-                return unsupported;
+                return UNSUPPORTED;
             sides = status[1] == 'C' || status[1] == 'R' ? 2 : 1;
         } else {
             char *path = record;
             if (kind == STATUS) {
-                if (n < 4 || path[2] != ' ') return unsupported;
+                if (n < 4 || path[2] != ' ') return UNSUPPORTED;
                 if (*path != ' ' && *path != '?' && (*path != 'M' || g.complex)) g.staged = true;
                 path += 3;
             }
-            const char *err = insert(path);
+            enum result err = insert(path);
             if (err) return err;
             if (sides) sides--;
         }
     }
-    return sides ? unavailable : NULL;
+    return sides ? UNAVAILABLE : KNOWN;
 }
 
-static const char *run(enum stream kind, const char *const *args) {
+static enum result run(enum stream kind, const char *const *args) {
     source_buf buf = {0};
     int status = source_run_git(NULL, args, &buf, NULL, NULL, 0);
-    const char *err = collect(&buf, kind);
+    enum result err = collect(&buf, kind);
     source_buf_free(&buf);
     if (!status || err || (kind == CHECK && status == 1)) return err;
-    if (status < 0 || status == 127 || status > 128) return unavailable;
-    return kind == ANCESTOR ? bad_base : unsupported;
+    if (status < 0 || status == 127 || status > 128) return UNAVAILABLE;
+    return kind == ANCESTOR ? BASE : UNSUPPORTED;
 }
 
 static int cmp(const void *a, const void *b) {
@@ -152,59 +151,60 @@ static int cmp(const void *a, const void *b) {
 }
 
 static void *scan_aliases(void *arg) {
-    (void)arg;
     static const char *const aliases[] = {"-c", "core.ignorecase=false", "ls-files", "-o", "-z", "--exclude-standard", NULL};
-    return (void *)run(ALIAS, aliases);
+    (void)arg;
+    g.aliases = run(ALIAS, aliases);
+    return NULL;
 }
 
-static const char *read_set(const char *base, source_buf *out) {
+static enum result read_set(source_buf *out) {
 #define DIFF "--raw", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-C", "--find-copies-harder"
     static const char *const status[] = {"status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all",
                                          "--ignored=no", "--ignore-submodules=none", NULL};
     static const char *const staged[] = {"diff-index", "--cached", DIFF, g.head, "--", NULL};
-    const char *tree[] = {"diff-tree", "-r", DIFF, base, g.head, "--", NULL};
-    const char *err = NULL;
+    static const char *const tree[] = {"diff-tree", "-r", DIFF, g.base, g.head, "--", NULL};
+    enum result err = KNOWN;
     if (g.raw) err = run(RAW, tree);
     else {
         for (size_t i = 0; !err && i < g.diff.count; i++)
-            err = insert((char *)g.diff.items[i].after.path);
+            err = insert(g.diff.items[i].after.path);
     }
     if (err) return err;
     pthread_t scan;
     bool fold = g.fold;
-    if (fold && pthread_create(&scan, NULL, scan_aliases, NULL)) return unavailable;
+    if (fold && pthread_create(&scan, NULL, scan_aliases, NULL)) return UNAVAILABLE;
     err = run(STATUS, status);
     if (!err && g.staged) err = run(RAW, staged);
     if (fold) {
-        void *result;
-        if (pthread_join(scan, &result)) return unavailable;
-        if (!err) err = result;
+        if (pthread_join(scan, NULL)) return UNAVAILABLE;
+        if (!err) err = g.aliases;
     }
     if (err) return err;
     qsort(g.name, g.count, sizeof(char *), cmp);
-    if (source_buf_appendf(out, "{\"state\":\"known\",\"base\":\"%s\",\"head\":\"%s\",\"paths\":[", base, g.head) ||
-        source_buf_reserve(out, g.bytes * 6 + 2)) return unavailable;
+    if (source_buf_appendf(out, "{\"state\":\"known\",\"base\":\"%s\",\"head\":\"%s\",\"paths\":[", g.base, g.head) ||
+        source_buf_reserve(out, g.bytes * 6 + 2)) return UNAVAILABLE;
     for (size_t i = 0; i < g.count; i++) {
         if (i) source_buf_append_ch(out, ',');
         source_json_append_escaped(out, g.name[i]);
-        if (out->len + 3 > MAX_JSON) return limit;
+        if (out->len + 3 > MAX_JSON) return LIMIT;
     }
     source_buf_append_str(out, "]}");
-    return NULL;
+    return KNOWN;
 }
 
-static const char *check_base(const char *base, const source_oid *head) {
+static enum result check_base(const char *base, const source_oid *head) {
     source_oid oid;
-    size_t n = strspn(base, "0123456789abcdef");
-    if (base[n] || source_oid_from_hex(base, n, g.alg, &oid))
-        return bad_base;
+    if (source_oid_from_hex(base, strlen(base), g.alg, &oid)) return BASE;
+    source_oid_to_hex(&oid, g.base);
+    if (strcmp(base, g.base)) return BASE;
     source_odb odb;
-    if (source_odb_open(&odb, g.repo.common_dir, g.alg)) return unsupported;
+    if (source_odb_open(&odb, g.repo.common_dir, g.alg)) return UNSUPPORTED;
     source_obj_type type;
     bool commit = !source_odb_read_header(&odb, &oid, &type) && type == SOURCE_OBJ_COMMIT;
-    const char *err = commit ? NULL : bad_base;
+    enum result err = commit ? KNOWN : BASE;
     if (commit && strcmp(base, g.head)) {
-        err = run(ANCESTOR, (const char *[]){"merge-base", "--is-ancestor", base, g.head, NULL});
+        static const char *const ancestor[] = {"merge-base", "--is-ancestor", g.base, g.head, NULL};
+        err = run(ANCESTOR, ancestor);
         source_oid from, to;
         g.raw = err || g.complex || source_refs_commit_tree(&odb, head, &to, NULL, NULL) ||
                 source_refs_commit_tree(&odb, &oid, &from, NULL, NULL) ||
@@ -232,20 +232,20 @@ static bool simple_config(void) {
     return ok;
 }
 
-static const char *config(int pass) {
+static bool config(int pass) {
     struct stat st;
-    if (!source_joined_stat(g.repo.common_dir, "config", &st, false) || !S_ISREG(st.st_mode)) return unsupported;
+    if (!source_joined_stat(g.repo.common_dir, "config", &st, false) || !S_ISREG(st.st_mode)) return false;
     if (pass) {
-        if (!source_stat_matches(&st, &g.config, false)) return unstable;
-        if (!g.recheck) return NULL;
+        if (!source_stat_matches(&st, &g.config, false)) return false;
+        if (!g.recheck) return true;
     } else g.config = st;
     g.alg = SOURCE_HASH_SHA1;
-    if (!pass && simple_config()) return NULL;
+    if (!pass && simple_config()) return true;
     g.complex = true;
     g.fold = true;
     static const char *const keys[] = {"config", "-z", "--get-regexp",
                "^(filter\\.|remote\\..*\\.promisor|extensions\\.|include(if)?\\.|core\\.(splitindex|worktree))", NULL};
-    return run(CHECK, keys);
+    return !run(CHECK, keys);
 }
 
 static bool tracked(void) {
@@ -260,21 +260,21 @@ static bool tracked(void) {
     return true;
 }
 
-static const char *snapshot(const char *root, const char *base, source_buf *out) {
+static enum result snapshot(const char *root, const char *base, source_buf *out) {
     struct stat start, link, index, st;
     if (stat(root, &start) || chdir(root) || lstat(".git", &link) || !S_ISREG(link.st_mode) ||
         source_repo_discover(NULL, &g.repo) || !getcwd(g.path, sizeof(g.path)) || strcmp(g.path, g.repo.top_level) ||
         !source_resolve_admin_wt_root(g.repo.git_dir, 7, g.path, sizeof(g.path)) || strcmp(g.path, g.repo.top_level) ||
         source_path_dirname(g.repo.git_dir, g.path, sizeof(g.path)) ||
-        source_path_join(g.parent, sizeof(g.parent), g.repo.common_dir, "worktrees") || strcmp(g.path, g.parent)) return "not_lane";
+        source_path_join(g.parent, sizeof(g.parent), g.repo.common_dir, "worktrees") || strcmp(g.path, g.parent)) return NOT_LANE;
     if (source_path_join(g.path, sizeof(g.path), g.repo.git_dir, "index") ||
-        lstat(g.path, &index) || !S_ISREG(index.st_mode)) return unavailable;
+        lstat(g.path, &index) || !S_ISREG(index.st_mode)) return UNAVAILABLE;
     source_oid first;
-    for (int pass = 0; pass <= 2; pass++) {
-        const char *err = config(pass);
+    enum result err = KNOWN;
+    for (int pass = 0;; pass++) {
         source_oid head;
-        if (err || source_refs_read_head(g.repo.git_dir, g.repo.common_dir, g.alg, &head, NULL, 0))
-            return pass ? unstable : unsupported;
+        if (!config(pass) || source_refs_read_head(g.repo.git_dir, g.repo.common_dir, g.alg, &head, NULL, 0))
+            return pass ? UNSTABLE : UNSUPPORTED;
         if (!pass) {
             first = head;
             source_oid_to_hex(&head, g.head);
@@ -283,18 +283,15 @@ static const char *snapshot(const char *root, const char *base, source_buf *out)
         }
         if (!source_oid_eq(&first, &head) || stat(g.repo.top_level, &st) || st.st_dev != start.st_dev ||
             st.st_ino != start.st_ino || lstat(".git", &st) || !source_stat_matches(&link, &st, false) ||
-            lstat(g.path, &st) || !source_stat_matches(&index, &st, false)) return unstable;
-        if (pass == 2) break;
+            lstat(g.path, &st) || !source_stat_matches(&index, &st, false)) return UNSTABLE;
+        if (err || pass == 2) return err;
         source_buf next = {0};
-        err = tracked() ? read_set(base, pass ? &next : out) : unsupported;
+        err = tracked() ? read_set(pass ? &next : out) : UNSUPPORTED;
         source_index_free(&g.index);
-        source_arena_free(&g.arena);
         g.bytes = g.count = 0;
-        if (pass && (err || strcmp(out->data, next.data))) err = unstable;
+        if (pass && (err || strcmp(out->data, next.data))) err = UNSTABLE;
         source_buf_free(&next);
-        if (err) return err;
     }
-    return NULL;
 }
 
 extern char **environ;
@@ -308,9 +305,10 @@ int source_cmd_lane(const char *root, const char *base) {
     environ = (char **)env;
     close(2);
     source_buf out = {0};
-    const char *err = open("/dev/null", O_RDWR) == 2 && dup2(2, 0) == 0 ? snapshot(root, base, &out) : unavailable;
+    enum result err = open("/dev/null", O_RDWR) == 2 && dup2(2, 0) == 0 ? snapshot(root, base, &out) : UNAVAILABLE;
     source_diff_free(&g.diff);
-    printf(err ? "{\"state\":\"unknown\",\"reason\":\"%s\"}\n" : "%s\n", err ? err : out.data);
+    static const char reasons[][12] = {"", "unsupported", "limit", "unstable", "unavailable", "base", "not_lane"};
+    printf(err ? "{\"state\":\"unknown\",\"reason\":\"%s\"}\n" : "%s\n", err ? reasons[err] : out.data);
     source_buf_free(&out);
     return err ? 2 : 0;
 }
