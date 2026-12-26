@@ -295,4 +295,40 @@ if [ "$1" = get ]; then echo username=test; echo password="$TEST_PASSWORD"; fi
     git(source, "commit", "--allow-empty", "-qm", "advance")
     native(repo)
     check(repo)
+    for fmt in ("sha1", "sha256"):
+        source = Path(tmp, "history-" + fmt)
+        git(tmp, "init", "-q", "-b", "main", "--object-format=" + fmt, source)
+        for n in range(4):
+            (source / "file").write_text(str(n))
+            git(source, "add", "file")
+            git(source, "commit", "-qm", str(n))
+        repo = Path(tmp, "shallow-" + fmt)
+        control = Path(tmp, "reference-" + fmt)
+        for tree in (repo, control):
+            git(tmp, "clone", "-q", "--depth=1", url, tree)
+        boundary = repo / ".git/shallow"
+        original = boundary.read_bytes()
+        fault = "truncate"
+        native(repo, "--depth=2", status=1)
+        fault = None
+        assert boundary.read_bytes() == original and not boundary.with_suffix(".lock").exists()
+        for flags in (("--depth=2",), (), ("--depth", "1"), ("--unshallow",)):
+            if not flags:
+                git(source, "commit", "--allow-empty", "-qm", "advance")
+                lock = repo / ".git/refs/remotes/origin/main.lock"
+                lock.touch()
+                before = boundary.read_bytes()
+                native(repo, "--depth=1", status=1)
+                assert boundary.read_bytes() == before and lock.exists()
+                lock.unlink()
+            git(control, "fetch", "-q", *flags)
+            subprocess.check_call([src, "-C", repo, "fetch", "-q", *flags], timeout=20,
+                                  env=dict(os.environ, PATH="", GIT_EXEC_PATH=""))
+            expected = control / ".git/shallow"
+            assert boundary.exists() == expected.exists()
+            if expected.exists():
+                assert boundary.read_bytes() == expected.read_bytes()
+            assert git(repo, "show-ref", "--head") == git(control, "show-ref", "--head")
+            assert git(repo, "rev-list", "--all") == git(control, "rev-list", "--all")
+            git(repo, "fsck", "--full", "--strict")
     server.shutdown()

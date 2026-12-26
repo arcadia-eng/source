@@ -46,8 +46,9 @@ class Upload(http.server.BaseHTTPRequestHandler):
 
 
 def native(url, dest, *args, status=0):
+    path = "" if any(a.startswith("--depth") for a in args) else str(guard)
     p = subprocess.run([src, "-C", root, "clone", "-q", *args, url, dest], timeout=20,
-                       env=dict(os.environ, PATH=str(guard), GIT_EXEC_PATH=str(guard)))
+                       env=dict(os.environ, PATH=path, GIT_EXEC_PATH=str(guard)))
     assert not denied.exists(), denied.read_text()
     assert p.returncode == status, (args, p.returncode)
     assert not list(root.glob(".src-clone-*"))
@@ -85,10 +86,17 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
         git(source, "tag", "-am", "first", "v1")
         script.write_text("second\n")
         git(source, "commit", "-qam", "second")
+        git(source, "switch", "-qc", "side", "HEAD^")
+        git(source, "commit", "--allow-empty", "-qm", "side")
+        git(source, "switch", "-q", "main")
+        git(source, "merge", "-qm", "merge", "side")
+        git(source, "tag", "-am", "tip", "v2")
         git(source, "pack-refs", "--all")
         url = f"{base}/{fmt}/ok"
         for i, flags in enumerate(((), ("--bare",), ("--no-checkout",), ("--branch", "topic/first"),
-                                   ("--single-branch", "-b", "topic/first"), ("--single-branch", "-b", "main"))):
+                                   ("--single-branch", "-b", "topic/first"), ("--single-branch", "-b", "main"),
+                                   ("--depth=1",), ("--depth", "2", "--no-checkout"),
+                                   ("--depth=2", "--bare"), ("--depth", "1", "--single-branch", "--branch", "topic/first"))):
             dest = root / f"copy-{fmt}-{i}"
             control = root / f"git-{fmt}-{i}"
             native(url, dest, *flags)
@@ -99,7 +107,12 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
             bare = "--bare" in flags
             metadata = dest if bare else dest / ".git"
             assert (metadata / "packed-refs").is_file()
-            if not flags:
+            boundary = metadata / "shallow"
+            expected = (control if bare else control / ".git") / "shallow"
+            assert boundary.exists() == expected.exists()
+            if expected.exists():
+                assert boundary.read_bytes() == expected.read_bytes()
+            if not flags or boundary.exists():
                 subprocess.check_call([src, "-C", dest, "fetch", "-q"], timeout=20,
                                       env=dict(os.environ, PATH="", GIT_EXEC_PATH=""))
             if not bare:
@@ -119,7 +132,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
         tag = root / f"tag-{fmt}"
         native(url, tag, "--single-branch", "-b", "release")
         assert git(tag, "rev-parse", "HEAD") == git(source, "rev-parse", "release^{}")
-        assert git(tag, "show-ref") == git(source, "show-ref", "--tags")
+        assert git(tag, "show-ref") == git(source, "show-ref", "--tags", "v1", "release")
         assert git(tag, "config", "remote.origin.fetch") == "+refs/tags/release:refs/tags/release"
         assert (tag / "dir/run").read_text() == "first\n"
     native(url, source, status=128)
@@ -144,10 +157,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
         assert not dest.exists()
     bundle = root / "source.bundle"
     git(root / "sha1", "bundle", "create", bundle, "--all")
-    for i, args in enumerate((("--depth=1", f"{base}/sha1/ok"), (f"{base}/sha1/v0",), (bundle,))):
+    for i, args in enumerate(((f"{base}/sha1/v0",), (bundle,))):
         dest = root / f"fallback-{i}"
         subprocess.check_call([src, "clone", "-q", *args, dest], timeout=20)
         git(dest, "fsck", "--full", "--strict")
         assert git(dest, "rev-parse", "HEAD") == git(root / "sha1", "rev-parse", "HEAD")
-        assert git(dest, "rev-parse", "--is-shallow-repository") == ("true" if i == 0 else "false")
+        assert git(dest, "rev-parse", "--is-shallow-repository") == "false"
     server.shutdown()
