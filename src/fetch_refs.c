@@ -13,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -151,16 +150,11 @@ static bool check_root(source_odb *odb, source_oid *tree, bool tip) {
     return ok;
 }
 
-static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue *q, bool publish) {
+static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue *q) {
     bool unchanged = u->has_old && source_oid_eq(&u->new_oid, &u->old_oid);
-    bool need_ancestor = publish && u->local_ref[0] && u->has_old && !u->force && !unchanged;
-    if (need_ancestor && q->count) {
-        memset(q->buckets, 0, 65536 * sizeof(*q->buckets));
-        q->count = 0;
-    }
     size_t pos = q->count;
     source_oid oid = u->new_oid;
-    source_obj_type want = SOURCE_OBJ_NONE;
+    source_obj_type want = u->is_tag ? SOURCE_OBJ_NONE : SOURCE_OBJ_COMMIT;
     unsigned tags = 0;
     bool tip = true;
     for (;;) {
@@ -169,10 +163,6 @@ static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue 
         source_obj_type type;
         if (!read_object(odb, &oid, want, &type, &raw, &len)) return SOURCE_ERR_FORMAT;
         const uint8_t *p = raw;
-        if (type != SOURCE_OBJ_COMMIT && (need_ancestor || !strncmp(u->local_ref, "refs/heads/", 11))) {
-            free(raw);
-            return need_ancestor ? SOURCE_ERR_EXISTS : SOURCE_ERR_FORMAT;
-        }
         if (type == SOURCE_OBJ_TAG) {
             bool ok = source_refs_take_oid(odb, &p, &len, "object ", &oid);
             for (want = SOURCE_OBJ_COMMIT; want <= SOURCE_OBJ_TAG; want++) {
@@ -196,7 +186,6 @@ static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue 
             if (!ok) break;
             if (unchanged || (u->has_old && source_oid_eq(&id, &u->old_oid))) {
                 ok = has_type(odb, &id, SOURCE_OBJ_COMMIT);
-                need_ancestor = false;
             } else ok = enqueue(q, &id);
         }
         size_t off = 0, n;
@@ -205,26 +194,22 @@ static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue 
              source_next_line(p, len, &off, &line, &n) && n > 10 && !memcmp(line, "committer ", 10);
         free(raw);
         if (!ok) return SOURCE_ERR_FORMAT;
-        if (pos == q->count) return need_ancestor ? SOURCE_ERR_EXISTS : SOURCE_OK;
+        if (pos == q->count) return SOURCE_OK;
         oid = q->items[pos++].oid;
         want = SOURCE_OBJ_COMMIT;
         tip = false;
     }
 }
 
-static int verify(source_odb *odb, const source_fetch_ref_update *updates, size_t count, bool publish) {
+int source_fetch_verify_connectivity(source_odb *odb, const source_fetch_ref_update *updates, size_t count) {
     commit_queue q = {.buckets = calloc(65536, sizeof(uint32_t))};
     if (!q.buckets) return SOURCE_ERR_NOMEM;
     int rc = SOURCE_OK;
     for (size_t i = 0; i < count && !rc; i++)
-        rc = walk(odb, &updates[i], &q, publish);
+        rc = walk(odb, &updates[i], &q);
     free(q.items);
     free(q.buckets);
     return rc;
-}
-
-int source_fetch_verify_connectivity(source_odb *odb, const source_fetch_ref_update *updates, size_t count) {
-    return verify(odb, updates, count, false);
 }
 
 static int log_message(const source_repo *repo, const char *remote, source_buf *msg) {
@@ -312,23 +297,14 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
                               const char *remote, const char *display_url,
                               const source_fetch_ref_update *updates, size_t count,
                               bool no_write_fetch_head, bool log_all_ref_updates,
-                              int head_lock_fd) {
+                              source_buf *result) {
     if (count == SIZE_MAX || strpbrk(remote, "\r\n\t") || (!no_write_fetch_head && strpbrk(display_url, "\r\n\t")))
         return SOURCE_ERR_FORMAT;
-    source_odb odb;
-    int rc = source_odb_open(&odb, repo->common_dir, alg);
-    if (rc) return rc;
-    rc = verify(&odb, updates, count, true);
-    source_odb_close(&odb);
-    if (rc) return rc;
+    int rc = SOURCE_OK;
     pending_ref *locks = calloc(count + 1, sizeof(*locks));
     if (!locks) return SOURCE_ERR_NOMEM;
-    source_buf head = {0}, msg = {0};
-    int fd = -1;
-    if (!no_write_fetch_head && head_lock_fd < 0) {
-        fd = open(repo->git_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0 || flock(fd, LOCK_EX)) rc = SOURCE_ERR_IO;
-    }
+    size_t start = result->len;
+    source_buf msg = {0};
     size_t staged = 0;
     for (size_t i = 0; i < count && !rc; i++) {
         const source_fetch_ref_update *u = &updates[i];
@@ -336,8 +312,8 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
         char hex[SOURCE_OID_MAX_HEXSZ + 2];
         source_oid_to_hex(&u->new_oid, hex);
         if (strpbrk(u->remote_ref, "\r\n\t")) rc = SOURCE_ERR_FORMAT;
-        else if (!no_write_fetch_head) rc = fetch_head(&head, u, hex, display_url);
-        if (rc || !*ref) continue;
+        else if (!no_write_fetch_head) rc = fetch_head(result, u, hex, display_url);
+        if (rc || !*ref || (u->has_old && source_oid_eq(&u->new_oid, &u->old_oid))) continue;
         if (strncmp(ref, "refs/", 5) || !source_refs_is_valid_branch_name(ref)) rc = SOURCE_ERR_FORMAT;
         else if (source_refs_has_df_conflict(repo->common_dir, ref)) rc = SOURCE_ERR_EXISTS;
         else {
@@ -350,7 +326,7 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
     }
     if (!rc && !no_write_fetch_head) {
         locks[staged].log_fd = -1;
-        rc = source_refs_stage(&locks[staged].lock, repo->git_dir, "FETCH_HEAD", head.data, head.len);
+        rc = source_refs_stage(&locks[staged].lock, repo->git_dir, "FETCH_HEAD", result->data + start, result->len - start);
         if (!rc) staged++;
     }
     for (size_t i = 0; i < staged && !rc; i++) {
@@ -368,8 +344,6 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
         }
         if (source_refs_finish(&ref->lock, !rc)) rc = SOURCE_ERR_IO;
     }
-    if (fd >= 0) close(fd);
-    source_buf_free(&head);
     source_buf_free(&msg);
     free(locks);
     return rc;

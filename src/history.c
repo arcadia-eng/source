@@ -455,28 +455,32 @@ static bool parse(history *h, query *r, char **args) {
         explicit_end |= !strcmp(args[i], "--");
     for (size_t i = 1; args[i]; i++) {
         const char *s = args[i];
-        if (!strcmp(s, "--")) {
-            if (args[i + 1])
-                return false;
-            break;
-        }
-        if (!strcmp(s, "--first-parent"))
-            r->first = true;
-        else if (!strcmp(s, "--reverse"))
-            r->reverse = true;
-        else if (!strcmp(s, "--not"))
-            negative = !negative;
-        else if (!log && !strcmp(s, "--count"))
+        static const char options[] = "--\0--first-parent\0--reverse\0--not\0--count\0-z\0"
+                                      "--oneline\0--format=raw\0--format=%H%x00%s%x00%an%x00%at\0";
+        int opt = *s == '-' ? source_word_index(s, options) : -1;
+        switch (opt) {
+        case 0:
+            if (args[i + 1]) return false;
+            continue;
+        case 1: r->first = true; continue;
+        case 2: r->reverse = true; continue;
+        case 3: negative = !negative; continue;
+        case 4:
+            if (log) return false;
             h->format = COUNT;
-        else if (log && !strcmp(s, "-z"))
+            continue;
+        case 5:
+            if (!log) return false;
             h->zero = true;
-        else if (log && h->format == IDS && !strcmp(s, "--oneline"))
-            h->format = ONELINE;
-        else if (log && h->format == IDS && !strcmp(s, "--format=raw"))
-            h->format = RAW;
-        else if (log && h->format == IDS && !strcmp(s, "--format=%H%x00%s%x00%an%x00%at"))
-            h->format = REVIEW;
-        else if (log && !strncmp(s, "--upstream=", 11)) {
+            continue;
+        case 6:
+        case 7:
+        case 8:
+            if (!log || h->format != IDS) return false;
+            h->format = opt == 6 ? ONELINE : opt == 7 ? RAW : REVIEW;
+            continue;
+        }
+        if (log && !strncmp(s, "--upstream=", 11)) {
             if (h->upstream || !(h->upstream = resolve(h, s + 11)))
                 return false;
         } else if (log && (!strncmp(s, "--max-age=", 10) || !strncmp(s, "--min-age=", 10))) {

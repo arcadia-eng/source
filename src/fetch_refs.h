@@ -10,7 +10,6 @@ typedef struct {
     source_oid new_oid;
     source_oid old_oid;
     bool has_old;
-    bool force;
     bool is_tag;
     bool not_for_merge;
 } source_fetch_ref_update;
@@ -22,5 +21,5 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
                               const char *remote, const char *display_url,
                               const source_fetch_ref_update *updates, size_t count,
                               bool no_write_fetch_head, bool log_all_ref_updates,
-                              int head_lock_fd);
+                              source_buf *result);
 #endif

@@ -26,7 +26,7 @@
 
 struct source_net_conn {
     source_net_url url;
-    source_buf auth, extra;
+    source_buf auth;
     int fd;
     pid_t child;
     void *tls;
@@ -34,10 +34,6 @@ struct source_net_conn {
     double until;
     bool reused;
 };
-
-static const char *default_port(source_net_scheme scheme) {
-    return scheme == SOURCE_NET_HTTP ? "80" : scheme == SOURCE_NET_HTTPS ? "443" : "";
-}
 
 static bool copy_part(char *out, size_t cap, const char *start, const char *end) {
     size_t n = (size_t)(end - start);
@@ -64,9 +60,9 @@ static bool unsafe(const char *s) {
 
 int source_net_parse_url(const char *url, source_net_url *u) {
     if (!url || !u || unsafe(url) || strpbrk(url, "?#")) return SOURCE_ERR_FORMAT;
-    *u = (source_net_url){0};
+    *u = (source_net_url){.url = url};
     const char *end = url + strlen(url);
-    if (!copy_part(u->base_url, sizeof u->base_url, url, end)) return SOURCE_ERR_FORMAT;
+    if (!*url || *url == '-' || (size_t)(end - url) >= SOURCE_PATH_MAX) return SOURCE_ERR_FORMAT;
     const char *p = strstr(url, "://");
     bool scp = !p && url[strcspn(url, ":/")] == ':';
     if (scp || !strncasecmp(url, "ssh://", 6)) u->scheme = SOURCE_NET_SSH;
@@ -75,10 +71,11 @@ int source_net_parse_url(const char *url, source_net_url *u) {
     else {
         if (p && strncasecmp(url, "file:///", 8)) return SOURCE_ERR_FORMAT;
         u->scheme = SOURCE_NET_LOCAL;
-        strcpy(u->path, p ? p + 3 : url);
+        u->path = p ? p + 3 : url;
         return SOURCE_OK;
     }
     p = scp ? url : p + 3;
+    u->authority = p;
     const char *path = strchr(p, scp ? ':' : '/');
     if (!path) path = end;
     const char *at = memchr(p, '@', (size_t)(path - p));
@@ -98,7 +95,7 @@ int source_net_parse_url(const char *url, source_net_url *u) {
         port = p + strcspn(p, ":/");
         if (!copy_part(u->host, sizeof u->host, p, port) || !safe_name(u->host)) return SOURCE_ERR_FORMAT;
     }
-    if (port == path) strcpy(u->port, default_port(u->scheme));
+    if (port == path) strcpy(u->port, u->scheme == SOURCE_NET_HTTP ? "80" : u->scheme == SOURCE_NET_HTTPS ? "443" : "");
     else {
         if (*port != ':' || !copy_part(u->port, sizeof u->port, port + 1, path) ||
             u->port[strspn(u->port, "0123456789")]) return SOURCE_ERR_FORMAT;
@@ -108,7 +105,7 @@ int source_net_parse_url(const char *url, source_net_url *u) {
     }
     path += scp;
     if (u->scheme == SOURCE_NET_SSH && !safe_path(path)) return SOURCE_ERR_FORMAT;
-    strcpy(u->path, path);
+    u->path = path;
     return SOURCE_OK;
 }
 
@@ -247,7 +244,6 @@ static struct tls_api *load_tls(void) {
     void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", flags);
 #else
     void *lib = dlopen("libssl.so.3", flags);
-    if (!lib) lib = dlopen("libssl.so.1.1", flags);
 #endif
     a = malloc(sizeof *a);
     if (a && lib) {
@@ -474,12 +470,7 @@ void source_net_close(source_net_conn *c) {
         while (waitpid(c->child, NULL, 0) < 0 && errno == EINTR) {}
     }
     source_buf_free(&c->auth);
-    source_buf_free(&c->extra);
     free(c);
-}
-
-int source_net_stream_fd(const source_net_conn *c) {
-    return c->fd;
 }
 
 static int send_all(source_net_conn *c, const void *buf, size_t len) {
@@ -502,61 +493,29 @@ ssize_t source_net_stream_read(source_net_conn *c, void *buf, size_t cap, int ti
     return transfer(c, READ_DATA, buf, cap);
 }
 
-static bool invalid_header(const char *s) {
-    return s && strpbrk(s, "\r\n");
-}
-
-int source_net_set_auth(source_net_conn *c, const char *header) {
-    source_buf_reset(&c->auth);
-    if (invalid_header(header)) return SOURCE_ERR_FORMAT;
-    if (!header || !*header) return SOURCE_OK;
-    return source_buf_appendf(&c->auth, "%s%s\r\n", source_str_prefix_ci(header, "Authorization:") ? "" : "Authorization: ", header);
-}
-
-int source_net_set_extra_headers(source_net_conn *c, const char *const *headers, size_t count) {
-    source_buf_reset(&c->extra);
-    for (size_t i = 0; i < count; ++i) {
-        const char *h = headers[i];
-        if (!h || invalid_header(h) || !strchr(h, ':') || *h == ' ' || *h == '\t' ||
-            source_str_prefix_ci(h, "Host:") || source_str_prefix_ci(h, "Content-Length:") ||
-            source_str_prefix_ci(h, "Transfer-Encoding:")) return SOURCE_ERR_FORMAT;
-        if (source_buf_appendf(&c->extra, "%s\r\n", h)) return SOURCE_ERR_NOMEM;
-    }
-    return SOURCE_OK;
-}
-
 typedef int (*sink_fn)(void *, const uint8_t *, size_t);
 
-struct request {
-    const char *type, *protocol;
-    const uint8_t *body;
-    size_t len;
-    sink_fn sink;
-    void *ctx;
-};
-
-static int send_request(source_net_conn *c, const source_net_url *u, const struct request *r, bool trusted) {
+static int send_request(source_net_conn *c, const source_buf *request) {
+    const source_net_url *u = &c->url;
     source_buf b = {0};
-    bool ipv6 = strchr(u->host, ':') != NULL;
-    bool port = strcmp(u->port, default_port(u->scheme)) != 0;
     int rc = SOURCE_ERR_NOMEM;
-    if (!source_buf_appendf(&b, "%s %s HTTP/1.1\r\nHost: %s%s%s%s%s\r\nUser-Agent: git/source\r\n"
-                            "Accept: */*\r\nConnection: keep-alive\r\n%s%s",
-                            r->type ? "POST" : "GET", u->path, ipv6 ? "[" : "", u->host, ipv6 ? "]" : "",
-                            port ? ":" : "", port ? u->port : "", trusted && c->auth.len ? c->auth.data : "",
-                            trusted && c->extra.len ? c->extra.data : "") &&
-        (!r->protocol || !*r->protocol || !source_buf_appendf(&b, "Git-Protocol: %s\r\n", r->protocol)) &&
-        (!r->type || !source_buf_appendf(&b, "Content-Type: %s\r\nContent-Length: %zu\r\n", r->type, r->len)) &&
+    if (!source_buf_appendf(&b, "%s %.*s/%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: git/source\r\n"
+                            "Git-Protocol: version=2\r\nConnection: keep-alive\r\n%s",
+                            request ? "POST" : "GET", (int)source_path_trim_len(u->path), u->path,
+                            request ? "git-upload-pack" : "info/refs?service=git-upload-pack",
+                            (int)(u->path - u->authority), u->authority,
+                            c->auth.len ? c->auth.data : "") &&
+        (!request || !source_buf_appendf(&b, "Content-Type: application/x-git-upload-pack-request\r\nContent-Length: %zu\r\n", request->len)) &&
         !source_buf_append_str(&b, "\r\n")) {
         rc = send_all(c, b.data, b.len);
-        if (!rc) rc = send_all(c, r->body, r->len);
+        if (!rc && request) rc = send_all(c, request->data, request->len);
     }
     source_buf_free(&b);
     return rc;
 }
 
 struct response {
-    char data[16384], location[SOURCE_PATH_MAX];
+    char data[16384];
     size_t pos, end;
     uint64_t length;
     bool close, chunked, sized, started;
@@ -616,7 +575,7 @@ static int read_headers(source_net_conn *c, struct response *b) {
             value += strspn(value, " \t");
             source_trim_ws_end(value);
             if (status < 200) continue;
-            switch (source_word_index_ci(s, "Content-Length\0Transfer-Encoding\0Connection\0Location\0")) {
+            switch (source_word_index_ci(s, "Content-Length\0Transfer-Encoding\0Connection\0")) {
             case 0:
                 if (b->sized || !number(value, 10, &b->length)) return -1;
                 b->sized = true;
@@ -627,10 +586,6 @@ static int read_headers(source_net_conn *c, struct response *b) {
                 break;
             case 2:
                 if (!strcasecmp(value, "close")) b->close = true;
-                break;
-            case 3:
-                if (strlen(value) >= sizeof b->location) return -1;
-                strcpy(b->location, value);
                 break;
             }
         }
@@ -672,85 +627,61 @@ static int read_body(source_net_conn *c, struct response *b, sink_fn sink, void 
     }
 }
 
-static int redirect(source_net_url *u, char *location) {
-    location[strcspn(location, "#")] = 0;
-    if (!*location || unsafe(location)) return -1;
-    if (!strncmp(location, "//", 2) || location[strcspn(location, ":/?")] == ':') {
-        char url[SOURCE_PATH_MAX];
-        const char *scheme = *location == '/' ? (u->scheme == SOURCE_NET_HTTP ? "http:" : "https:") : "";
-        if (snprintf(url, sizeof url, "%s%s", scheme, location) >= (int)sizeof url) return -1;
-        char *query = strchr(url, '?');
-        if (query) *query = 0;
-        if (source_net_parse_url(url, u) || u->scheme > SOURCE_NET_HTTPS) return -1;
-        if (!*u->path) strcpy(u->path, "/");
-        if (!query) return 0;
-        *query = '?';
-        strcat(u->path, query);
-    } else {
-        u->path[strcspn(u->path, "?")] = 0;
-        if (*location == '/') *u->path = 0;
-        else if (*location != '?') strrchr(u->path, '/')[1] = 0;
-        if (strlen(u->path) + strlen(location) >= sizeof u->path) return -1;
-        strcat(u->path, location);
+static bool authenticate(source_net_conn *c) {
+    const char *args[] = {"credential", "fill", NULL};
+    char query[SOURCE_PATH_MAX + 8];
+    snprintf(query, sizeof(query), "url=%s\n\n", c->url.url);
+    source_buf credentials = {0};
+    bool ok = false;
+    if (!source_run_git(NULL, args, &credentials, NULL, query, strlen(query)) && credentials.len) {
+        char *user = NULL, *pass = NULL, *save;
+        for (char *p = strtok_r(credentials.data, "\n", &save); p; p = strtok_r(NULL, "\n", &save)) {
+            if (!strncmp(p, "username=", 9)) user = p + 9;
+            if (!strncmp(p, "password=", 9)) pass = p + 9;
+        }
+        if (user && pass) {
+            static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            source_buf login = {0};
+            if (!source_buf_appendf(&login, "%s:%s", user, pass) && !source_buf_append_str(&c->auth, "Authorization: Basic ") &&
+                !source_buf_reserve(&c->auth, 4 * ((login.len + 2) / 3) + 2)) {
+                unsigned char *p = (unsigned char *)login.data;
+                size_t len = login.len;
+                char *q = c->auth.data + c->auth.len;
+                for (size_t i = 0; i < len; i += 3) {
+                    unsigned a = p[i], b = p[i + 1], d = i + 2 < len ? p[i + 2] : 0;
+                    *q++ = alphabet[a >> 2];
+                    *q++ = alphabet[((a & 3) << 4) | (b >> 4)];
+                    *q++ = i + 1 < len ? alphabet[((b & 15) << 2) | (d >> 6)] : '=';
+                    *q++ = i + 2 < len ? alphabet[d & 63] : '=';
+                }
+                strcpy(q, "\r\n");
+                ok = true;
+            }
+            source_buf_free(&login);
+        }
     }
-    return 0;
+    source_buf_free(&credentials);
+    return ok;
 }
 
-static bool same_origin(const source_net_url *a, const source_net_url *b) {
-    return a->scheme == b->scheme && !strcasecmp(a->host, b->host) && !strcmp(a->port, b->port);
-}
-
-static int http(source_net_conn *c, const char *suffix, const struct request *r, int *status, int ms) {
-    *status = 0;
-    source_net_url u = c->url;
-    if (u.scheme > SOURCE_NET_HTTPS || invalid_header(r->type) || invalid_header(r->protocol) ||
-        unsafe(suffix) || strchr(suffix, '#') || source_path_join(u.path, sizeof u.path, c->url.path, suffix))
-        return SOURCE_ERR_FORMAT;
-    c->until = deadline(ms);
-    bool trusted = true;
-    int rc = SOURCE_ERR_IO;
-    for (int hops = 0;;) {
-        if (c->fd < 0 && open_http(c, &u)) break;
+int source_net_http(source_net_conn *c, const source_buf *request, sink_fn consume, void *context, int timeout_ms) {
+    c->until = deadline(timeout_ms);
+    for (;;) {
+        if (c->fd < 0 && open_http(c, &c->url)) return SOURCE_ERR_IO;
         struct response b = {0};
-        int sent = send_request(c, &u, r, trusted);
-        int code = sent ? -1 : read_headers(c, &b);
+        int code = send_request(c, request) ? -1 : read_headers(c, &b);
         if (code < 0) {
-            if (!c->reused || b.started || (errno != EPIPE && errno != ECONNRESET)) break;
+            if (!c->reused || b.started || (errno != EPIPE && errno != ECONNRESET)) return SOURCE_ERR_IO;
             disconnect(c);
             continue;
         }
-        c->reused = true;
-        bool follow = *b.location && (code == 307 || code == 308 || (!r->type && (code == 301 || code == 302)));
-        if (!follow) {
-            *status = code;
-            rc = code == 204 || code == 304 ? SOURCE_OK : read_body(c, &b, r->sink, r->ctx);
-            if (!rc && trusted && !b.close && b.end == b.pos) return SOURCE_OK;
-            break;
+        if (code == 401 && !c->auth.len) {
+            disconnect(c);
+            if (authenticate(c)) continue;
         }
-        if (++hops > 5 || redirect(&u, b.location)) break;
-        trusted = trusted && same_origin(&u, &c->url);
-        if (!trusted || b.close || (!b.chunked && !b.sized)) disconnect(c);
-        else if (read_body(c, &b, NULL, NULL) || b.end != b.pos) break;
+        if (code != 200 || read_body(c, &b, consume, context)) return SOURCE_ERR_IO;
+        c->reused = true;
+        if (b.close || b.end != b.pos) disconnect(c);
+        return SOURCE_OK;
     }
-    disconnect(c);
-    return rc;
-}
-
-static int append(void *ctx, const uint8_t *buf, size_t len) {
-    return source_buf_append(ctx, buf, len);
-}
-
-int source_net_http_get(source_net_conn *c, const char *suffix, const char *protocol,
-                        int *status, source_buf *body, int ms) {
-    source_buf_reset(body);
-    struct request r = {.protocol = protocol, .sink = append, .ctx = body};
-    return http(c, suffix, &r, status, ms);
-}
-
-int source_net_http_post_stream(source_net_conn *c, const char *suffix, const char *type,
-                                const char *protocol, const uint8_t *body, size_t len, int *status,
-                                sink_fn sink, void *ctx, int ms) {
-    if (!type || (len && !body)) return SOURCE_ERR_FORMAT;
-    struct request r = {type, protocol, body, len, sink, ctx};
-    return http(c, suffix, &r, status, ms);
 }
