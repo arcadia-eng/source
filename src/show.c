@@ -9,6 +9,7 @@
 #include "util.h"
 #include "worktree.h"
 #include <errno.h>
+#include <fnmatch.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,14 +22,14 @@ enum { CURRENT = 16, LOCAL = CURRENT | 1, REMOTE = CURRENT | 2, ALL = LOCAL | RE
 typedef struct {
     int mode;
     unsigned flags;
-    const char *filter;
-    source_buf out;
+    char **filters;
+    source_buf out, paths;
     char name[SOURCE_PATH_MAX];
     source_repo repo;
     source_odb db;
 } reader;
 
-enum { RECURSE = 1, DIRS = 2, TREES = 4, NAMES = 8, ZERO = 16 };
+enum { RECURSE = 1, DIRS = 2, TREES = 4, ZERO = 8, NAMES = 16 };
 
 static const char kinds[][7] = {"", "commit", "tree", "blob", "tag"};
 
@@ -39,21 +40,73 @@ static SOURCE_COLD bool plain(const unsigned char *name) {
     return !*p;
 }
 
-static void print_quoted(const unsigned char *name) {
-    putchar('"');
+static SOURCE_COLD bool quoted(source_buf *out, const unsigned char *name, size_t len) {
+    if (source_buf_reserve(out, 4 * len + 3))
+        return false;
+    char *p = out->data + out->len;
+    *p++ = '"';
     for (; *name; name++) {
         unsigned c = *name;
-        if (c - 7 < 7)
-            printf("\\%c", "abtnvfr"[c - 7]);
-        else if (c - 32 >= 95)
-            printf("\\%03o", c);
-        else {
-            if (c == '"' || c == '\\')
-                putchar('\\');
-            putchar((int)c);
+        if (c - 7 < 7 || c == '"' || c == '\\') {
+            *p++ = '\\';
+            *p++ = c < 32 ? "abtnvfr"[c - 7] : (char)c;
+        } else if (c - 32 >= 95) {
+            *p++ = '\\';
+            *p++ = (char)('0' + (c >> 6));
+            *p++ = (char)('0' + ((c >> 3) & 7));
+            *p++ = (char)('0' + (c & 7));
+        } else
+            *p++ = (char)c;
+    }
+    *p++ = '"';
+    *p++ = '\n';
+    *p = 0;
+    out->len = (size_t)(p - out->data);
+    return true;
+}
+
+static SOURCE_COLD bool add_path(source_buf *paths, const char *path) {
+    if (strchr(":/", *path) || source_buf_reserve(paths, strlen(path) + 1))
+        return false;
+    char *start = paths->data + paths->len, *out = start;
+    while (*path) {
+        size_t n = strcspn(path, "/");
+        if (n == 2 && !memcmp(path, "..", 2)) {
+            if (out == start)
+                return false;
+            for (out--; out > start && out[-1] != '/'; out--)
+                ;
+        } else if (n && !(n == 1 && *path == '.')) {
+            memcpy(out, path, n);
+            out += n;
+            if (path[n])
+                *out++ = '/';
+        }
+        path += n + (path[n] != 0);
+    }
+    *out++ = 0;
+    paths->len = (size_t)(out - paths->data);
+    return true;
+}
+
+static SOURCE_COLD bool selected(reader *r, unsigned mode, bool *descend) {
+    bool match = false;
+    for (const char *path = r->paths.data; path < r->paths.data + r->paths.len; path += strlen(path) + 1) {
+        size_t i = 0;
+        while (path[i] && path[i] == r->name[i])
+            i++;
+        if (!path[i] && (!r->name[i] || r->name[i] == '/' || !i || path[i - 1] == '/'))
+            match = true;
+        if (!r->name[i] && path[i] == '/') {
+            if (mode == 0160000 && !path[i + 1])
+                return true;
+            if (mode == 040000) {
+                *descend = true;
+                return true;
+            }
         }
     }
-    puts("\"");
+    return match;
 }
 
 static SOURCE_COLD bool tree(reader *r, const uint8_t *p, size_t len, source_oid *oid, const char **path, size_t base) {
@@ -72,46 +125,40 @@ static SOURCE_COLD bool tree(reader *r, const uint8_t *p, size_t len, source_oid
         memcpy(oid->bytes, ++p, oid->len);
         p += oid->len;
         bool dir = mode == 040000;
-        const char *rest = NULL;
         if (path) {
             if (strncmp(*path, (const char *)name, n) || ((*path)[n] && (!dir || (*path)[n] != '/')))
                 continue;
-            if ((*path)[n])
-                rest = *path + n + 1;
-            if (!r) {
-                *path = rest ? rest : *path + n;
-                return true;
-            }
+            *path += n + ((*path)[n] != 0);
+            return true;
         }
         if (r->mode >= SHOW) {
             printf("%s%s\n", name, dir ? "/" : "");
             continue;
         }
         unsigned flags = r->flags;
-        bool descend = dir && (rest || (flags & RECURSE));
+        bool descend = dir && (flags & RECURSE);
         if (base + n >= sizeof(r->name))
             return false;
         memcpy(r->name + base, name, n + 1);
+        if (r->paths.len && !selected(r, mode, &descend))
+            continue;
         bool show_trees = (flags & (TREES | RECURSE | DIRS)) >= (RECURSE | DIRS);
-        if (dir ? (!descend || show_trees) : !(flags & DIRS)) {
+        if (dir ? (!descend || show_trees) : mode == 0160000 || !(flags & DIRS)) {
             if (!(flags & NAMES)) {
                 char hex[SOURCE_OID_MAX_HEXSZ + 1];
                 source_oid_to_hex(oid, hex);
                 if (source_buf_appendf(&r->out, "%06o %s %s\t", mode, dir ? "tree" : mode == 0160000 ? "commit" : "blob", hex))
                     return false;
             }
-            if (!(flags & ZERO)) {
-                if (!plain((const unsigned char *)r->name)) {
-                    if (r->mode != PRETTY)
-                        return false;
-                    source_flush_buf_stdout(&r->out);
-                    print_quoted(name);
-                    continue;
-                }
-                r->name[base + n] = '\n';
+            if (!(flags & ZERO) && !plain((const unsigned char *)r->name)) {
+                if (!quoted(&r->out, (const unsigned char *)r->name, base + n))
+                    return false;
+            } else {
+                if (!(flags & ZERO))
+                    r->name[base + n] = '\n';
+                if (source_buf_append(&r->out, r->name, base + n + 1))
+                    return false;
             }
-            if (source_buf_append(&r->out, r->name, base + n + 1))
-                return false;
         }
         if (descend) {
             source_obj_type type;
@@ -120,7 +167,7 @@ static SOURCE_COLD bool tree(reader *r, const uint8_t *p, size_t len, source_oid
             r->name[base + n] = '/';
             if (source_odb_read(&r->db, oid, &type, &child, &size))
                 return false;
-            bool ok = type == SOURCE_OBJ_TREE && tree(r, child, size, oid, rest && *rest ? &rest : NULL, base + n + 1);
+            bool ok = type == SOURCE_OBJ_TREE && tree(r, child, size, oid, NULL, base + n + 1);
             free(child);
             if (!ok)
                 return false;
@@ -286,7 +333,12 @@ static SOURCE_COLD int object(reader *r, const char *rev) {
         if (type == SOURCE_OBJ_TREE) {
             if (mode >= SHOW)
                 printf("tree %s\n\n", rev);
-            if (!tree(r, data, len, &oid, r->filter ? &r->filter : NULL, 0))
+            for (char **arg = r->filters; arg && *arg; arg++)
+                if (!add_path(&r->paths, *arg)) {
+                    free(data);
+                    return -1;
+                }
+            if (!tree(r, data, len, &oid, NULL, 0))
                 rc = mode == LIST ? -1 : 128;
         } else if (mode == PRETTY || type == SOURCE_OBJ_BLOB) {
             fwrite(data, 1, len, stdout);
@@ -322,27 +374,51 @@ missing:
     return 128;
 }
 
-static int options(reader *r, char **args, const char **rev) {
-    if (**args == 'b' || **args == 't') {
-        bool tag = **args == 't';
-        if (!args[1])
-            return tag ? TAG : LOCAL;
-        int i = source_word_index(args[1], "-r\0--remotes\0-a\0--all\0--show-current\0-l\0--list\0");
-        return args[2] || i < 0 || (i >= 5) != tag ? -1 : (int[]){REMOTE, REMOTE, ALL, ALL, CURRENT, TAG, TAG}[i];
-    }
-    if (**args == 'l') {
-        while (*++args && **args == '-') {
-            int bit = source_word_index(*args, "-r\0-d\0-t\0--name-only\0-z\0");
-            if (bit < 0)
+static SOURCE_COLD int options(reader *r, char **args, const char **rev) {
+    if (**args == 'b' || **args == 't' || **args == 'l') {
+        int mode = LIST;
+        if (**args == 'l') {
+            const char *bits = "rdtz";
+            while (*++args && **args == '-') {
+                if (!strcmp(*args, "--name-only")) {
+                    r->flags |= NAMES;
+                    continue;
+                }
+                const char *p = *args + 1;
+                do {
+                    const char *bit = strchr(bits, *p);
+                    if (!bit || !*p)
+                        return -1;
+                    r->flags |= 1u << (bit - bits);
+                } while (*++p);
+            }
+            if (!(*rev = *args++))
                 return -1;
-            r->flags |= 1u << bit;
+        } else {
+            bool list = false;
+            mode = **args == 'b' ? LOCAL : TAG;
+            while (*++args && **args == '-' && strcmp(*args, "--")) {
+                int i = source_word_index(*args, "-l\0--list\0-r\0--remotes\0-a\0--all\0--show-current\0");
+                if (i < 0 || (mode == TAG && i >= 2))
+                    return -1;
+                if (i < 2)
+                    list = true;
+                else if (i == 6)
+                    return args[1] || list || mode != LOCAL ? -1 : CURRENT;
+                else
+                    mode = i < 4 ? REMOTE : ALL;
+            }
+            if (*args && !list)
+                return -1;
         }
-        if (!(*rev = *args))
-            return -1;
-        r->filter = args[1];
-        if (r->filter && (args[2] || strchr("-:", *r->filter) || !source_path_is_safe(r->filter, source_path_trim_len(r->filter))))
-            return -1;
-        return LIST;
+        if (*args && !strcmp(*args, "--"))
+            args++;
+        else
+            for (char **p = args; *p; p++)
+                if (**p == '-')
+                    return -1;
+        r->filters = args;
+        return mode;
     }
     if (**args == 'c') {
         if (!args[1])
@@ -413,7 +489,16 @@ static SOURCE_COLD bool scan(source_buf *refs, const char *common, const char *d
     return ok;
 }
 
-static int list_refs(reader *r) {
+static SOURCE_COLD bool matches(char **patterns, const char *name) {
+    if (!*patterns)
+        return true;
+    for (; *patterns; patterns++)
+        if (!fnmatch(*patterns, name, 0))
+            return true;
+    return false;
+}
+
+static SOURCE_COLD int list_refs(reader *r) {
     int mode = r->mode;
     const char *common = r->repo.common_dir;
     char head[SOURCE_PATH_MAX];
@@ -472,16 +557,17 @@ collected:
                 items[i + 1] = items[i];
             continue;
         }
-        if (ok) {
+        bool peer = name[5] == 'r';
+        const char *short_name = name + (mode == TAG ? 10 : peer ? 13 : 11);
+        if (ok && matches(r->filters, short_name)) {
             if (mode == TAG) {
-                puts(name + 10);
+                puts(short_name);
             } else {
-                bool peer = name[5] == 'r';
-                char mark = !peer && !strcmp(name + 11, head) ? '*' :
+                char mark = !peer && !strcmp(short_name, head) ? '*' :
                             source_lines_contain(checked.data, checked.len, name, strlen(name)) ? '+' : ' ';
                 const char *target = loose && source_read_symref_joined(common, name, r->name, sizeof(r->name)) ?
                     source_strip_key_prefix(r->name, peer ? prefixes[1] : prefixes[0]) : NULL;
-                printf("%c %s%s%s\n", mark, name + (peer ? mode == ALL ? 5 : 13 : 11), target ? " -> " : "", target ? target : "");
+                printf("%c %s%s%s\n", mark, peer && mode == ALL ? name + 5 : short_name, target ? " -> " : "", target ? target : "");
             }
         }
         if (loose)
@@ -497,8 +583,8 @@ SOURCE_COLD __attribute__((noinline)) int source_show_main(char **args) {
     const char *rev = NULL;
     reader r;
     r.flags = 0;
-    r.filter = NULL;
-    r.out = (source_buf){0};
+    r.filters = NULL;
+    r.out = r.paths = (source_buf){0};
     r.mode = options(&r, args, &rev);
     source_repo *repo = &r.repo;
     source_config cfg;
@@ -527,6 +613,7 @@ SOURCE_COLD __attribute__((noinline)) int source_show_main(char **args) {
         if (ferror(stdin))
             rc = 128;
     }
+    source_buf_free(&r.paths);
     source_odb_close(&r.db);
     if (rc)
         r.out.len = 0;
