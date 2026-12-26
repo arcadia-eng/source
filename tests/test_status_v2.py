@@ -74,6 +74,22 @@ def exercise(repo, algorithm):
     for option in ('-uno', '-unormal', '-uall', '-u'):
         check(option)
     check('-z', '--branch', '-uall')
+    pairs = [('core.hooksPath', '/dev/null'), ('core.fsmonitor', 'false'), ('maintenance.auto', 'false'),
+             ('gc.auto', '0'), ('core.quotepath', 'false'), ('core.lockfilePid', 'true')]
+    plain = env.copy()
+    env['GIT_CONFIG_COUNT'] = str(len(pairs))
+    for i, (key, value) in enumerate(pairs):
+        env[f'GIT_CONFIG_KEY_{i}'] = key
+        env[f'GIT_CONFIG_VALUE_{i}'] = value
+    review = ('-z', '--no-renames', '--untracked-files=all', '--')
+    (repo / 'untracked-other').touch()
+    (repo / 'untracked' / '雪').touch()
+    for paths in ((), ('modified',), ('untracked',), ('untracked/雪',), ('plain space',)):
+        check(*review, *paths, version='--porcelain')
+    check(*review, ':(glob)*', version='--porcelain', fallback=True)
+    for mode in ('no', 'normal', 'all'):
+        check('-z', '--untracked-files=' + mode, version='--porcelain=v1')
+    env = plain
     env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='core.quotepath', GIT_CONFIG_VALUE_0='false')
     check('-uall')
     del env['GIT_CONFIG_COUNT'], env['GIT_CONFIG_KEY_0'], env['GIT_CONFIG_VALUE_0']
@@ -100,17 +116,36 @@ def exercise(repo, algorithm):
     git('reset', '--hard', '-q')
     for args in (('--ignored',), ('--show-stash',), ('--', 'modified'), ('--no-ahead-behind',)):
         check(*args, fallback=True)
+
+    def tracking():
+        check('-b')
+        check('-b', '-z')
+
     git('branch', 'base')
     git('branch', '--set-upstream-to=base')
+    tracking()
+    git('remote', 'add', 'origin', '.')
+    upstream = 'refs/remotes/origin/main'
+    git('update-ref', upstream, 'base')
+    git('branch', '--set-upstream-to=origin/main')
+    tracking()
     (repo / 'modified').write_text('local')
     git('commit', '-qam', 'local')
-    check('-b', fallback=True)
+    tracking()
     check()
     git('switch', '-q', 'base')
     (repo / 'modified').write_text('other')
     git('commit', '-qam', 'other')
     git('switch', '-q', 'topic/a.b')
-    check('--branch', '-z', fallback=True)
+    git('update-ref', upstream, 'base')
+    tracking()
+    remote = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'remote').decode().strip()
+    git('update-ref', upstream, remote)
+    tracking()
+    git('update-ref', '-d', upstream)
+    tracking()
+    git('update-ref', upstream, 'base')
+    tracking()
     try:
         git('merge', 'base')
     except subprocess.CalledProcessError as error:
