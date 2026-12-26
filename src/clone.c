@@ -6,6 +6,8 @@
 
 #include "clone.h"
 #include "cow.h"
+#include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -17,6 +19,42 @@ static int compare_refs(const void *a, const void *b) {
     return strcmp(x->remote_ref, y->remote_ref);
 }
 
+typedef struct {
+    source_odb *odb;
+    int root;
+    source_index_entry *entries;
+    size_t count;
+    atomic_size_t next;
+    atomic_bool failed;
+} checkout_queue;
+
+static void *checkout_worker(void *arg) {
+    checkout_queue *q = arg;
+    while (!atomic_load(&q->failed)) {
+        size_t i = atomic_fetch_add(&q->next, 1);
+        if (i >= q->count) break;
+        source_index_entry *e = &q->entries[i];
+        source_target_entry t = {.mode = e->mode, .oid = e->oid};
+        int rc = e->mode == 0160000 ? mkdirat(q->root, e->path, 0777) :
+                 write_odb_entry_at(q->odb, q->root, e->path, &t, S_ISLNK(e->mode));
+        if (rc) atomic_store(&q->failed, true);
+        else if (t.has_stat) source_index_entry_set_stat(e, &t.out_stat);
+    }
+    return NULL;
+}
+
+static int checkout_files(source_odb *odb, int fd, source_index_entry *entries, size_t count) {
+    enum { MAX_WORKERS = 10, FILES_PER_WORKER = 16 };
+    checkout_queue q = {.odb = odb, .root = fd, .entries = entries, .count = count};
+    pthread_t workers[MAX_WORKERS - 1];
+    int n = 0, cpus = source_cpu_count();
+    while (n + 1 < MAX_WORKERS && n + 1 < cpus && (size_t)(n + 1) * FILES_PER_WORKER < count &&
+           !pthread_create(&workers[n], NULL, checkout_worker, &q)) n++;
+    checkout_worker(&q);
+    while (n) pthread_join(workers[--n], NULL);
+    return atomic_load(&q.failed) ? -1 : 0;
+}
+
 static int checkout(source_odb *odb, const source_oid *tip, const char *root, const char *dir) {
     source_oid tree;
     if (source_refs_commit_tree(odb, tip, &tree, NULL, NULL)) return -1;
@@ -24,21 +62,27 @@ static int checkout(source_odb *odb, const source_oid *tip, const char *root, co
     int rc = source_tree_diff(odb, NULL, &tree, &(source_index){0}, &diff);
     char path[SOURCE_PATH_MAX];
     source_index_entry *entries = calloc(diff.count + 1, sizeof *entries);
-    if (!entries) rc = -1;
+    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (!entries || fd < 0) rc = -1;
+    const char *prev = "";
     for (size_t i = 0; !rc && i < diff.count; i++) {
         entries[i] = diff.items[i].after;
-        const char *name = entries[i].path, *slash = strrchr(name, '/');
-        if (slash && (!i || strncmp(entries[i - 1].path, name, (size_t)(slash - name) + 1)))
-            rc = source_path_join(path, sizeof path, root, name) || source_mkdir_parent(path);
+        const char *name = entries[i].path;
+        size_t j = 0;
+        while (name[j] && name[j] == prev[j]) j++;
+        prev = name;
+        for (; name[j]; j++) {
+            if (name[j] != '/') continue;
+            memcpy(path, name, j);
+            path[j] = 0;
+            if (mkdirat(fd, path, 0777) && errno != EEXIST) {
+                rc = -1;
+                break;
+            }
+        }
     }
-    for (size_t i = 0; !rc && i < diff.count; i++) {
-        source_index_entry *e = &entries[i];
-        source_target_entry t = {.mode = e->mode, .oid = e->oid};
-        if (source_path_join(path, sizeof path, root, e->path)) rc = -1;
-        else if (e->mode == 0160000) rc = mkdir(path, 0777);
-        else if (write_odb_entry_at(odb, AT_FDCWD, path, &t, S_ISLNK(e->mode))) rc = -1;
-        else if (t.has_stat) source_index_entry_set_stat(e, &t.out_stat);
-    }
+    if (!rc) rc = checkout_files(odb, fd, entries, diff.count);
+    if (fd >= 0) close(fd);
     if (!rc) rc = source_path_join(path, sizeof path, dir, "index") ||
                   source_index_write(path, 2, odb->hash_alg, entries, diff.count, true);
     free(entries);
@@ -54,10 +98,13 @@ static int save(source_buf *b, const char *dir, const char *name) {
 }
 
 static int setup(source_clone *c, source_buf *b, const char *dir, const char *url) {
+    char probe[SOURCE_PATH_MAX];
+    bool ignore_case = !c->bare && !source_path_join(probe, sizeof probe, dir, "OBJECTS") && !access(probe, F_OK);
     bool sha256 = c->odb->hash_alg == SOURCE_HASH_SHA256;
     const char *pattern = c->single ? c->branch : "*";
-    if (source_buf_appendf(b, "[core]\n\trepositoryformatversion = %d\n\tfilemode = true\n\tbare = %s\n%s"
+    if (source_buf_appendf(b, "[core]\n\trepositoryformatversion = %d\n\tfilemode = true\n\tbare = %s\n%s%s"
                            "[remote \"origin\"]\n\turl = %s\n", sha256, c->bare ? "true" : "false",
+                           ignore_case ? "\tignorecase = true\n" : "",
                            sha256 ? "[extensions]\n\tobjectformat = sha256\n" : "", url)) return -1;
     if (!c->bare && source_buf_appendf(b, "\tfetch = +" HEADS "%s:" ORIGIN "%s\n[branch \"%s\"]\n"
                                        "\tremote = origin\n\tmerge = " HEADS "%s\n", pattern, pattern, c->branch, c->branch)) return -1;
