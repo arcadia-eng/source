@@ -75,17 +75,21 @@ SYNC_OBJS := src/graph.o src/history.o src/log.o src/sync.o src/switch.o src/sta
 NET_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
 NET_OBJS := src/net_main.o src/net.o src/pack_index.o src/fetch_refs.o src/clone.o src/push.o src/lane.o src/refs_list.o
 
+EDIT_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
+EDIT_OBJS := src/edit_main.o
+
 TARGET := bin/src
 SYNC_TARGET := bin/src-sync
 NET_TARGET := bin/src-net
-BINARIES := $(TARGET) $(SYNC_TARGET) $(NET_TARGET)
+EDIT_TARGET := bin/src-edit
+BINARIES := $(TARGET) $(SYNC_TARGET) $(NET_TARGET) $(EDIT_TARGET)
 UNIT_BIN := tests/test_unit
 
 OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
 GC_LDFLAGS :=
 ifeq ($(OPT_FLAGS),-O2)
-  $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(BINARIES): OBJ_OPT_FLAGS = $(if $(filter $(HOT_TARGETS),$@),-Os,$(COLD_OPT_FLAGS))
+  $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(EDIT_OBJS) $(BINARIES): OBJ_OPT_FLAGS = $(if $(filter $(HOT_TARGETS),$@),-Os,$(COLD_OPT_FLAGS))
   GC_CFLAGS := $(REL_GC_CFLAGS)
   GC_LDFLAGS := $(REL_GC_LDFLAGS)
 endif
@@ -104,7 +108,8 @@ src/status.o src/sync.o: CFLAGS += -Dsource_fetch_main=source_switch_main
 
 $(SYNC_TARGET): $(SYNC_OBJS) $(SYNC_CORE_OBJS) | bin
 $(NET_TARGET): $(NET_OBJS) $(NET_CORE_OBJS) | bin
-$(TARGET): $(OBJS) | $(SYNC_TARGET) $(NET_TARGET) bin
+$(EDIT_TARGET): $(EDIT_OBJS) $(EDIT_CORE_OBJS) | bin
+$(TARGET): $(OBJS) | $(SYNC_TARGET) $(NET_TARGET) $(EDIT_TARGET) bin
 
 $(BINARIES):
 	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(if $(GC_LDFLAGS),$(HELPER_LDFLAGS)) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -144,6 +149,9 @@ size: $(TARGET)
 	@for bin in $(BINARIES); do \
 	  bytes=$$(wc -c < $$bin); echo "$$bin: $$bytes bytes"; \
 	  test "$$bytes" -lt "$(SIZE_LIMIT)" || exit 1; done
+ifeq ($(UNAME_S),Darwin)
+	@CC="$(CC)" python3 -B -c 'import os, re, subprocess, sys; ver = subprocess.check_output([os.environ["CC"], "--version"], text=True); m = re.search(r"Apple clang version (\d+)", ver); major = int(m.group(1)) if m else 0; outs = [(b, subprocess.check_output(["size", "-m", b], text=True), "arm64" in subprocess.check_output(["file", b], text=True)) for b in sys.argv[1:]]; [sys.exit(f"{b}: nonzero __DATA,__data") for b, out, _ in outs if re.search(r"Section __data:\s*[1-9]", out)]; [sys.exit(f"{b}: arm64 __text {t} > 109100") for b, out, arm in outs if arm and major >= 21 for t in [int(re.search(r"Section __text:\s*(\d+)", out).group(1))] if t > 109100]; [sys.exit(f"{b}: arm64 __DATA_CONST {dc} > 15600") for b, out, arm in outs if arm and major >= 21 for dc in [sum(int(x) for x in re.findall(r"Section (?:__const|__cstring|__got):\s*(\d+)", out))] if dc > 15600]' $(BINARIES)
+endif
 
 install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
@@ -159,7 +167,7 @@ install: $(TARGET)
 	ln -sf src.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-src.fish"
 
 uninstall:
-	rm -f "$(DESTDIR)$(PREFIX)/bin/src-sync" "$(DESTDIR)$(PREFIX)/bin/src-net"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/src-sync" "$(DESTDIR)$(PREFIX)/bin/src-net" "$(DESTDIR)$(PREFIX)/bin/src-edit"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/src" "$(DESTDIR)$(PREFIX)/bin/git-src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/src" "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_src"
@@ -179,5 +187,5 @@ dist:
 	printf 'Created dist/%s and dist/SHA256SUMS\n' "$$archive"
 
 clean:
-	rm -f $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(BINARIES) $(UNIT_BIN)
+	rm -f $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(EDIT_OBJS) $(BINARIES) $(UNIT_BIN)
 	rm -rf bin/*.dSYM src/*.dSYM tests/test_unit.dSYM dist/
