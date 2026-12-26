@@ -95,6 +95,7 @@ int source_word_index_ci(const char *s, const char *words);
 int source_parse_git_bool(const char *v, bool allow_unit_suffix);
 bool source_resolve_tilde_path(const char *raw_path, const char *base_dir, bool require_home, char *out, size_t out_sz);
 bool source_env_any(const char *names);
+bool source_git_wrapper_active(void);
 bool source_repo_env(void);
 const char *source_getenv_nonempty(const char *name);
 int source_str_index(const char *s, const char *const *list, size_t n, bool icase);

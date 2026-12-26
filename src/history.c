@@ -1090,7 +1090,7 @@ static SOURCE_COLD int command(history *h, char **args) {
     }
     if (source_env_any("GIT_NO_REPLACE_OBJECTS\0GIT_OBJECT_DIRECTORY\0GIT_GRAFT_FILE\0GIT_SHALLOW_FILE\0"
                        "GIT_CONFIG_PARAMETERS\0GIT_REPLACE_REF_BASE\0GIT_PAGER_IN_USE\0") ||
-        source_repo_env() || !source_safe_config_keys(true) || source_repo_discover(NULL, &h->repo))
+        source_repo_env() || !source_safe_config_keys(false) || source_repo_discover(NULL, &h->repo))
         return -1;
     const char *common = h->repo.common_dir;
     if (!missing_file(common, "reftable") ||

@@ -1214,6 +1214,11 @@ SOURCE_COLD bool source_env_any(const char *names) {
     return false;
 }
 
+bool source_git_wrapper_active(void) {
+    const char *active = getenv("SOURCE_GIT_WRAPPER_ACTIVE");
+    return active && !strcmp(active, "1");
+}
+
 bool source_repo_env(void) {
     return source_env_any("GIT_DIR\0GIT_COMMON_DIR\0GIT_WORK_TREE\0");
 }

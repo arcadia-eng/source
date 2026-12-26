@@ -17,7 +17,7 @@ find_git() {
             seen_self=yes
         elif [ -f "$candidate" ] && [ -x "$candidate" ] && ! command -p cmp -s "$candidate" "$0"; then
             if [ "$seen_self" = yes ]; then
-                printf '%s\n' "$candidate"
+                real_git=$candidate
                 return
             fi
             if [ -z "$first" ]; then
@@ -26,22 +26,96 @@ find_git() {
         fi
     done
     if [ "$seen_self" = no ] && [ -n "$first" ]; then
-        printf '%s\n' "$first"
+        real_git=$first
         return
     fi
     return 1
 }
 
-real_git=$(find_git) || {
+route() {
+    leading=$#
+    while :; do
+        case ${1-} in
+            -C) [ "$#" -ge 2 ] || return 1; shift 2 ;;
+            -C?*) shift ;;
+            *) break ;;
+        esac
+    done
+    leading=$((leading - $#))
+    cmd=${1-}
+    eligible=yes
+    case $cmd in
+        worktree) [ "${2-}" = add ] || return 1 ;;
+        add|clone|fetch|push|switch|status|commit|clean|update-ref) eligible=no ;;
+        ls-remote|for-each-ref|diff|diff-tree|ls-files|rev-list|log|merge-base|rev-parse|\
+        symbolic-ref|show-ref|check-ref-format|reset|restore|rm|mv|check-ignore|\
+        config|hash-object|write-tree|commit-tree|read-tree|diff-index|cat-file|show|branch|tag|ls-tree) ;;
+        *) return 1 ;;
+    esac
+    shift
+    operands=0
+    options=yes
+    for arg do
+        case $arg in
+            -h|--help|--json|--json=*) return 1 ;;
+        esac
+        case $options:$arg in
+            value:*) options=yes ;;
+            yes:--) options=no ;;
+            yes:-*)
+                case $cmd:$arg in
+                    worktree:--require-cow|worktree:--include|worktree:--no-include|\
+                    worktree:--verify|worktree:--verify=*|worktree:--index-version|worktree:--index-version=*|\
+                    commit:--tree-only|commit:--from|commit:--put|commit:--mode|commit:--rm|commit:--ref|\
+                    log:--upstream=*) return 1 ;;
+                    commit:-F) return 1 ;;
+                    commit:-m|update-ref:-m|clone:-b|clone:--branch|clone:-o|clone:--origin) options=value ;;
+                    status:-s|status:--short|status:--porcelain|status:--porcelain=*|\
+                    add:-A|add:--all|add:-u|add:--update|add:--pathspec-from-file=*|\
+                    add:-i|add:--interactive|add:-p|add:--patch|\
+                    clean:--dry-run|clean:--force|clean:-[dfnqxX]*[fn]*|clean:-f*|clean:-n*|\
+                    update-ref:--stdin|update-ref:-d|push:--all|push:--tags|\
+                    commit:-qm*|commit:-q|commit:--quiet|clone:-q|clone:--quiet|\
+                    fetch:-q|fetch:--quiet|switch:-q|switch:--quiet) eligible=yes ;;
+                esac ;;
+            *) operands=$((operands + 1)) ;;
+        esac
+    done
+    case $cmd in
+        add) [ "$operands" -gt 0 ] || [ "$eligible" = yes ] ;;
+        push|update-ref) [ "$operands" -ge 2 ] || [ "$eligible" = yes ] ;;
+        *) [ "$eligible" = yes ] ;;
+    esac
+}
+
+if [ "${SOURCE_GIT_WRAPPER_ACTIVE-}" != 1 ] && route "$@" && command -v src >/dev/null 2>&1; then
+    export SOURCE_GIT_WRAPPER_ACTIVE=1
+    case $cmd in
+        add|worktree)
+            case $leading:$1 in
+                0:*|1:*|2:-C)
+                    dir=${1#-C}
+                    if [ "$1" = -C ]; then dir=$2; fi
+                    shift "$((leading + 1))"
+                    if [ "$cmd" = add ]; then set -- stage "$@"; fi
+                    if [ "$leading" -gt 0 ]; then set -- -C "$dir" "$@"; fi ;;
+                *)
+                    for arg do
+                        shift
+                        if [ "$leading" -ne 0 ]; then
+                            set -- "$@" "$arg"
+                        elif [ "$cmd" = add ]; then
+                            set -- "$@" stage
+                        fi
+                        leading=$((leading - 1))
+                    done ;;
+            esac ;;
+    esac
+    exec src "$@"
+fi
+
+find_git || {
     printf '%s\n' 'Arcadia Source wrapper: no other git executable on PATH' >&2
     exit 127
 }
-
-if [ "${1-}" = worktree ] && [ "${2-}" = add ] &&
-    [ "${SOURCE_GIT_WRAPPER_ACTIVE-}" != 1 ] && command -v src >/dev/null 2>&1; then
-    shift 2
-    SOURCE_GIT_WRAPPER_ACTIVE=1
-    export SOURCE_GIT_WRAPPER_ACTIVE
-    exec src add "$@"
-fi
 exec "$real_git" "$@"

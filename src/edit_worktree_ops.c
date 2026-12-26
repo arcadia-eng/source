@@ -162,6 +162,10 @@ static bool matches_disk(operation *op, const source_index_entry *e, int fd, con
     return source_oid_eq(&oid, &e->oid);
 }
 
+static int refuse_plan(operation *op, const char *reason, int code) {
+    return source_git_wrapper_active() ? -1 : source_error(op->json, reason, code);
+}
+
 static int prepare_rm(operation *op, source_odb *odb, source_oid tree) {
     source_index *idx = &op->index;
     bool pristine = idx->has_root_tree && source_oid_eq(&tree, &idx->root_tree_oid);
@@ -173,7 +177,7 @@ static int prepare_rm(operation *op, source_odb *odb, source_oid tree) {
             operand *a = op->args + j;
             if (!under(e->path, a->path)) continue;
             if (strcmp(e->path, a->path)) {
-                if (!op->recursive) return source_error(op->json, "not removing a directory without -r", 128);
+                if (!op->recursive) return refuse_plan(op, "not removing a directory without -r", 128);
             } else if (a->directory) continue;
             a->matched = remove = true;
         }
@@ -200,14 +204,14 @@ static int prepare_rm(operation *op, source_odb *odb, source_oid tree) {
             if ((op->cached && !head && !matches_disk(op, e, fd, name, &st)) ||
                 (!op->cached && (!head || !matches_disk(op, e, fd, name, &st)))) {
                 release(fd);
-                return source_error(op->json, "file has staged or local changes; use -f to remove it", 1);
+                return refuse_plan(op, "file has staged or local changes; use -f to remove it", 1);
             }
         }
         release(fd);
         if (!append(op, (change){.path = e->path, .display_only = op->cached || !file})) return -1;
     }
     for (size_t i = 0; i < op->nargs; i++)
-        if (!op->args[i].matched && !op->ignore_unmatch) return source_error(op->json, "pathspec did not match any files", 128);
+        if (!op->args[i].matched && !op->ignore_unmatch) return refuse_plan(op, "pathspec did not match any files", 128);
     idx->count = keep;
     return 0;
 }
@@ -293,7 +297,7 @@ static int plan_mv(operation *op) {
     operand dst = op->args[op->nargs - 1];
     struct stat st;
     bool into = !*dst.path || (inspect(dst.path, &st) == 1 && S_ISDIR(st.st_mode));
-    if (!into && (op->nargs > 2 || dst.directory)) return source_error(op->json, "destination is not a directory", 128);
+    if (!into && (op->nargs > 2 || dst.directory)) return refuse_plan(op, "destination is not a directory", 128);
     for (size_t i = 0; i + 1 < op->nargs; i++) {
         operand src = op->args[i];
         const char *to = dst.path;
@@ -309,7 +313,7 @@ static int plan_mv(operation *op) {
         }
         int rc = plan_move(op, src, to);
         if (rc < 0) return -1;
-        if (rc && !op->skip) return source_error(op->json, "invalid source or destination already exists", 128);
+        if (rc && !op->skip) return refuse_plan(op, "invalid source or destination already exists", 128);
     }
     for (size_t i = 0; i < op->count; i++) {
         change *c = op->changes + i;

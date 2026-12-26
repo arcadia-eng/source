@@ -21,7 +21,7 @@ function __src_needs_action
 end
 
 for name in src git-src
-    complete -c $name -n __src_subcommand -f -a 'add list remove prune lock unlock move repair doctor include dedupe gc attic clone fetch push status diff switch rev-list log merge-base lane help version'
+    complete -c $name -n __src_subcommand -f -a 'add list remove prune lock unlock move repair doctor include dedupe gc attic clone fetch push ls-remote for-each-ref status diff diff-tree ls-files switch rev-list log merge-base rev-parse symbolic-ref show-ref check-ref-format cat-file show branch tag ls-tree stage commit update-ref reset restore rm mv clean batch check-ignore config hash-object write-tree commit-tree read-tree diff-index lane help version'
     complete -c $name -n __src_subcommand -s C -x -a '(__fish_complete_directories)'
     complete -c $name -n __src_subcommand -s h -l help
     complete -c $name -n __src_subcommand -s V -l version
@@ -100,16 +100,22 @@ for name in src git-src
     complete -c $name -n '__src_subcommand push' -l atomic
     complete -c $name -n '__src_subcommand push' -s f -l force
     complete -c $name -n '__src_subcommand push' -l force-with-lease
-    complete -c $name -n '__src_subcommand status' -s s
-    complete -c $name -n '__src_subcommand status' -l short
-    complete -c $name -n '__src_subcommand status' -l porcelain
-    complete -c $name -n '__src_subcommand status' -s u
-    complete -c $name -n '__src_subcommand status' -o uno
-    complete -c $name -n '__src_subcommand status' -o unormal
-    complete -c $name -n '__src_subcommand status' -o uall
-    complete -c $name -n '__src_subcommand status' -l json
-    complete -c $name -n '__src_subcommand diff' -l stat
-    complete -c $name -n '__src_subcommand diff' -l name-only
+    complete -c $name -n '__src_subcommand ls-remote' -s q -l quiet -s h -l heads -s t -l tags -l refs -l symref -l exit-code
+    complete -c $name -n '__src_subcommand for-each-ref' -l format -l count -x
+    complete -c $name -n '__src_subcommand for-each-ref' -l sort -x -a 'refname -refname'
+    complete -c $name -n '__src_subcommand status' -s s -l short -s b -l branch -s u -o uno -o unormal -o uall -l json
+    complete -c $name -n '__src_subcommand status' -l porcelain -a 'v1 v2'
+    complete -c $name -n '__src_subcommand status' -l untracked-files -a 'no normal all'
+    complete -c $name -n '__src_subcommand status diff diff-tree diff-index' -l no-renames
+    complete -c $name -n '__src_subcommand status diff diff-tree diff-index ls-files' -s z
+    complete -c $name -n '__src_subcommand diff diff-tree diff-index' -l name-only -l name-status -l quiet
+    complete -c $name -n '__src_subcommand diff diff-tree' -l stat -l numstat -s p -l patch -l no-ext-diff -l no-textconv -l no-color -l relative
+    complete -c $name -n '__src_subcommand diff diff-tree' -l color -x -a never
+    complete -c $name -n '__src_subcommand diff diff-tree' -l ignore-submodules -x -a dirty
+    complete -c $name -n '__src_subcommand diff diff-tree' -l diff-filter -x
+    complete -c $name -n '__src_subcommand diff' -l cached -l staged
+    complete -c $name -n '__src_subcommand diff-tree' -s r -s t -s u -l raw -l no-commit-id -l root -l exit-code
+    complete -c $name -n '__src_subcommand ls-files' -s c -l cached -s s -l stage -l full-name -l error-unmatch
     complete -c $name -n '__src_subcommand switch' -s q
     complete -c $name -n '__src_subcommand switch' -l quiet
     complete -c $name -n '__src_subcommand switch' -l json
@@ -137,6 +143,42 @@ for name in src git-src
     complete -c $name -n '__src_subcommand log' -l min-age -x
     complete -c $name -n '__src_subcommand log' -l upstream -x
     complete -c $name -n '__src_subcommand merge-base' -l is-ancestor
+    complete -c $name -n '__src_subcommand rev-parse' -l verify -s q -l quiet -l short -l end-of-options -l show-toplevel -l git-dir -l git-common-dir -l is-inside-work-tree -l is-bare-repository -l abbrev-ref -l symbolic-full-name
+    complete -c $name -n '__src_subcommand symbolic-ref' -s q -l quiet -l short
+    complete -c $name -n '__src_subcommand show-ref' -l verify -s q -l quiet
+    complete -c $name -n '__src_subcommand check-ref-format' -l branch -l allow-onelevel -l normalize
+    complete -c $name -n '__src_subcommand cat-file' -s t -s s -s e -s p -l batch -l batch-check
+    complete -c $name -n '__src_subcommand show' -s s -l no-patch
+    complete -c $name -n '__src_subcommand branch' -l show-current
+    complete -c $name -n '__src_subcommand ls-tree' -s r -s d -s t -l name-only
+    complete -c $name -n '__src_subcommand stage commit update-ref reset restore rm mv clean check-ignore config' -l json
+    complete -c $name -n '__src_subcommand stage' -s A -l all -s u -l update -l pathspec-file-nul
+    complete -c $name -n '__src_subcommand stage' -l pathspec-from-file -x -a '-'
+    complete -c $name -n '__src_subcommand stage rm mv clean' -s f -l force
+    complete -c $name -n '__src_subcommand commit reset rm clean check-ignore' -s q -l quiet
+    complete -c $name -n '__src_subcommand commit' -l amend -l allow-empty -l allow-empty-message -l no-verify -l tree-only
+    complete -c $name -n '__src_subcommand commit' -l author -l date -l from -l ref -l put -l mode -l rm -x
+    complete -c $name -n '__src_subcommand commit commit-tree' -s F -r
+    complete -c $name -n '__src_subcommand commit commit-tree update-ref' -s m -x
+    complete -c $name -n '__src_subcommand update-ref' -s d -l no-deref -l create-reflog
+    complete -c $name -n '__src_subcommand update-ref check-ignore hash-object' -l stdin
+    complete -c $name -n '__src_subcommand update-ref check-ignore config' -s z
+    complete -c $name -n '__src_subcommand reset' -l soft -l mixed -l hard
+    complete -c $name -n '__src_subcommand restore' -s S -l staged -s W -l worktree
+    complete -c $name -n '__src_subcommand restore' -s s -l source -x
+    complete -c $name -n '__src_subcommand rm mv clean' -s n -l dry-run
+    complete -c $name -n '__src_subcommand rm' -s r -l cached -l ignore-unmatch
+    complete -c $name -n '__src_subcommand mv' -s k -s v -l verbose
+    complete -c $name -n '__src_subcommand clean' -s d -s x -s X
+    complete -c $name -n '__src_subcommand check-ignore' -s v -l verbose -s n -l non-matching -l no-index
+    complete -c $name -n '__src_subcommand config' -l local -l global -l system -l get -l get-all -l bool -l path -s l -l list
+    complete -c $name -n '__src_subcommand hash-object' -s w -l literally -l no-filters
+    complete -c $name -n '__src_subcommand hash-object' -s t -x -a 'blob tree commit tag'
+    complete -c $name -n '__src_subcommand write-tree' -l missing-ok
+    complete -c $name -n '__src_subcommand write-tree' -l prefix -x
+    complete -c $name -n '__src_subcommand commit-tree' -s p -x
+    complete -c $name -n '__src_subcommand read-tree' -l empty
+    complete -c $name -n '__src_subcommand diff-index' -l cached -l raw
     complete -c $name -n '__src_needs_action lane' -f -a 'snapshot'
     complete -c $name -n '__src_subcommand lane' -l base -x
     complete -c $name -n '__src_subcommand lane' -l json
