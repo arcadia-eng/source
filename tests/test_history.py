@@ -142,6 +142,11 @@ def refuse():
     cfg = Path(".git/config")
     orig_cfg = cfg.read_text()
     try:
+        cfg.write_text(orig_cfg + '\n[extensions]\n\tworktreeConfig = true\n')
+        worktree = Path(".git/config.worktree")
+        worktree.write_text("[core]\n\tabbrev = 12\n")
+        native("log", "-1", "--oneline", "HEAD")
+        worktree.unlink()
         cfg.write_text(orig_cfg + '\n[core "sub"]\n\tabbrev = 12\n[alias]\n\tl = "a\\nb"\n')
         native("log", "-1", "--oneline", "HEAD")
         cfg.write_text(orig_cfg + '\n[core]\n\tabbrev = =12\n')

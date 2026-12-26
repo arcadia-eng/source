@@ -45,6 +45,7 @@ typedef struct commit_text {
     uint64_t date;
 } commit_text;
 
+size_t source_oid_lower_bound(const source_oid *id, const uint8_t *fan, const uint8_t *list);
 bool source_graph_open(history *h);
 void source_graph_close(history *h);
 commit *source_graph_commit(history *h, const source_oid *oid);
