@@ -21,7 +21,7 @@ struct graph_layer {
 static const uint32_t none = 0x70000000u;
 static const uint32_t last = 0x80000000u;
 
-static bool layer_read(history *h, graph_layer *g, const source_oid *id) {
+static SOURCE_COLD bool layer_read(history *h, graph_layer *g, const source_oid *id) {
     size_t width = source_oid_rawsz(h->odb.hash_alg);
     const uint8_t *p = g->map;
     size_t depth = h->depth - 1;
@@ -68,7 +68,7 @@ static bool layer_read(history *h, graph_layer *g, const source_oid *id) {
            size[DATA] == g->count * (width + 16);
 }
 
-static int add_layer(history *h, const char *name, const source_oid *id) {
+static SOURCE_COLD int add_layer(history *h, const char *name, const source_oid *id) {
     char path[SOURCE_PATH_MAX];
     if (source_path_join(path, sizeof(path), h->odb.objects_dir, name))
         return SOURCE_ERR_FORMAT;
@@ -89,7 +89,7 @@ static int add_layer(history *h, const char *name, const source_oid *id) {
     return layer_read(h, g, id) ? 0 : SOURCE_ERR_FORMAT;
 }
 
-bool source_graph_open(history *h) {
+SOURCE_COLD bool source_graph_open(history *h) {
     int rc = add_layer(h, "info/commit-graph", NULL);
     if (rc != SOURCE_ERR_NOTFOUND)
         return !rc;
@@ -111,7 +111,7 @@ bool source_graph_open(history *h) {
     return ok;
 }
 
-void source_graph_close(history *h) {
+SOURCE_COLD void source_graph_close(history *h) {
     for (size_t i = 0; i < h->depth; i++) {
         munmap(h->layers[i].map, h->layers[i].len);
         free(h->layers[i].nodes);
@@ -285,24 +285,18 @@ static bool indexed_parents(history *h, commit *c, positions *v) {
     return false;
 }
 
+bool source_history_number(const char *s, char delimiter, uint64_t *n);
+int source_history_prefix(const char **s, const char *words);
+
 static bool identity(commit_text *t, const char *p, const char *end, bool author) {
     const char *lt = memchr(p, '<', (size_t)(end - p));
     const char *gt = lt ? memchr(lt, '>', (size_t)(end - lt)) : NULL;
-    if (!gt || end - gt < 4 || gt[1] != ' ' || gt[2] < '0' || gt[2] > '9')
-        return false;
-    const char *ts = gt + 2, *q = ts;
-    uint64_t date = 0;
-    while (q < end && *q >= '0' && *q <= '9') {
-        uint64_t d = (uint64_t)(*q++ - '0');
-        if (date > (UINT64_MAX - 1 - d) / 10)
-            return false;
-        date = date * 10 + d;
-    }
-    if (q >= end || *q != ' ')
+    uint64_t date;
+    if (!gt || end - gt < 4 || gt[1] != ' ' || !source_history_number(gt + 2, ' ', &date))
         return false;
     if (author) {
         t->author = p;
-        t->timestamp = ts;
+        t->timestamp = gt + 2;
     } else {
         t->date = date;
     }
@@ -321,20 +315,25 @@ static bool parse_text(history *h, commit *c, commit_text *t) {
         const char *p = (const char *)line;
         if (!len)
             return t->author && committer;
-        if (len >= 7 && !memcmp(p, "parent ", 7) && !c->loaded) {
-            source_oid id;
-            if (source_oid_from_hex(p + 7, len - 7, h->odb.hash_alg, &id) ||
-                !parent(h, c, source_graph_commit(h, &id)))
-                return false;
-        } else if (len >= 7 && !memcmp(p, "author ", 7)) {
-            if (!identity(t, p + 7, p + len, true))
-                return false;
-        } else if (len >= 10 && !memcmp(p, "committer ", 10)) {
-            if (!identity(t, p + 10, p + len, false))
-                return false;
-            committer = true;
-        } else if (len >= 9 && !memcmp(p, "encoding ", 9)) {
-            return false;
+        if (t->body == t->len) return false;
+        const char *end = p + len;
+        enum { PARENT, AUTHOR, COMMITTER, ENCODING };
+        int field = source_history_prefix(&p, "parent \0author \0committer \0encoding \0");
+        switch (field) {
+        case PARENT:
+            if (!c->loaded) {
+                source_oid id;
+                if (source_oid_from_hex(p, (size_t)(end - p), h->odb.hash_alg, &id) ||
+                    !parent(h, c, source_graph_commit(h, &id)))
+                    return false;
+            }
+            break;
+        case AUTHOR:
+        case COMMITTER:
+            if (!identity(t, p, end, field == AUTHOR)) return false;
+            committer |= field == COMMITTER;
+            break;
+        case ENCODING: return false;
         }
     }
     return false;

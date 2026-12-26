@@ -39,12 +39,13 @@ static bool next_index(source_odb *odb, size_t *i, oid_index *index) {
     return true;
 }
 
-int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width);
+int source_history_prefix(const char **s, const char *words);
+SOURCE_COLD int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width);
 bool source_history_pretty(history *h, commit **rows, size_t count, const char *format, bool separator);
-int source_history_expand(source_odb *odb, const char *name, source_oid *oid);
+SOURCE_COLD int source_history_expand(source_odb *odb, const char *name, size_t n, source_oid *oid);
 
-int source_history_expand(source_odb *odb, const char *name, source_oid *oid) {
-    size_t n = strlen(name), full = source_oid_hexsz(odb->hash_alg);
+SOURCE_COLD int source_history_expand(source_odb *odb, const char *name, size_t n, source_oid *oid) {
+    size_t full = source_oid_hexsz(odb->hash_alg);
     if (n < 4 || n >= full)
         return SOURCE_ERR_NOTFOUND;
     char hex[SOURCE_OID_MAX_HEXSZ + 1];
@@ -224,7 +225,7 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
     return ok;
 }
 
-int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width) {
+SOURCE_COLD int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width) {
     if (width >= (size_t)id->len * 2)
         return 0;
     short_name name;
@@ -308,36 +309,43 @@ static bool render(history *h, commit *c, commit_text *t, short_name *name, cons
     }
     while (*format) {
         const char *p = format;
-        size_t n = strcspn(p, "%");
+        size_t n = strcspn(format, "%");
         format += n;
         if (!n) {
-            char key = *++format;
             format++;
+            enum { SHORT_ID, SUBJECT, FULL_ID, BODY, PARENTS, AUTHOR, COMMITTER, ESCAPE };
+            int key = source_history_prefix(&format, "h\0s\0H\0B\0P\0a\0c\0%\0n\0x00\0x09\0");
             switch (key) {
-            case 's':
+            case -1: return false;
+            case SHORT_ID:
+            case FULL_ID:
+                if (key == SHORT_ID && name) {
+                    p = name->hex;
+                    n = name->width;
+                } else {
+                    source_oid_to_hex(&c->oid, hex);
+                    p = hex;
+                    n = full;
+                }
+                break;
+            case SUBJECT:
                 if (!message(out, t, false)) return false;
                 continue;
-            case 'P':
+            case BODY:
+                p = (const char *)t->data + t->body;
+                n = t->len - t->body;
+                break;
+            case PARENTS:
                 for (size_t i = 0; i < c->count; i++) {
                     source_oid_to_hex(&c->parents[i]->oid, hex);
                     if ((i && source_buf_append_ch(out, ' ')) || source_buf_append(out, hex, full))
                         return false;
                 }
                 continue;
-            case 'h':
-            case 'H':
-                source_oid_to_hex(&c->oid, hex);
-                p = hex;
-                n = key == 'h' && name ? name->width : full;
-                break;
-            case 'B':
-                p = (const char *)t->data + t->body;
-                n = t->len - t->body;
-                break;
-            case 'a':
-            case 'c': {
+            case AUTHOR:
+            case COMMITTER: {
                 p = t->author;
-                if (key == 'c') {
+                if (key == COMMITTER) {
                     p = strchr(t->timestamp, '\n') + 1;
                     if (strncmp(p, "committer ", 10)) return false;
                     p += 10;
@@ -349,19 +357,15 @@ static bool render(history *h, commit *c, commit_text *t, short_name *name, cons
                     n = (size_t)(lt - p);
                     break;
                 case 'e': p = lt + 1; n = (size_t)(gt - p); break;
-                case 't': p = gt + 2; n = strspn(p, "0123456789"); break;
+                case 't': p = gt + 2; n = strcspn(p, " "); break;
                 default: return false;
                 }
                 break;
             }
-            case 'n': p = "\n"; n = 1; break;
-            case '%': n = 1; break;
-            case 'x':
-                if (*format++ != '0' || (*format != '0' && *format != '9')) return false;
-                p = *format++ == '0' ? "" : "\t";
+            default:
+                p = &"%\n\0\t"[key - ESCAPE];
                 n = 1;
                 break;
-            default: return false;
             }
         }
         if (source_buf_append(out, p, n)) return false;

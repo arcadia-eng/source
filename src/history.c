@@ -4,7 +4,6 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "history.h"
-#include "inflate.h"
 #include "config.h"
 #include "refs.h"
 #include "sync.h"
@@ -18,9 +17,11 @@
 
 void source_graph_cache(history *h, commit *c, commit_text *t);
 int source_graph_count(history *h, commit **tips, size_t count);
-int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width);
+bool source_history_number(const char *s, char delimiter, uint64_t *n);
+int source_history_prefix(const char **s, const char *words);
+SOURCE_COLD int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width);
 bool source_history_pretty(history *h, commit **rows, size_t count, const char *format, bool separator);
-int source_history_expand(source_odb *odb, const char *name, source_oid *oid);
+SOURCE_COLD int source_history_expand(source_odb *odb, const char *name, size_t n, source_oid *oid);
 
 typedef struct {
     commit *node;
@@ -392,26 +393,37 @@ static int execute(history *h, query *r, list *rows) {
                       : source_history_log(h, rows->items, rows->len)) ? 0 : -1;
 }
 
-static bool number(const char *s, uint64_t *n) {
-    if (!s || !*s || s[strspn(s, "0123456789")])
-        return false;
-    *n = strtoul(s, NULL, 10);
-    return *n < UINT64_MAX;
+bool source_history_number(const char *s, char delimiter, uint64_t *n) {
+    if (!s) return false;
+    uint64_t value = 0;
+    do {
+        unsigned digit = (unsigned)(*s++ - '0');
+        if (digit > 9 || value > (UINT64_MAX - 1 - digit) / 10)
+            return false;
+        value = value * 10 + digit;
+    } while (*s != delimiter);
+    *n = value;
+    return true;
 }
 
-static bool date_limit(const char *s, uint64_t *value) {
-    if (number(s, value))
+static SOURCE_COLD bool date_limit(const char *s, uint64_t *value) {
+    if (source_history_number(s, 0, value))
         return true;
-    int fields[6] = {0};
     size_t n = strlen(s);
     if (n != 10 && n != 20)
         return false;
-    for (size_t i = 0; i < (n == 10 ? 3u : 6u); i++) {
-        size_t digits = i ? 2 : 4;
-        if (strspn(s, "0123456789") != digits || s[digits] != (n == 10 && i == 2 ? 0 : "--T::Z"[i]))
+    int fields[6] = {0};
+    const char *shape = "0000-00-00T00:00:00Z";
+    for (size_t i = 0, j = 0; i < n; i++) {
+        if (shape[i] == '0') {
+            int d = s[i] - '0';
+            if ((unsigned)d > 9) return false;
+            fields[j] = fields[j] * 10 + d;
+        } else if (s[i] != shape[i]) {
             return false;
-        fields[i] = atoi(s);
-        s += digits + 1;
+        } else {
+            j++;
+        }
     }
     struct tm tm = {.tm_year = fields[0] - 1900, .tm_mon = fields[1] - 1, .tm_mday = fields[2],
                     .tm_hour = fields[3], .tm_min = fields[4], .tm_sec = fields[5]};
@@ -428,30 +440,22 @@ static bool date_limit(const char *s, uint64_t *value) {
     return true;
 }
 
-static int resolve_ref(history *h, const char *name, source_oid *oid, bool verify) {
-    source_hash_alg alg = h->odb.hash_alg;
-    const char *git = h->repo.git_dir, *common = h->repo.common_dir;
-    if (!strcmp(name, "HEAD") || !strcmp(name, "@"))
-        return source_refs_read_head(git, common, alg, oid, NULL, 0);
-    if (!source_oid_from_hex(name, strlen(name), alg, oid))
-        return 0;
-    if (!source_refs_is_valid_branch_name(name))
-        return SOURCE_ERR_UNSUPPORTED;
-    if (!strncmp(name, "refs/", 5))
-        return source_refs_resolve_ref(git, common, alg, name, oid);
-    static const char *const prefixes[] = {
-        NULL, "refs", "refs/tags", "refs/heads", "refs/remotes", "refs/remotes"
-    };
+static SOURCE_COLD int read_ref(history *h, const char *name, source_oid *oid) {
+    return source_refs_resolve_ref(h->repo.git_dir, h->repo.common_dir, h->odb.hash_alg, name, oid);
+}
+
+static SOURCE_COLD int scan_refs(history *h, const char *name, source_oid *oid, bool verify) {
+    static const char prefixes[][14] = {"", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "refs/remotes/"};
     bool found = false;
-    size_t first = name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")] ? 1 : 0;
+    size_t first = oid && name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")];
     for (size_t i = first; i < sizeof(prefixes) / sizeof(*prefixes); i++) {
         char ref[SOURCE_PATH_MAX];
         source_oid id;
-        if ((i && source_path_join(ref, sizeof(ref), prefixes[i], name)) ||
-            (i == 5 && source_path_join(ref, sizeof(ref), ref, "HEAD")))
+        int len = snprintf(ref, sizeof(ref), "%s%s%s", prefixes[i], name, i == 5 ? "/HEAD" : "");
+        if (len <= 0 || (size_t)len >= sizeof(ref))
             return SOURCE_ERR_UNSUPPORTED;
-        int rc = source_refs_resolve_ref(git, common, alg, i ? ref : name, &id);
-        if (rc == SOURCE_ERR_NOTFOUND)
+        int rc = read_ref(h, ref, &id);
+        if (rc == SOURCE_ERR_NOTFOUND || (!oid && rc && rc != SOURCE_ERR_IO && rc != SOURCE_ERR_NOMEM))
             continue;
         if (rc)
             return rc;
@@ -461,21 +465,35 @@ static int resolve_ref(history *h, const char *name, source_oid *oid, bool verif
             fprintf(stderr, "warning: refname '%s' is ambiguous.\n", name);
             break;
         }
-        *oid = id;
+        if (oid)
+            *oid = id;
         found = true;
     }
-    return found ? 0 : source_history_expand(&h->odb, name, oid);
+    return found && oid ? 0 : SOURCE_ERR_NOTFOUND;
 }
 
-static commit *resolve(history *h, const char *spec) {
+static SOURCE_COLD int resolve_ref(history *h, const char *spec, size_t n, source_oid *oid, bool verify) {
     char name[SOURCE_PATH_MAX];
-    size_t n = strcspn(spec, "^~");
     if (!n || n >= sizeof(name))
-        return NULL;
+        return SOURCE_ERR_UNSUPPORTED;
     memcpy(name, spec, n);
     name[n] = 0;
+    if (!strcmp(name, "HEAD") || !strcmp(name, "@"))
+        return read_ref(h, "HEAD", oid);
+    if (!source_oid_from_hex(name, n, h->odb.hash_alg, oid))
+        return 0;
+    if (!source_refs_is_valid_branch_name(name))
+        return SOURCE_ERR_UNSUPPORTED;
+    if (!strncmp(name, "refs/", 5))
+        return read_ref(h, name, oid);
+    int rc = scan_refs(h, name, oid, verify);
+    return rc == SOURCE_ERR_NOTFOUND ? source_history_expand(&h->odb, name, n, oid) : rc;
+}
+
+static SOURCE_COLD commit *resolve(history *h, const char *spec) {
+    size_t n = strcspn(spec, "^~");
     source_oid id;
-    if (resolve_ref(h, name, &id, false))
+    if (resolve_ref(h, spec, n, &id, false))
         return NULL;
     commit *c = source_graph_commit(h, &id);
     if (!c || !source_graph_load(h, c))
@@ -506,23 +524,39 @@ static commit *resolve(history *h, const char *spec) {
     return c;
 }
 
-static bool tip(history *h, query *r, const char *s, bool negative) {
+static SOURCE_COLD bool tip(history *h, query *r, const char *s, bool negative) {
     commit *c = resolve(h, s);
     return c && append(negative ? &r->excluded : &r->tips, c);
 }
 
-static bool parse(history *h, query *r, char **args) {
+int source_history_prefix(const char **s, const char *words) {
+    for (int i = 0; *words; i++) {
+        const char *p = *s;
+        while (*words && *words == *p) {
+            p++;
+            words++;
+        }
+        if (!*words) {
+            *s = p;
+            return i;
+        }
+        words += strlen(words) + 1;
+    }
+    return -1;
+}
+
+static SOURCE_COLD bool parse(history *h, query *r, char **args) {
     if (!strcmp(*args, "merge-base")) {
         h->format = BASE;
         args++;
-        if (*args && (!strcmp(*args, "--is-ancestor") || !strcmp(*args, "--all"))) {
-            r->all = (*args)[2] == 'a';
-            r->ancestor = !r->all;
-            args++;
+        if (*args) {
+            int mode = source_word_index(*args, "--is-ancestor\0--all\0");
+            r->all = mode == 1;
+            r->ancestor = mode == 0;
+            args += mode >= 0;
         }
-        if (*args && !strcmp(*args, "--"))
-            args++;
-        return args[0] && args[1] && !args[2] && args[0][0] != '-' && args[1][0] != '-' &&
+        if (*args && !strcmp(*args, "--")) args++;
+        return args[0] && args[1] && !args[2] &&
                tip(h, r, args[0], false) && tip(h, r, args[1], true);
     }
     bool log = !strcmp(*args, "log"), negative = false;
@@ -531,31 +565,20 @@ static bool parse(history *h, query *r, char **args) {
     if (log)
         h->cache_left = 8 * 1024 * 1024;
     r->limit = r->before = UINT64_MAX;
-    bool explicit_end = false;
-    for (size_t i = 1; args[i]; i++)
-        explicit_end |= !strcmp(args[i], "--");
-    for (size_t i = 1; args[i]; i++) {
+    size_t end = 1;
+    while (args[end] && strcmp(args[end], "--")) end++;
+    bool explicit_end = args[end] != NULL;
+    if (explicit_end && args[end + 1]) return false;
+    for (size_t i = 1; i < end; i++) {
         const char *s = args[i];
-        static const char options[] = "--\0--first-parent\0--reverse\0--not\0--count\0-z\0--oneline\0"
+        static const char options[] = "--first-parent\0--reverse\0--not\0--count\0-z\0--oneline\0"
                                       "--left-right\0--left-only\0--right-only\0--merges\0--no-merges\0"
                                       "--format=\0--pretty=\0--author=\0--grep=\0--since=\0--after=\0"
                                       "--until=\0--before=\0--max-age=\0--min-age=\0--upstream=\0--max-count=\0";
-        const char *value = strchr(s, '=');
-        const char *key = s;
-        char option[16];
-        if (value) {
-            size_t n = (size_t)(++value - s);
-            if (n < sizeof(option)) {
-                memcpy(option, s, n);
-                option[n] = 0;
-                key = option;
-            }
-        }
-        int opt = *s == '-' ? source_word_index(key, options) : -1;
+        const char *value = s;
+        int opt = *s == '-' ? source_history_prefix(&value, options) + 1 : 0;
+        if (opt && opt < 12 && *value) return false;
         switch (opt) {
-        case 0:
-            if (args[i + 1]) return false;
-            continue;
         case 1: r->first = true; continue;
         case 2: r->reverse = true; continue;
         case 3: negative = !negative; continue;
@@ -576,16 +599,16 @@ static bool parse(history *h, query *r, char **args) {
         case 12:
         case 13:
             if (!log || h->format != IDS) return false;
-            if (!value) h->format = ONELINE;
+            if (opt == 6) h->format = ONELINE;
             else if (!strcmp(value, "raw")) h->format = RAW;
             else {
                 h->format = REVIEW;
                 if (!strcmp(value, "oneline")) value = "%H %s";
-                else if (!strncmp(value, "format:", 7)) {
-                    r->separator = true;
-                    value += 7;
-                } else if (!strncmp(value, "tformat:", 8)) value += 8;
-                else if (!strchr(value, '%')) return false;
+                else {
+                    int kind = source_history_prefix(&value, "format:\0tformat:\0");
+                    if (kind < 0 && !strchr(value, '%')) return false;
+                    r->separator = kind == 0;
+                }
                 r->pretty = value;
             }
             continue;
@@ -604,7 +627,7 @@ static bool parse(history *h, query *r, char **args) {
             continue;
         case 20:
         case 21:
-            if (!number(value, opt == 20 ? &r->after : &r->before)) return false;
+            if (!source_history_number(value, 0, opt == 20 ? &r->after : &r->before)) return false;
             continue;
         case 22:
             if (!log || h->upstream || !(h->upstream = resolve(h, value))) return false;
@@ -612,23 +635,22 @@ static bool parse(history *h, query *r, char **args) {
         }
         if (*s == '-') {
             if (opt != 23) value = !strcmp(s, "-n") ? args[++i] : s + 1 + (s[1] == 'n');
-            if (!number(value, &r->limit) || r->limit > INT_MAX)
+            if (!source_history_number(value, 0, &r->limit) || r->limit > INT_MAX)
                 return false;
         } else {
             if (!explicit_end && !access(s, F_OK))
                 return false;
-            const char *dots = strstr(s, "..");
+            char *dots = strstr(args[i], "..");
             if (dots) {
-                char left[SOURCE_PATH_MAX];
-                if (dots == s || (size_t)(dots - s) >= sizeof(left))
-                    return false;
+                if ((size_t)(dots - s) >= SOURCE_PATH_MAX) return false;
                 bool symmetric = dots[2] == '.';
                 if (symmetric && negative)
                     return false;
                 r->symmetric |= symmetric;
-                memcpy(left, s, (size_t)(dots - s));
-                left[dots - s] = 0;
-                if (!tip(h, r, left, !negative) || !tip(h, r, dots + 2 + symmetric, negative))
+                *dots = 0;
+                bool ok = tip(h, r, s, !negative);
+                *dots = '.';
+                if (!ok || !tip(h, r, dots + 2 + symmetric, negative))
                     return false;
             } else if (!tip(h, r, *s == '^' ? s + 1 : s, negative != (*s == '^')))
                 return false;
@@ -644,15 +666,15 @@ static bool parse(history *h, query *r, char **args) {
     return !log || h->format != IDS;
 }
 
-static char *skip_space(char *p) {
+static SOURCE_COLD char *skip_space(char *p) {
     return p + strspn(p, " \t");
 }
 
-static char *name_end(char *p) {
+static SOURCE_COLD char *name_end(char *p) {
     return p + strspn(p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-");
 }
 
-static bool config_value(char *p) {
+static SOURCE_COLD bool config_value(char *p) {
     static const char escapes[] = "\\\"ntb";
     char *out = p, *trim = p;
     bool quoted = false;
@@ -679,7 +701,7 @@ static bool config_value(char *p) {
     return !quoted;
 }
 
-static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool conditional) {
+static SOURCE_COLD bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool conditional) {
     uint8_t *raw;
     size_t len;
     int rc = source_read_entire_file(path, &raw, &len);
@@ -759,7 +781,7 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
                 cfg->abbrev = 0;
             } else if (source_parse_git_bool(val, false) == 0) {
                 cfg->abbrev = SIZE_MAX;
-            } else if (number(val, &n) && n >= 4 && n <= SOURCE_OID_MAX_HEXSZ) {
+            } else if (source_history_number(val, 0, &n) && n >= 4 && n <= SOURCE_OID_MAX_HEXSZ) {
                 cfg->abbrev = (size_t)n;
             } else {
                 ok = false;
@@ -799,7 +821,12 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
     return ok;
 }
 
-static bool load_config(history *h, hist_cfg *cfg) {
+static SOURCE_COLD bool joined_settings(hist_cfg *cfg, const char *dir, const char *name) {
+    char path[SOURCE_PATH_MAX];
+    return !source_path_join(path, sizeof(path), dir, name) && settings(cfg, path, 0, false);
+}
+
+static SOURCE_COLD bool load_config(history *h, hist_cfg *cfg) {
     char path[SOURCE_PATH_MAX];
     const char *nosys = source_getenv_nonempty("GIT_CONFIG_NOSYSTEM");
     if (!nosys || !source_config_parse_bool(nosys, false)) {
@@ -815,58 +842,28 @@ static bool load_config(history *h, hist_cfg *cfg) {
         if (source_xdg_git_path("config", path, sizeof(path)) && !settings(cfg, path, 0, false))
             return false;
         const char *home = getenv("HOME");
-        if (home && (source_path_join(path, sizeof(path), home, ".gitconfig") || !settings(cfg, path, 0, false)))
+        if (home && !joined_settings(cfg, home, ".gitconfig"))
             return false;
     }
-    if (source_path_join(path, sizeof(path), h->repo.common_dir, "config") || !settings(cfg, path, 0, false))
+    if (!joined_settings(cfg, h->repo.common_dir, "config"))
         return false;
     if (cfg->requires_v1 && !cfg->repo_fmt_ver)
         return false;
-    if (cfg->worktree_config &&
-        (source_path_join(path, sizeof(path), h->repo.git_dir, "config.worktree") || !settings(cfg, path, 0, false)))
+    if (cfg->worktree_config && !joined_settings(cfg, h->repo.git_dir, "config.worktree"))
         return false;
     size_t full = source_oid_hexsz(cfg->hash_alg);
     h->abbrev = cfg->abbrev == SIZE_MAX ? full : cfg->abbrev;
     return h->abbrev <= full;
 }
 
-static bool missing_file(const char *dir, const char *name) {
-    char path[SOURCE_PATH_MAX];
-    struct stat st;
-    return !source_path_join(path, sizeof(path), dir, name) && lstat(path, &st) && errno == ENOENT;
+static SOURCE_COLD bool missing_file(const char *dir, const char *name) {
+    return !source_joined_stat(dir, name, NULL, false) && errno == ENOENT;
 }
 
-static bool loose_tag(source_odb *odb, source_oid *id) {
-    char path[SOURCE_OID_MAX_HEXSZ + 2];
-    source_oid_to_hex(id, path + 1);
-    path[0] = path[1];
-    path[1] = path[2];
-    path[2] = '/';
-    uint8_t *compressed, *raw;
-    size_t size, len;
-    if (source_read_joined_file(odb->objects_dir, path, &compressed, &size))
-        return false;
-    int rc = source_zlib_inflate(compressed, size, &raw, &len, 256, NULL);
-    free(compressed);
-    if (rc)
-        return false;
-    const uint8_t *p = memchr(raw, 0, len);
-    uint64_t declared;
-    bool ok = p && p - raw > 4 && !memcmp(raw, "tag ", 4) && number((char *)raw + 4, &declared);
-    if (ok) {
-        len -= (size_t)(++p - raw);
-        ok = len == declared && source_refs_take_oid(odb, &p, &len, "object ", id);
-    }
-    free(raw);
-    return ok;
-}
-
-static int peel(source_odb *odb, source_oid *id, int want) {
+static SOURCE_COLD int peel(source_odb *odb, source_oid *id, int want) {
     for (unsigned depth = 0; depth < 16; depth++) {
         source_obj_type type;
         int rc = source_odb_read_header(odb, id, &type);
-        if (rc == SOURCE_ERR_FORMAT && loose_tag(odb, id))
-            continue;
         if (rc)
             return rc;
         if (type != SOURCE_OBJ_TAG) {
@@ -889,12 +886,13 @@ static int peel(source_odb *odb, source_oid *id, int want) {
     return SOURCE_ERR_UNSUPPORTED;
 }
 
-static int verify_rev(history *h, const char *spec, bool quiet, size_t width) {
+static SOURCE_COLD int emit_line(history *h, const char *value) {
+    return source_buf_appendf(&h->out, "%s\n", value);
+}
+
+static SOURCE_COLD int verify_rev(history *h, const char *spec, bool quiet, size_t width) {
     size_t n = strcspn(spec, "^~");
     int want = source_word_index(spec + n, "^{}\0^{commit}\0^{tree}\0");
-    char name[SOURCE_PATH_MAX];
-    if (!n || n >= sizeof(name))
-        return -1;
     source_oid id;
     int rc = 0;
     if (spec[n] && want < 0) {
@@ -903,9 +901,7 @@ static int verify_rev(history *h, const char *spec, bool quiet, size_t width) {
             return -1;
         id = c->oid;
     } else {
-        memcpy(name, spec, n);
-        name[n] = 0;
-        rc = *spec == '-' ? SOURCE_ERR_NOTFOUND : resolve_ref(h, name, &id, true);
+        rc = *spec == '-' ? SOURCE_ERR_NOTFOUND : resolve_ref(h, spec, n, &id, true);
         if (!rc && spec[n])
             rc = peel(&h->odb, &id, want);
     }
@@ -914,7 +910,7 @@ static int verify_rev(history *h, const char *spec, bool quiet, size_t width) {
         source_oid_to_hex(&id, hex);
         if (width != SIZE_MAX && source_history_short(&h->odb, &id, hex, width))
             return -1;
-        return source_buf_appendf(&h->out, "%s\n", hex);
+        return emit_line(h, hex);
     }
     if (rc != SOURCE_ERR_NOTFOUND && (rc != SOURCE_ERR_EXISTS || spec[n]))
         return -1;
@@ -924,16 +920,16 @@ static int verify_rev(history *h, const char *spec, bool quiet, size_t width) {
     return 128;
 }
 
-static const char *short_ref(history *h, const char *ref) {
+static SOURCE_COLD const char *short_ref(history *h, const char *ref) {
     if (strncmp(ref, "refs/", 5))
         return ref;
-    size_t skip = !strncmp(ref, "refs/heads/", 11) ? 11 : !strncmp(ref, "refs/remotes/", 13) ? 13 :
-                  !strncmp(ref, "refs/tags/", 10) ? 10 : 5;
-    return source_refs_is_ambiguous_name(h->repo.git_dir, h->repo.common_dir, h->odb.hash_alg, ref + skip)
-        ? ref + 5 : ref + skip;
+    ref += 5;
+    const char *name = ref;
+    source_history_prefix(&name, "heads/\0remotes/\0tags/\0");
+    return scan_refs(h, name, NULL, false) == SOURCE_ERR_NOTFOUND ? name : ref;
 }
 
-static int rev_parse(history *h, char **args, bool bare) {
+static SOURCE_COLD int rev_parse(history *h, char **args, bool bare) {
     const source_repo *repo = &h->repo;
     const char *root = repo->is_bare ? repo->git_dir : repo->top_level;
     char cwd[SOURCE_PATH_MAX], ref[SOURCE_PATH_MAX];
@@ -947,19 +943,18 @@ static int rev_parse(history *h, char **args, bool bare) {
     for (; *args; args++) {
         static const char options[] = "--verify\0--quiet\0-q\0--end-of-options\0--show-toplevel\0--git-dir\0"
                                       "--git-common-dir\0--is-inside-work-tree\0--is-bare-repository\0"
-                                      "--abbrev-ref\0--symbolic-full-name\0";
-        const char *out;
-        if (!strcmp(*args, "--short") || !strncmp(*args, "--short=", 8)) {
+                                      "--abbrev-ref\0--symbolic-full-name\0--short\0";
+        const char *out, *value = *args;
+        int opt = source_history_prefix(&value, "--short=\0") == 0 ? 12 : source_word_index(*args, options);
+        switch (opt) {
+        case 11:
+        case 12:
             width = h->abbrev;
-            if ((*args)[7]) {
-                long n = strtol(*args + 8, NULL, 10);
+            if (opt == 12) {
+                long n = strtol(value, NULL, 10);
                 width = n < 4 ? 4 : (size_t)n;
             }
-            verify = true;
-            continue;
-        }
-        int opt = source_word_index(*args, options);
-        switch (opt) {
+            [[fallthrough]];
         case 0: verify = true; continue;
         case 1:
         case 2: quiet = true; continue;
@@ -1000,7 +995,7 @@ static int rev_parse(history *h, char **args, bool bare) {
             source_oid id;
             int rc = source_refs_read_head(repo->git_dir, repo->common_dir, h->odb.hash_alg, &id, ref, sizeof(ref));
             if (rc == SOURCE_ERR_NOTFOUND && !args[1]) {
-                if (source_buf_append_str(&h->out, "HEAD\n"))
+                if (emit_line(h, "HEAD"))
                     return -1;
                 fputs("fatal: ambiguous argument 'HEAD': unknown revision or path not in the working tree.\n"
                       "Use '--' to separate paths from revisions, like this:\n"
@@ -1015,36 +1010,36 @@ static int rev_parse(history *h, char **args, bool bare) {
                 out = short_ref(h, out);
         }
         }
-        if (source_buf_appendf(&h->out, "%s\n", out))
+        if (emit_line(h, out))
             return -1;
     }
     return !verify && h->out.len ? 0 : -1;
 }
 
-static int symbolic_ref(history *h, const char *name, bool shorten, bool quiet) {
-    const char *git = h->repo.git_dir, *common = h->repo.common_dir;
+static SOURCE_COLD int symbolic_ref(history *h, const char *name, bool shorten, bool quiet) {
     char ref[SOURCE_PATH_MAX];
     const char *target = name;
     for (unsigned depth = 0; depth < 16; depth++) {
         if (strcmp(target, "HEAD") && !source_refs_is_valid_branch_name(target))
             return -1;
-        bool local = strncmp(target, "refs/", 5) || !strncmp(target, "refs/worktree/", 14) ||
-                     !strncmp(target, "refs/bisect/", 12) || !strncmp(target, "refs/rewritten/", 15);
-        if (!source_read_symref_joined(local ? git : common, target, ref, sizeof(ref))) {
+        const char *p = target;
+        int kind = source_history_prefix(&p, "refs/worktree/\0refs/bisect/\0refs/rewritten/\0refs/\0");
+        const char *dir = kind == 3 ? h->repo.common_dir : h->repo.git_dir;
+        if (!source_read_symref_joined(dir, target, ref, sizeof(ref))) {
             if (!depth) {
                 if (quiet)
                     return 1;
                 fprintf(stderr, "fatal: ref %s is not a symbolic ref\n", name);
                 return 128;
             }
-            return source_buf_appendf(&h->out, "%s\n", shorten ? short_ref(h, target) : target);
+            return emit_line(h, shorten ? short_ref(h, target) : target);
         }
         target = ref;
     }
     return -1;
 }
 
-static int ref_query(history *h, char **args, bool show) {
+static SOURCE_COLD int ref_query(history *h, char **args, bool show) {
     bool quiet = false, shorten = false, verify = false;
     while (*args && **args == '-') {
         int opt = source_word_index(*args++, "-q\0--quiet\0--short\0--verify\0--\0");
@@ -1067,7 +1062,7 @@ static int ref_query(history *h, char **args, bool show) {
         source_oid id;
         if ((name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")] &&
              (strncmp(name, "refs/", 5) || !source_refs_is_valid_branch_name(name))) ||
-            source_refs_resolve_ref(h->repo.git_dir, h->repo.common_dir, h->odb.hash_alg, name, &id)) {
+            read_ref(h, name, &id)) {
             if (quiet)
                 return 1;
             fprintf(stderr, "fatal: '%s' - not a valid ref\n", name);
@@ -1088,8 +1083,9 @@ static int ref_query(history *h, char **args, bool show) {
     return 0;
 }
 
-static int command(history *h, char **args) {
-    if (!strcmp(*args, "check-ref-format")) {
+static SOURCE_COLD int command(history *h, char **args) {
+    int which = source_word_index(*args, "show-ref\0symbolic-ref\0rev-parse\0check-ref-format\0");
+    if (which == 3) {
         const char *name = args[1];
         if (!name)
             return -1;
@@ -1107,9 +1103,8 @@ static int command(history *h, char **args) {
         source_repo_env() || !source_safe_config_keys(true) || source_repo_discover(NULL, &h->repo))
         return -1;
     const char *common = h->repo.common_dir;
-    int which = source_word_index(*args, "show-ref\0symbolic-ref\0");
     if (!missing_file(common, "reftable") ||
-        (which < 0 && (!missing_file(common, "shallow") || !missing_file(common, "info/grafts"))))
+        ((unsigned)which >= 2 && (!missing_file(common, "shallow") || !missing_file(common, "info/grafts"))))
         return -1;
     hist_cfg cfg = {.hash_alg = SOURCE_HASH_SHA1, .bare = h->repo.is_bare};
     if (!load_config(h, &cfg) || source_odb_prepare(&h->odb, common, cfg.hash_alg))
@@ -1117,9 +1112,9 @@ static int command(history *h, char **args) {
     query r = {0};
     list rows = {0};
     int result = -1;
-    if (which >= 0)
+    if ((unsigned)which < 2)
         result = ref_query(h, args + 1, which == 0);
-    else if (!strcmp(*args, "rev-parse"))
+    else if (which == 2)
         result = rev_parse(h, args + 1, cfg.bare);
     else if (source_graph_open(h) && parse(h, &r, args))
         result = execute(h, &r, &rows);
@@ -1136,7 +1131,7 @@ static int command(history *h, char **args) {
     return result;
 }
 
-int source_history_main(char **args) {
+SOURCE_COLD int source_history_main(char **args) {
     history h = {.arena.default_block_size = 16384};
     int result = command(&h, args);
     if (result >= 0 && h.out.len && source_write_all(STDOUT_FILENO, h.out.data, h.out.len))
