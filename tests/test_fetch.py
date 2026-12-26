@@ -93,6 +93,7 @@ def native(repo, *args, status=0):
 
 def parity(*args, delegated=False):
     git(control, "-c", "protocol.version=2", "fetch", "-q", *args)
+    before = packs
     if delegated:
         subprocess.check_call([src, "-C", repo, "fetch", "-q", *args], timeout=20)
     else:
@@ -100,6 +101,7 @@ def parity(*args, delegated=False):
     expected = (control / ".git" / "FETCH_HEAD").read_bytes()
     assert head.read_bytes() == expected, (head.read_bytes(), expected)
     assert git(repo, "show-ref") == git(control, "show-ref")
+    return packs - before
 
 
 def fetch(repo):
@@ -258,8 +260,10 @@ if [ "$1" = get ]; then echo username=test; echo password="$TEST_PASSWORD"; fi
     git(source, "tag", "other", other_commit)
     git(source, "tag", "light")
     git(source, "tag", "-am", "release", "release")
+    git(source, "tag", "-am", "backfill", "backfill", "HEAD^")
     git(source, "commit", "--allow-empty", "-qm", "tip")
-    parity("origin")
+    received = parity("origin")
+    assert received == 1
     git(source, "tag", "-am", "late", "late", "HEAD^")
     parity("origin", "main")
     parity("origin")
