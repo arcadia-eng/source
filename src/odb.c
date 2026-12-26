@@ -812,12 +812,11 @@ static SOURCE_COLD int parse_loose_header(
     static const char types[][8] = {"commit ", "tree ", "blob ", "tag "};
     size_t pos = 0;
     for (unsigned i = 0; i < 4; i++) {
-        if (buf_len && buf[0] == (uint8_t)types[i][0]) {
-            pos = strlen(types[i]);
-            if (buf_len <= pos + 1 || memcmp(buf, types[i], pos)) return SOURCE_ERR_FORMAT;
-            *type_out = (source_obj_type)(i + 1);
-            break;
-        }
+        size_t len = strlen(types[i]);
+        if (buf_len <= len + 1 || memcmp(buf, types[i], len)) continue;
+        *type_out = (source_obj_type)(i + 1);
+        pos = len;
+        break;
     }
     if (!pos || !buf[pos] || (buf[pos] == '0' && buf[pos + 1])) return SOURCE_ERR_FORMAT;
     uint64_t size = 0;
