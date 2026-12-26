@@ -20,7 +20,7 @@ ifeq ($(UNAME_S),Linux)
   REL_GC_CFLAGS := -flto -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
   REL_GC_LDFLAGS := -flto -Wl,--gc-sections -Wl,-z,max-page-size=4096
   COLD_OPT_FLAGS := $(shell printf 'int x;\n' | $(CC) -Oz -Werror -x c -fsyntax-only - 2>/dev/null && printf '%s' -Oz || printf '%s' -Os)
-  HOT_TARGETS = src/hash.o src/inflate.o src/tree.o src/odb.o src/index.o src/cow_linux.o $(SYNC_OBJS) $(SYNC_TARGET)
+  HOT_TARGETS = src/hash.o src/inflate.o src/tree.o src/odb.o src/index.o src/cow_linux.o
 else ifeq ($(UNAME_S),Darwin)
   LDLIBS :=
   STRIP_FLAGS := -x
