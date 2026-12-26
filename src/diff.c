@@ -285,8 +285,12 @@ static bool file_patch(source_buf *out, source_odb *odb, const source_index_entr
 bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg alg,
                        const source_index_entry *const *entries, size_t count) {
     source_odb odb;
-    if (source_odb_open(&odb, common_dir, alg))
+    if (source_odb_prepare(&odb, common_dir, alg))
         return false;
+    if (source_odb_index(&odb) || odb.alt_count || odb.midx) {
+        source_odb_close(&odb);
+        return false;
+    }
     size_t packed = 0, abbrev = 7;
     for (size_t i = 0; i < odb.pack_count; i++)
         packed += odb.packs[i].obj_count;
@@ -294,7 +298,7 @@ bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg 
         abbrev++;
         packed >>= 2;
     }
-    bool ok = !odb.alt_count && !odb.midx;
+    bool ok = true;
     for (size_t i = 0; ok && i < count; i++)
         ok = file_patch(out, &odb, entries[i], abbrev);
     source_odb_close(&odb);
