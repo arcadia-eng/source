@@ -43,16 +43,22 @@ static void test_hashes(void) {
 static void test_inflate(void) {
     uint8_t *out = NULL;
     size_t len = 0;
-    static const uint8_t z_stored[] = {
+    uint8_t z_stored[] = {
         0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff, 't', 'e', 's', 't', 0x04, 0x5d, 0x01, 0xc1
     };
     assert(source_zlib_inflate(z_stored, sizeof(z_stored), &out, &len, 4, NULL) == SOURCE_OK);
     free(out);
 
-    static const uint8_t z_bad_adler[] = {
-        0x78, 0x01, 0x01, 0x04, 0x00, 0xfb, 0xff, 't', 'e', 's', 't', 0x00, 0x00, 0x00, 0x00
-    };
-    assert(source_zlib_inflate(z_bad_adler, sizeof(z_bad_adler), &out, &len, 4, NULL) != SOURCE_OK);
+    z_stored[0] = 0x88;
+    z_stored[1] = 0x1c;
+    assert(source_zlib_inflate(z_stored, sizeof(z_stored), &out, &len, 4, NULL) == SOURCE_ERR_FORMAT);
+    uint8_t fixed[4];
+    assert(source_zlib_inflate_into(z_stored, sizeof(z_stored), fixed, sizeof(fixed)) == SOURCE_ERR_FORMAT);
+    assert(source_zlib_inflate_prefix(z_stored, sizeof(z_stored), fixed, 1, &len) == SOURCE_ERR_FORMAT);
+    z_stored[0] = 0x78;
+    z_stored[1] = 0x01;
+    z_stored[sizeof(z_stored) - 1] = 0;
+    assert(source_zlib_inflate(z_stored, sizeof(z_stored), &out, &len, 4, NULL) != SOURCE_OK);
 }
 
 static void test_path_safety(void) {
@@ -156,38 +162,67 @@ static void test_sha1_dc_collision(void) {
     check_sha1_dc(shattered2, sizeof(shattered2));
 }
 
+static void reject_index(const char *dir, const char *path, const uint8_t *idx, size_t len) {
+    source_odb odb;
+    assert(source_write_file_atomic(path, idx, len, 0644) == SOURCE_OK);
+    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
+    assert(source_odb_prepare(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_OK);
+    assert(source_odb_index(&odb) == SOURCE_ERR_UNSUPPORTED);
+    source_odb_close(&odb);
+}
+
+static void test_midx(const char *dir) {
+    enum { names = 12 + 6 * 12, fanout = names + 12, oids = fanout + 1024, offsets = oids + 20, end = offsets + 8 };
+    uint8_t map[end + 20] = {'M', 'I', 'D', 'X', 1, 1, 5, 0, 0, 0, 0, 1};
+    static const struct { char id[5]; size_t start; } chunks[] = {
+        {"TEST", names}, {"PNAM", names}, {"OIDF", fanout}, {"OIDL", oids}, {"OOFF", offsets}, {"", end}
+    };
+    for (size_t i = 0; i < sizeof(chunks) / sizeof(*chunks); i++) {
+        memcpy(map + 12 + i * 12, chunks[i].id, 4);
+        source_put_be64(map + 16 + i * 12, chunks[i].start);
+    }
+    memcpy(map + names, "test.idx", 9);
+    for (size_t i = fanout; i < oids; i += 4) source_put_be32(map + i, 1);
+    map[oids + 19] = 1;
+    char path[SOURCE_PATH_MAX];
+    assert(source_path_join(path, sizeof(path), dir, "objects/pack/multi-pack-index") == SOURCE_OK);
+    for (int duplicate = 0; duplicate < 2; duplicate++) {
+        source_odb odb;
+        source_put_be32(map + offsets + 4, duplicate ? 12 : 21);
+        assert(source_write_file_atomic(path, map, sizeof(map), 0644) == SOURCE_OK);
+        assert(source_odb_prepare(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_OK);
+        assert(source_odb_index(&odb) == SOURCE_OK);
+        assert((odb.midx == NULL) == duplicate);
+        source_oid oid = {.len = 20, .bytes = {[19] = 1}};
+        uint64_t size;
+        assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_OK && size == 1);
+        source_odb_close(&odb);
+        memcpy(map + 12, "PNAM", 4);
+    }
+}
+
 static void test_odb_corruption(void) {
     char dir[] = "source-unit-odb-XXXXXX";
     assert(mkdtemp(dir) != NULL);
     char path[SOURCE_PATH_MAX];
-    assert(source_path_join(path, sizeof(path), dir, "objects/01") == SOURCE_OK);
-    assert(source_mkdir_p(path, 0755) == SOURCE_OK);
-    assert(source_path_join(path, sizeof(path), dir, "objects/01/00000000000000000000000000000000000000") == SOURCE_OK);
-    static const uint8_t zero[] = {0x78, 0x9c, 0x4b, 0xca, 0xc9, 0x4f, 0x52, 0x30, 0x60, 0, 0, 9, 0xb0, 1, 0xf0};
-    static const uint8_t padded[] = {0x78, 0x9c, 0x4b, 0xca, 0xc9, 0x4f, 0x52, 0x30, 0x30, 0x62, 0xc8, 0xc8, 4, 0, 0x11, 0x81, 2, 0xf3};
     source_odb odb;
-    source_oid oid = {.len = 20, .bytes = {1}};
+    source_oid oid = {.len = 20};
     uint64_t size;
-    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_OK);
-    assert(source_write_file_atomic(path, zero, sizeof(zero), 0644) == SOURCE_OK);
-    assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_OK && size == 0);
-    assert(source_write_file_atomic(path, padded, sizeof(padded), 0644) == SOURCE_OK);
-    assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_ERR_FORMAT);
-    source_odb_close(&odb);
-
     assert(source_path_join(path, sizeof(path), dir, "objects/pack") == SOURCE_OK);
     assert(source_mkdir_p(path, 0755) == SOURCE_OK);
     static const uint8_t insert[] = {0x78, 0x9c, 0x63, 0x60, 0x64, 0xac, 0, 0, 0, 0x81, 0, 0x7b};
     static const uint8_t overflow[] = {0x78, 0x9c, 0x63, 0xf8, 0x0f, 3, 0x8c, 0, 0x35, 0xd6, 8, 0xf9};
     enum { count = 5, oids = 8 + 256 * 4, offsets = oids + count * 24, trailer = offsets + count * 4 };
-    uint8_t idx[trailer + 40] = {0xff, 0x74, 0x4f, 0x63, 0, 0, 0, 2};
+    enum { idx_len = trailer + 40 };
+    uint8_t idx[idx_len + (count + 1) * 8] = {0xff, 0x74, 0x4f, 0x63, 0, 0, 0, 2};
     for (size_t i = 8; i < oids; i += 4) {
         source_put_be32(idx + i, count);
     }
     uint8_t pack[21 + 4 * (2 + sizeof(insert)) + 20] = {
         'P', 'A', 'C', 'K', 0, 0, 0, 2, 0, 0, 0, count, 0x30, 0x78, 0x9c, 3, 0, 0, 0, 0, 1
     };
-    source_put_be32(idx + offsets, 12);
+    source_put_be32(idx + offsets, 0x80000000u);
+    source_put_be64(idx + trailer, 12);
     static const uint8_t declared[] = {0, 4, 3, 5, 11};
     size_t pos = 21;
     for (uint8_t i = 1; i < count; i++) {
@@ -201,12 +236,11 @@ static void test_odb_corruption(void) {
     assert(source_path_join(path, sizeof(path), dir, "objects/pack/test.pack") == SOURCE_OK);
     assert(source_write_file_atomic(path, pack, sizeof(pack), 0644) == SOURCE_OK);
     assert(source_path_join(path, sizeof(path), dir, "objects/pack/test.idx") == SOURCE_OK);
-    assert(source_write_file_atomic(path, idx, sizeof(idx), 0644) == SOURCE_OK);
+    assert(source_write_file_atomic(path, idx, idx_len + 8, 0644) == SOURCE_OK);
     assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_OK);
     source_obj_type type;
     uint8_t *data;
     size_t len;
-    oid.bytes[0] = 0;
     oid.bytes[19] = 1;
     assert(source_odb_read(&odb, &oid, &type, &data, &len) == SOURCE_OK);
     assert(type == SOURCE_OBJ_BLOB && len == 1 && data[0] == 'x');
@@ -218,35 +252,26 @@ static void test_odb_corruption(void) {
     assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_ERR_FORMAT);
     source_odb_close(&odb);
 
+    test_midx(dir);
+    reject_index(dir, path, idx, idx_len);
+    source_put_be32(idx + offsets, 0x80000001u);
+    reject_index(dir, path, idx, idx_len + 8);
+    source_put_be32(idx + offsets, 12);
+    source_put_be64(idx + trailer, 0);
     idx[trailer] = 1;
-    assert(source_write_file_atomic(path, idx, sizeof(idx), 0644) == SOURCE_OK);
+    assert(source_write_file_atomic(path, idx, idx_len, 0644) == SOURCE_OK);
     assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
     idx[trailer] = 0;
-    assert(source_write_file_atomic(path, idx, sizeof(idx) - 1, 0644) == SOURCE_OK);
-    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
-    source_put_be32(idx + offsets, 0x80000000u);
-    assert(source_write_file_atomic(path, idx, sizeof(idx), 0644) == SOURCE_OK);
-    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
-    source_put_be32(idx + offsets, 12);
+    reject_index(dir, path, idx, idx_len - 1);
+    reject_index(dir, path, idx, idx_len + 1);
+    reject_index(dir, path, idx, sizeof(idx));
     source_put_be32(idx + 12, 0);
-    assert(source_write_file_atomic(path, idx, sizeof(idx), 0644) == SOURCE_OK);
-    assert(source_odb_open(&odb, dir, SOURCE_HASH_SHA1) == SOURCE_ERR_UNSUPPORTED);
+    reject_index(dir, path, idx, idx_len);
     (void)source_rm_rf(dir);
 }
 
-
-static void write_loose(const source_odb *odb, const char *type, const void *payload, size_t len, source_oid *oid_out) {
-    char hdr[64];
-    int hlen = snprintf(hdr, sizeof(hdr), "%s %zu", type, len);
-    assert(hlen > 0 && (size_t)hlen < sizeof(hdr));
-    size_t raw_len = (size_t)hlen + 1 + len;
+static void write_raw_loose(const source_odb *odb, const uint8_t *raw, size_t raw_len, source_oid *oid_out) {
     assert(raw_len <= 65535);
-    uint8_t *raw = malloc(raw_len);
-    assert(raw != NULL);
-    memcpy(raw, hdr, (size_t)hlen + 1);
-    if (len > 0) {
-        memcpy(raw + hlen + 1, payload, len);
-    }
     assert(source_hash_buffer(odb->hash_alg, raw, raw_len, oid_out) == SOURCE_OK);
     uint32_t s1 = 1;
     uint32_t s2 = 0;
@@ -266,7 +291,6 @@ static void write_loose(const source_odb *odb, const char *type, const void *pay
     zbuf[6] = (uint8_t)(~zbuf[4]);
     memcpy(zbuf + 7, raw, raw_len);
     source_put_be32(zbuf + 7 + raw_len, (s2 << 16) | s1);
-    free(raw);
     char hex[SOURCE_OID_MAX_HEXSZ + 1];
     source_oid_to_hex(oid_out, hex);
     char sub[3] = {hex[0], hex[1]};
@@ -277,6 +301,21 @@ static void write_loose(const source_odb *odb, const char *type, const void *pay
     assert(source_path_join(objp, sizeof(objp), dirp, hex + 2) == SOURCE_OK);
     assert(source_write_file_atomic(objp, zbuf, zlen, 0644) == SOURCE_OK);
     free(zbuf);
+}
+
+static void write_loose(const source_odb *odb, const char *type, const void *payload, size_t len, source_oid *oid_out) {
+    char hdr[64];
+    int hlen = snprintf(hdr, sizeof(hdr), "%s %zu", type, len);
+    assert(hlen > 0 && (size_t)hlen < sizeof(hdr));
+    size_t raw_len = (size_t)hlen + 1 + len;
+    uint8_t *raw = malloc(raw_len);
+    assert(raw != NULL);
+    memcpy(raw, hdr, (size_t)hlen + 1);
+    if (len > 0) {
+        memcpy(raw + hlen + 1, payload, len);
+    }
+    write_raw_loose(odb, raw, raw_len, oid_out);
+    free(raw);
 }
 
 static void check_loose(source_odb *odb, const char *name, source_obj_type expected, const char *body, char *hex) {
@@ -305,6 +344,20 @@ static void test_loose_objects(source_hash_alg alg) {
     check_loose(&odb, "commit", SOURCE_OBJ_COMMIT, body, hex);
     snprintf(body, sizeof(body), "object %s\ntype commit\ntag v1\ntagger A <a@b> 1 +0000\n\nrelease\n", hex);
     check_loose(&odb, "tag", SOURCE_OBJ_TAG, body, hex);
+    source_oid oid;
+    uint64_t size;
+    write_loose(&odb, "blob", NULL, 0, &oid);
+    assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_OK && size == 0);
+    static const uint8_t invalid[][10] = {"blob 1234", "blob 01\0x", "blobs 1\0x"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
+        source_obj_type type;
+        uint8_t *data;
+        size_t len;
+        write_raw_loose(&odb, invalid[i], sizeof(invalid[i]) - 1, &oid);
+        assert(source_odb_read_header(&odb, &oid, &type) == SOURCE_ERR_FORMAT);
+        assert(source_odb_blob_size(&odb, &oid, &size) == SOURCE_ERR_FORMAT);
+        assert(source_odb_read(&odb, &oid, &type, &data, &len) == SOURCE_ERR_FORMAT);
+    }
     source_odb_close(&odb);
     (void)source_rm_rf(dir);
 }
