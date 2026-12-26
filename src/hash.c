@@ -116,6 +116,12 @@ static void sha1_fwd_rounds(
     st[4] = e;
 }
 
+static void sha1_expand(uint32_t *w, int count) {
+    for (int i = 16; i < count; i++) {
+        w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+}
+
 static void sha1_compress_scalar(
     uint32_t state[5],
     const uint8_t block[64],
@@ -126,9 +132,7 @@ static void sha1_compress_scalar(
     for (int i = 0; i < 16; i++) {
         w[i] = source_get_be32(block + (size_t)i * 4);
     }
-    for (int i = 16; i < 80; i++) {
-        w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
-    }
+    sha1_expand(w, 80);
     uint32_t st[5];
     memcpy(st, state, sizeof(st));
     sha1_fwd_rounds(st, w, NULL, 0, trace);
@@ -173,31 +177,42 @@ static bool sha1_check_dv_pair(
     return true;
 }
 
-enum { SHA1_DC_MAX_WORDS = 93, SHA1_DC_WORDS = 352 };
-static const uint8_t sha1_last_k[] = {52, 50, 58, 51};
-static const uint16_t sha1_offsets[] = {0, 90, 174, 267, SHA1_DC_WORDS};
+enum { SHA1_DC_WORDS = 353 };
+static const uint16_t sha1_offsets[] = {0, 90, 175, 268, SHA1_DC_WORDS};
 static uint32_t sha1_dm[SHA1_DC_WORDS];
+
+static const uint32_t sha1_dc_seed[4][16] = {
+    {
+        0x04000010u, 0xe8000000u, 0x0800000cu, 0x18000000u,
+        0xb800000au, 0xc8000010u, 0x2c000010u, 0xf4000014u,
+        0xb4000008u, 0x08000000u, 0x9800000cu, 0xd8000010u,
+        0x08000010u, 0xb8000010u, 0x98000000u, 0x60000000u,
+    },
+    {
+        0xa0000003u, 0x20000030u, 0x60000000u, 0xe000002au,
+        0x20000043u, 0xb0000040u, 0xd0000053u, 0xd0000022u,
+        0x20000000u, 0x60000032u, 0x60000043u, 0x20000040u,
+        0xe0000042u, 0x60000002u, 0x80000001u, 0x00000020u,
+    },
+    {
+        0x2400001cu, 0x26000014u, 0x2600001au, 0x00000010u,
+        0x0400001cu, 0xcc000014u, 0x0c000002u, 0xc0000010u,
+        0xb400001cu, 0x3c000004u, 0xbc00001au, 0x20000010u,
+        0x2400001cu, 0xec000014u, 0x0c000002u, 0xc0000010u,
+    },
+    {
+        0x00000043u, 0xd0000072u, 0xf0000010u, 0xf000006au,
+        0x80000040u, 0x90000070u, 0xb0000053u, 0x30000008u,
+        0x00000043u, 0xd0000072u, 0xb0000010u, 0xf0000062u,
+        0xc0000042u, 0x00000030u, 0xe0000042u, 0x20000060u,
+    },
+};
 
 static void sha1_init_schedules(void) {
     for (int group = 0; group < 4; group++) {
         uint32_t *dm = sha1_dm + sha1_offsets[group];
-        int count = sha1_offsets[group + 1] - sha1_offsets[group];
-        int k = sha1_last_k[group];
-        uint32_t bit = group & 1 ? 4u : 1u;
-        uint32_t dw[SHA1_DC_MAX_WORDS + 5] = {0};
-        dw[k + 20] = bit;
-        if (group >= 2) {
-            dw[k + 6] = dw[k + 8] = rotr32(bit, 1);
-        }
-        for (int i = k + 21; i < count + 5; i++) {
-            dw[i] = rotl32(dw[i - 3] ^ dw[i - 8] ^ dw[i - 14] ^ dw[i - 16], 1);
-        }
-        for (int i = k + 4; i >= 0; i--) {
-            dw[i] = rotr32(dw[i + 16], 1) ^ dw[i + 13] ^ dw[i + 8] ^ dw[i + 2];
-        }
-        for (int i = 0; i < count; i++) {
-            dm[i] = dw[i + 5] ^ rotl32(dw[i + 4], 5) ^ dw[i + 3] ^ rotr32(dw[i + 2] ^ dw[i + 1] ^ dw[i], 2);
-        }
+        memcpy(dm, sha1_dc_seed[group], sizeof(sha1_dc_seed[group]));
+        sha1_expand(dm, sha1_offsets[group + 1] - sha1_offsets[group]);
     }
 }
 
@@ -217,9 +232,7 @@ static void sha1_ensure_schedules(void) {
 }
 
 enum {
-    SHA1_DC_K_BASE = 42,
     SHA1_DC_K_COUNT = 17,
-    SHA1_DC_I_0 = 0,
     SHA1_DC_I_2 = SHA1_DC_K_COUNT,
     SHA1_DC_II_0 = 2 * SHA1_DC_K_COUNT,
     SHA1_DC_II_2 = 3 * SHA1_DC_K_COUNT
@@ -228,59 +241,128 @@ enum {
 uint64_t source_sha1_dc_mask(const uint32_t w[80]);
 const uint32_t *source_sha1_dc_schedule(int candidate, int *step);
 
-static bool sha1_dc_ubc_pass(const uint32_t w[80], int candidate) {
-    typedef struct {
-        int8_t left, right, shift;
-    } bit_equality;
-    static const bit_equality equal[4][4] = {
-        {{3, 0, 25}, {1, -2, 25}, {-1, -4, 25}, {-3, -6, 25}},
-        {{0, -2, 0}, {0, -4, 0}, {0, -6, 0}, {0, 1, 5}},
-        {{0, -1, 0}, {0, -2, 0}, {0, -4, 25}},
-        {{2, 4, 0}, {4, 5, 5}, {-4, -3, 5}}
-    };
-    int group = candidate / SHA1_DC_K_COUNT;
-    int k = SHA1_DC_K_BASE + candidate % SHA1_DC_K_COUNT;
-    if (k < 43 || k > 56) {
-        return true;
-    }
-    const uint32_t *p = w + k;
-    uint32_t diff = 0;
-    for (int i = 0; i < 4; i++) {
-        bit_equality test = equal[group][i];
-        diff |= p[test.left] ^ (p[test.right] << test.shift);
-    }
-    return !(diff & (1u << (group & 1 ? 6 : 29)));
-}
+typedef struct {
+    uint16_t offset;
+    uint8_t step, k, count, checks[10];
+} sha1_dc_candidate;
+
+static const sha1_dc_candidate sha1_candidates[] = {
+    [0] = {10, 52, 42, 0, {0}},
+    [1] = {9, 53, 43, 6, {0, 1, 2, 3, 4, 5}},
+    [2] = {8, 54, 44, 7, {6, 0, 1, 2, 3, 4, 5}},
+    [3] = {7, 55, 45, 7, {6, 0, 7, 2, 8, 3, 9}},
+    [4] = {6, 56, 46, 6, {6, 8, 0, 7, 2, 9}},
+    [5] = {5, 57, 47, 7, {6, 10, 11, 0, 7, 12, 9}},
+    [6] = {4, 58, 48, 9, {6, 13, 10, 11, 0, 7, 12, 14, 9}},
+    [7] = {3, 59, 49, 8, {6, 10, 13, 11, 14, 0, 7, 12}},
+    [8] = {2, 60, 50, 9, {6, 10, 13, 11, 15, 7, 12, 14, 16}},
+    [9] = {1, 61, 51, 10, {10, 6, 13, 11, 7, 12, 17, 14, 18, 16}},
+    [10] = {0, 62, 52, 9, {13, 6, 10, 11, 15, 12, 19, 14, 16}},
+    [21] = {95, 56, 46, 3, {20, 21, 22}},
+    [22] = {94, 57, 47, 3, {20, 22, 21}},
+    [23] = {93, 58, 48, 3, {20, 22, 21}},
+    [24] = {92, 59, 49, 4, {23, 24, 25, 26}},
+    [25] = {91, 60, 50, 4, {22, 23, 25, 24}},
+    [26] = {90, 65, 51, 6, {22, 20, 25, 23, 27, 28}},
+    [37] = {188, 57, 45, 6, {29, 30, 31, 32, 3, 9}},
+    [38] = {187, 58, 46, 4, {29, 30, 33, 9}},
+    [39] = {186, 59, 47, 7, {10, 29, 30, 34, 35, 9, 36}},
+    [40] = {185, 60, 48, 8, {10, 29, 30, 35, 33, 9, 36, 37}},
+    [41] = {184, 61, 49, 7, {10, 34, 29, 30, 35, 36, 37}},
+    [42] = {183, 62, 50, 7, {10, 29, 30, 35, 33, 36, 37}},
+    [43] = {182, 63, 51, 7, {10, 29, 33, 30, 35, 36, 37}},
+    [44] = {181, 64, 52, 8, {10, 30, 34, 38, 29, 36, 35, 37}},
+    [45] = {180, 65, 53, 7, {10, 39, 38, 33, 40, 36, 35}},
+    [46] = {179, 66, 54, 7, {10, 39, 38, 41, 40, 36, 35}},
+    [47] = {178, 67, 55, 9, {10, 39, 42, 38, 41, 40, 43, 36, 35}},
+    [48] = {177, 68, 56, 9, {10, 44, 39, 42, 38, 41, 40, 36, 35}},
+    [49] = {176, 69, 57, 0, {0}},
+    [50] = {175, 70, 58, 0, {0}},
+    [55] = {273, 58, 46, 4, {45, 21, 46, 47}},
+    [58] = {270, 61, 49, 6, {45, 48, 46, 47, 49, 50}},
+    [59] = {269, 62, 50, 6, {47, 48, 46, 51, 49, 50}},
+    [60] = {268, 63, 51, 6, {47, 48, 46, 51, 49, 50}},
+};
 
 uint64_t source_sha1_dc_mask(const uint32_t w[80]) {
-    uint64_t x0 = 0, x1 = 0, x2 = 0;
-    const uint64_t lanes = UINT64_C(0x100000001);
-    for (int t = 76; t >= 57; t--) {
-        uint32_t equal = ~(w[t] ^ (w[t + 1] >> 5));
-        uint64_t pair = equal | ((uint64_t)equal << 30);
-        x0 = (x0 << 1) | (pair & lanes);
-        x1 = (x1 << 1) | (pair & (lanes << 1));
-        x2 = (x2 << 1) | (pair & (lanes << 2));
+    typedef struct {
+        int8_t left, left_bit, right, right_bit, different;
+    } bit_test;
+    static const bit_test tests[] = {
+        {1, 29, 3, 29, 1}, {-4, 4, -2, 4, 1}, {-6, 4, -4, 4, 1}, {18, 1, 19, 6, 1},
+        {16, 5, 20, 30, 0}, {15, 0, 20, 30, 1}, {-4, 29, -3, 29, 0}, {-1, 29, 1, 29, 1},
+        {-10, 4, -6, 29, 0}, {15, 0, 16, 5, 1}, {-7, 29, -6, 29, 0}, {-10, 4, -7, 29, 0},
+        {-3, 29, -1, 29, 1}, {-8, 29, -7, 29, 0}, {-13, 4, -9, 29, 0}, {1, 29, 4, 29, 1},
+        {-14, 4, -13, 4, 1}, {-3, 29, 4, 29, 1}, {-16, 3, -12, 28, 0}, {-4, 29, 3, 29, 1},
+        {-7, 1, -6, 6, 1}, {15, 2, 16, 7, 1}, {-11, 1, -10, 6, 1}, {-14, 1, -13, 6, 1},
+        {-7, 1, 1, 1, 1}, {-10, 6, -9, 1, 0}, {-11, 1, -9, 1, 1}, {-14, 1, -14, 6, 0},
+        {-16, 5, -12, 30, 0}, {7, 29, 8, 29, 0}, {4, 4, 7, 29, 0}, {-9, 4, -5, 29, 0},
+        {5, 29, 7, 29, 1}, {5, 29, 8, 29, 1}, {4, 29, 7, 29, 1}, {-12, 4, -8, 29, 0},
+        {-12, 3, -8, 28, 0}, {-13, 30, -8, 28, 1}, {-16, 4, -14, 4, 1}, {-16, 4, -13, 29, 0},
+        {4, 4, 8, 29, 0}, {-18, 4, -16, 4, 1}, {-18, 4, -15, 29, 0}, {2, 4, 4, 29, 0},
+        {-16, 29, -15, 29, 0}, {-5, 1, -4, 6, 1}, {4, 6, 5, 1, 0}, {-4, 6, -3, 1, 0},
+        {-9, 6, -8, 1, 0}, {-12, 5, -8, 30, 0}, {-13, 0, -8, 30, 1}, {-5, 1, -3, 1, 1},
+    };
+#if SOURCE_HAS_ARM_CRYPTO
+    const int32x4_t shifts = {-1, 0, 1, 2};
+    const uint32x4_t lanes = {1, 2, 4, 8};
+    uint32x4_t v29 = {0}, v4 = {0}, v6 = {0}, v1 = {0};
+    for (int i = 63; i >= 35; i -= 4) {
+        uint32x4_t word = vshlq_u32(vld1q_u32(w + i), shifts);
+        v29 = vorrq_u32(vshlq_n_u32(v29, 4), vandq_u32(vshrq_n_u32(word, 28), lanes));
+        v4 = vorrq_u32(vshlq_n_u32(v4, 4), vandq_u32(vshrq_n_u32(word, 3), lanes));
+        v6 = vorrq_u32(vshlq_n_u32(v6, 4), vandq_u32(vshrq_n_u32(word, 5), lanes));
+        v1 = vorrq_u32(vshlq_n_u32(v1, 4), vandq_u32(word, lanes));
     }
-    uint64_t common = x0 | (x1 >> 4) | (x2 >> 8) | (x1 >> 9);
-    uint64_t type_ii = common | (x0 >> 4) | (x1 >> 8);
-    uint64_t mask = ((~common & 0x7ffu) << SHA1_DC_I_0)
-        | (((~common >> 32) & 0x1f0u) << SHA1_DC_I_2)
-        | ((~type_ii & 0x1fff8u) << SHA1_DC_II_0)
-        | (((~type_ii >> 32) & 0x390u) << SHA1_DC_II_2);
+    uint32_t b29 = vaddvq_u32(v29), b4 = vaddvq_u32(v4);
+    uint32_t b6 = vaddvq_u32(v6), b1 = vaddvq_u32(v1);
+#else
+    uint32_t b29 = 0, b4 = 0, b6 = 0, b1 = 0;
+    for (int i = 66; i >= 35; i--) {
+        b29 = (b29 << 1) | ((w[i] >> 29) & 1);
+        b4 = (b4 << 1) | ((w[i] >> 4) & 1);
+        b6 = (b6 << 1) | ((w[i] >> 6) & 1);
+        b1 = (b1 << 1) | ((w[i] >> 1) & 1);
+    }
+#endif
+    uint32_t adjacent = b29 ^ (b29 >> 1);
+    uint32_t across = (b4 << 3) ^ b29;
+    uint32_t both = across | adjacent;
+    uint32_t even = b6 ^ (b6 >> 2);
+    uint32_t i0 = (both >> 10) | (across >> 8) | (across >> 6) | (across >> 4);
+    uint32_t i2 = (even >> 5) | (even >> 3) | (even >> 1) | ((b6 ^ (b1 >> 1)) >> 7);
+    uint32_t ii0 = (both >> 6) | (adjacent >> 5)
+        | ((both >> 1) & ~8u)
+        | (((adjacent >> 11) | (across >> 12)) & 0x1ff8u);
+    uint32_t ii2 = (even >> 9) | (~(b1 ^ (b6 >> 1)) << 3) | (~(b1 ^ (b1 >> 4)) >> 8);
+    uint64_t mask = (~i0 & 0x7feu)
+        | ((uint64_t)(~i2 & 0x3f0u) << SHA1_DC_I_2)
+        | ((uint64_t)(~ii0 & 0x7ff8u) << SHA1_DC_II_0)
+        | ((uint64_t)(~ii2 & 0x390u) << SHA1_DC_II_2);
     for (uint64_t bits = mask; bits; bits &= bits - 1) {
-        if (!sha1_dc_ubc_pass(w, __builtin_ctzll(bits))) {
-            mask ^= bits & -bits;
+        int c = __builtin_ctzll(bits);
+        const sha1_dc_candidate *dv = &sha1_candidates[c];
+        const uint32_t *p = w + dv->k;
+        for (int i = 0; i < dv->count; i++) {
+            bit_test test = tests[dv->checks[i]];
+            uint32_t diff = (p[test.left] >> test.left_bit) ^ (p[test.right] >> test.right_bit);
+            if ((diff & 1) != (unsigned)test.different) {
+                mask ^= bits & -bits;
+                break;
+            }
         }
     }
-    return mask;
+    uint32_t i42 = (w[57] ^ (w[58] >> 5)) & ((w[60] ^ (w[61] >> 5)) >> 1)
+        & ((w[63] ^ (w[64] >> 5)) >> 2) & ((w[65] ^ (w[66] >> 5)) >> 1);
+    uint32_t ii57 = (w[72] ^ (w[73] >> 5)) & ((w[75] ^ (w[76] >> 5)) >> 1);
+    uint32_t ii58 = w[73] ^ (w[74] >> 5);
+    uint32_t last = (w[76] ^ (w[77] >> 5)) & ((ii57 & 1u) | ((ii58 & 1u) << 1));
+    return mask | (i42 & 1u) | ((uint64_t)last << 49);
 }
 
 static const uint32_t *sha1_dc_schedule(int candidate, int *step) {
-    int k = SHA1_DC_K_BASE + candidate % SHA1_DC_K_COUNT;
-    *step = k + (candidate < SHA1_DC_II_0 ? 10 : 12);
-    int group = candidate / SHA1_DC_K_COUNT;
-    return sha1_dm + sha1_offsets[group] + (sha1_last_k[group] - k);
+    *step = sha1_candidates[candidate].step;
+    return sha1_dm + sha1_candidates[candidate].offset;
 }
 
 const uint32_t *source_sha1_dc_schedule(int candidate, int *step) {
@@ -646,9 +728,7 @@ static void hash_blocks(source_hash_ctx *ctx, const uint8_t *p, size_t count) {
 #else
             bool found = sha1_dc_scalar(ctx->state, p);
 #endif
-            if (found) {
-                ctx->collision_found = true;
-            }
+            ctx->collision_found |= found;
         } else {
 #if SOURCE_ARM_RUNTIME
             compress(ctx->state, p);
