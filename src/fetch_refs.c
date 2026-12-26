@@ -16,6 +16,9 @@
 #include <time.h>
 #include <unistd.h>
 
+bool source_fetch_is_shallow(const source_oid *oid);
+bool source_fetch_publish_shallow(void);
+
 typedef struct {
     source_odb *odb;
     source_oid *tips;
@@ -180,8 +183,10 @@ static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue 
             ok = ok && want <= SOURCE_OBJ_TAG;
         } else if (ok && type == SOURCE_OBJ_COMMIT) {
             ok = source_refs_take_oid(odb, &p, &len, "tree ", &next) && (tip || has_type(odb, &next, SOURCE_OBJ_TREE));
+            bool boundary = source_fetch_is_shallow(&actual);
             source_oid id;
             while (ok && source_refs_take_oid(odb, &p, &len, "parent ", &id)) {
+                if (boundary) continue;
                 if (stop_at_parents || (u->has_old && source_oid_eq(&id, &u->old_oid))) ok = has_type(odb, &id, SOURCE_OBJ_COMMIT);
                 else ok = enqueue(q, &id);
             }
@@ -272,15 +277,16 @@ static bool matches(const char *dir, const source_fetch_ref_update *u, const cha
 
 static int fetch_head(source_buf *head, const source_fetch_ref_update *u, const char *hex, const char *url) {
     const char *kind = u->is_tag ? "tag " : "branch ";
-    const char *ref = u->remote_ref + (u->is_tag ? 10 : 11);
     const char *scheme = strstr(url, "://");
     const char *host = scheme ? scheme + 3 : url;
     const char *at = memchr(host, '@', strcspn(host, scheme ? "/" : ":/"));
     if (at) host = at + 1;
     size_t n = source_path_trim_len(host);
     if (n >= 4 && !memcmp(host + n - 4, ".git", 4)) n -= 4;
-    return source_buf_appendf(head, "%s\t%s\t%s'%s' of %.*s%.*s\n", hex, u->not_for_merge ? "not-for-merge" : "",
-                              kind, ref, scheme ? (int)(scheme + 3 - url) : 0, url, (int)n, host);
+    if (source_buf_appendf(head, "%s\t%s\t", hex, u->not_for_merge ? "not-for-merge" : "")) return SOURCE_ERR_NOMEM;
+    if (strcmp(u->remote_ref, "HEAD") && source_buf_appendf(head, "%s'%s' of ", kind, u->remote_ref + (u->is_tag ? 10 : 11)))
+        return SOURCE_ERR_NOMEM;
+    return source_buf_appendf(head, "%.*s%.*s\n", scheme ? (int)(scheme + 3 - url) : 0, url, (int)n, host);
 }
 
 int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
@@ -332,6 +338,7 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
         else rc = open_log(ref, dir, log_all_ref_updates);
         if (!rc && ref->log_fd >= 0 && !msg.len) rc = log_message(repo, remote, &msg);
     }
+    if (!rc && !source_fetch_publish_shallow()) rc = SOURCE_ERR_IO;
     for (pending_ref *ref = locks; ref < end; ref++) {
         if (ref->log_fd >= 0) {
             if (!rc) rc = append_log(ref, alg, msg.data);

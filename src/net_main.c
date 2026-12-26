@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -23,6 +24,9 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+bool source_fetch_is_shallow(const source_oid *oid);
+bool source_fetch_publish_shallow(void);
 
 enum { ERROR, UNCHANGED, FETCHED, DELEGATE };
 typedef struct {
@@ -44,6 +48,11 @@ typedef struct {
     advertised *match;
 } selection;
 
+typedef struct {
+    source_oid *ids;
+    size_t len, cap;
+} oid_list;
+
 static source_repo repo;
 static source_hash_alg alg;
 static source_net_url endpoint;
@@ -57,7 +66,11 @@ static advertised *tags;
 static char *remote, *url, *mapping, *merge_ref, *head, *result_path;
 static char **git_args;
 static enum { FOLLOW_TAGS, NO_TAGS, ALL_TAGS } tag_mode;
-static bool no_write, json, quiet, log_refs;
+static bool no_write, json, quiet, log_refs, unshallow, supports_shallow;
+static int depth;
+static struct stat shallow_stat;
+static char *shallow_path;
+static oid_list shallow, removed;
 static int lock_fd, head_fd;
 static uint64_t start;
 static source_arena arena;
@@ -354,7 +367,6 @@ static void hash_environment(source_hash_ctx *ctx) {
 static bool configure(char *key) {
     if (source_env_any("GIT_CONFIG\0GIT_CONFIG_PARAMETERS\0GIT_CONFIG_COUNT\0GIT_OBJECT_DIRECTORY\0"
                        "GIT_ALLOW_PROTOCOL\0GIT_PROTOCOL_FROM_USER\0GIT_SHALLOW_FILE\0") ||
-        source_joined_stat(repo.common_dir, "shallow", NULL, false) ||
         source_joined_stat(repo.common_dir, "modules", NULL, false) ||
         source_joined_stat(repo.common_dir, "reftable", NULL, false)) return false;
     source_hash_ctx ctx;
@@ -368,7 +380,9 @@ static bool configure(char *key) {
     alg = cfg.format;
     url = cfg.address;
     if (!eq(branch_remote, remote)) merge_ref = NULL;
-    if (url) {
+    if (url && repo.is_bare && !spec) {
+        if (!nwanted) merge_ref = "HEAD";
+    } else if (url) {
         if (!spec || strncmp(spec, "refs/heads/", 11)) return false;
         char *colon = strchr(spec, ':');
         if (!colon) return false;
@@ -615,7 +629,11 @@ static int capabilities(bool cloning) {
         char *value = strchr(line, '=');
         if (value) *value++ = 0;
         if (eq(line, "ls-refs")) refs = true;
-        if (eq(line, "fetch")) fetch = true;
+        if (eq(line, "fetch")) {
+            fetch = true;
+            while (value)
+                if (eq(strsep(&value, " "), "shallow")) supports_shallow = true;
+        }
         if (eq(line, "object-format")) {
             format_advertised = true;
             if (cloning && eq(value, "sha256")) alg = SOURCE_HASH_SHA256;
@@ -623,6 +641,7 @@ static int capabilities(bool cloning) {
         }
     }
     if (n || !response_end()) return ERROR;
+    if ((depth || shallow.len) && !supports_shallow) return DELEGATE;
     return refs && fetch && match ? UNCHANGED : DELEGATE;
 }
 
@@ -679,7 +698,8 @@ static bool list_refs(source_clone *c) {
     emit("peel", "");
     bool follow = tag_mode == ALL_TAGS || (mapping && !nwanted && tag_mode == FOLLOW_TAGS);
     if (follow) emit("ref-prefix ", "refs/tags/");
-    if (!nwanted) emit("ref-prefix ", spec ? spec : "refs/heads/");
+    bool bare_head = !c && !mapping && !nwanted;
+    if (!nwanted) emit("ref-prefix ", bare_head ? "HEAD" : spec ? spec : "refs/heads/");
     for (size_t i = 0; i < nwanted; i++) {
         emit("ref-prefix ", wanted[i].branch);
         if (!follow && wanted[i].tag) emit("ref-prefix ", wanted[i].tag);
@@ -700,9 +720,10 @@ static bool list_refs(source_clone *c) {
             continue;
         }
         bool is_tag = !strncmp(name, "refs/tags/", 10);
-        if (!is_tag && strncmp(name, "refs/heads/", 11)) continue;
+        bool is_head = bare_head && eq(name, "HEAD");
+        if (!is_tag && !is_head && (bare_head || strncmp(name, "refs/heads/", 11))) continue;
         advertised *ref = source_arena_alloc(&arena, sizeof(*ref), _Alignof(advertised));
-        if (!ref || strlen(name) >= sizeof(updates->remote_ref) || !source_refs_is_valid_branch_name(name)) return false;
+        if (!ref || strlen(name) >= sizeof(updates->remote_ref) || (!is_head && !source_refs_is_valid_branch_name(name))) return false;
         *ref = (advertised){.name = str("%s", name)};
         if (source_oid_from_hex(line, strlen(line), alg, &ref->oid) || source_oid_is_zero(&ref->oid)) return false;
         if (attr && !strncmp(attr, "peeled:", 7) &&
@@ -758,6 +779,97 @@ static void emit_oid(const char *prefix, const source_oid *oid) {
     emit(prefix, hex);
 }
 
+static int compare_oid(const void *a, const void *b) {
+    return source_oid_cmp(a, b);
+}
+
+static bool add_boundary(oid_list *list, const char *hex, size_t len) {
+    source_oid oid;
+    if (source_oid_from_hex(hex, len, alg, &oid) || source_oid_is_zero(&oid) ||
+        !source_vec_grow((void **)&list->ids, &list->cap, list->len + 1, sizeof oid, 8)) return false;
+    list->ids[list->len++] = oid;
+    return true;
+}
+
+static void sort_boundaries(oid_list *list) {
+    if (list->len < 2) return;
+    qsort(list->ids, list->len, sizeof(source_oid), compare_oid);
+    size_t n = 1;
+    for (size_t i = 1; i < list->len; i++)
+        if (!source_oid_eq(list->ids + i, list->ids + n - 1)) list->ids[n++] = list->ids[i];
+    list->len = n;
+}
+
+bool source_fetch_is_shallow(const source_oid *oid) {
+    return shallow.len && bsearch(oid, shallow.ids, shallow.len, sizeof *oid, compare_oid);
+}
+
+static bool read_shallow(void) {
+    shallow_path = str("%s/shallow", repo.common_dir);
+    if (lstat(shallow_path, &shallow_stat)) return errno == ENOENT && !unshallow;
+    uint8_t *raw;
+    size_t len, pos = 0, n;
+    const uint8_t *p;
+    if (!S_ISREG(shallow_stat.st_mode) || source_read_entire_file(shallow_path, &raw, &len)) return false;
+    bool ok = true;
+    while (ok && source_next_line(raw, len, &pos, &p, &n))
+        ok = add_boundary(&shallow, (const char *)p, n);
+    free(raw);
+    sort_boundaries(&shallow);
+    return ok && (shallow.len || !unshallow);
+}
+
+static bool shallow_info(void) {
+    int n;
+    size_t old = shallow.len;
+    while ((n = packet(false)) > 4) {
+        if (!depth) return false;
+        if (!strncmp(line, "shallow ", 8)) {
+            if (!add_boundary(&shallow, line + 8, strlen(line + 8))) return false;
+        } else if (!strncmp(line, "unshallow ", 10)) {
+            if (!add_boundary(&removed, line + 10, strlen(line + 10)) || !old ||
+                !bsearch(removed.ids + removed.len - 1, shallow.ids, old, sizeof(source_oid), compare_oid)) return false;
+        } else return false;
+    }
+    if (n != 1) return false;
+    sort_boundaries(&shallow);
+    sort_boundaries(&removed);
+    size_t keep = 0, drop = 0;
+    for (size_t i = 0; i < shallow.len; i++) {
+        if (drop < removed.len && source_oid_eq(shallow.ids + i, removed.ids + drop)) drop++;
+        else shallow.ids[keep++] = shallow.ids[i];
+    }
+    shallow.len = keep;
+    return true;
+}
+
+bool source_fetch_publish_shallow(void) {
+    if (!depth || (!shallow.len && !removed.len)) return true;
+    for (size_t i = 0; i < removed.len; i++) {
+        source_fetch_ref_update root = {.new_oid = removed.ids[i]};
+        if (source_fetch_verify_connectivity(&odb, &root, 1)) return false;
+    }
+    source_buf data = {0}, lock = {0};
+    bool ok = true;
+    for (size_t i = 0; ok && i < shallow.len; i++) {
+        source_obj_type type;
+        char hex[65];
+        source_oid_to_hex(shallow.ids + i, hex);
+        ok = !source_odb_read_header(&odb, shallow.ids + i, &type) && type == SOURCE_OBJ_COMMIT &&
+             !source_buf_appendf(&data, "%s\n", hex);
+    }
+    if (ok && !source_write_lock(shallow_path, data.data, data.len, 0644, true, &lock)) {
+        struct stat st;
+        ok = lstat(shallow_path, &st) ? errno == ENOENT && !shallow_stat.st_ino
+                                     : source_stat_matches(&st, &shallow_stat, false);
+        if (ok && !data.len) ok = !unlink(shallow_path);
+        if (source_finish_lock(lock.data, shallow_path, ok && data.len)) ok = false;
+    } else ok = false;
+    source_buf_free(&lock);
+    source_buf_free(&data);
+    return ok;
+}
+
 static bool receive_pack(void) {
     source_oid haves[64];
     size_t tips = 0;
@@ -769,6 +881,10 @@ static bool receive_pack(void) {
     if (n > 4 && eq(line, "acknowledgments")) {
         while ((n = packet(false)) > 4) {}
         if (n == 1) n = packet(false);
+    }
+    if (n > 4 && eq(line, "shallow-info")) {
+        if (!shallow_info()) return false;
+        n = packet(false);
     }
     source_pack_writer *writer;
     if (n <= 4 || !eq(line, "packfile") || source_pack_writer_begin(&writer, odb.objects_dir, alg)) return false;
@@ -795,17 +911,19 @@ static bool have_object(const source_oid *oid) {
     return !source_odb_read_header(&odb, oid, &type);
 }
 
-static bool download(Result *r, size_t first, advertised *follow) {
+static bool download(Result *r, size_t first, advertised *follow, bool deepen) {
     bool need_pack = false;
     for (size_t i = first; i < count; i++) {
         source_fetch_ref_update *u = updates + i;
-        if (!have_object(&u->new_oid)) {
+        if (deepen || !have_object(&u->new_oid)) {
             if (!need_pack) {
                 command("fetch");
                 emit("ofs-delta", "");
                 emit("thin-pack", "");
                 if (quiet || json) emit("no-progress", "");
                 if (follow) emit("include-tag", "");
+                for (size_t j = 0; j < shallow.len; j++) emit_oid("shallow ", shallow.ids + j);
+                if (deepen) emit("deepen ", str("%d", depth));
                 need_pack = true;
             }
             emit_oid("want ", &u->new_oid);
@@ -821,19 +939,20 @@ static bool download(Result *r, size_t first, advertised *follow) {
 }
 
 static int transfer_refs(Result *r, const char *key, source_clone *c) {
-    if (!connect_remote(key)) return 1;
+    if (!read_shallow() || !connect_remote(key)) return 1;
     r->outcome = capabilities(c != NULL);
     if (r->outcome == DELEGATE) return 0;
     if (r->outcome == ERROR || (c && source_odb_open(&odb, repo.common_dir, alg)) || !list_refs(c)) return 1;
     size_t branches = count;
-    if (tag_mode != ALL_TAGS && !download(r, 0, tags)) return 1;
+    if (tag_mode != ALL_TAGS && !download(r, 0, tags, depth != 0)) return 1;
     for (advertised *t = tags; t; t = t->next) {
         if (tag_mode != ALL_TAGS && !have_object(t->peeled.len ? &t->peeled : &t->oid)) continue;
         if (!listed(t, true)) return 1;
     }
-    if (!download(r, tag_mode == ALL_TAGS ? 0 : branches, NULL)) return 1;
+    if (!download(r, tag_mode == ALL_TAGS ? 0 : branches, NULL, tag_mode == ALL_TAGS && depth)) return 1;
     if (r->outcome == FETCHED && source_fetch_verify_connectivity(&odb, updates, count)) return 1;
     if (c) {
+        if (!source_fetch_publish_shallow()) return 1;
         c->refs = updates;
         c->count = count;
         c->odb = &odb;
@@ -900,7 +1019,8 @@ static int coordinate(const char *common) {
     if (!configure(key)) return delegate();
     source_hash_ctx ctx;
     source_hash_init(&ctx, SOURCE_HASH_SHA256, false);
-    hash_text(&ctx, str("%s:%d:%d:%s", key, tag_mode, no_write, !nwanted && merge_ref ? merge_ref : ""));
+    hash_text(&ctx, str("%s:%d:%d:%d:%d:%s", key, tag_mode, no_write, depth, unshallow,
+                        !nwanted && merge_ref ? merge_ref : ""));
     for (size_t i = 0; i < nwanted; i++) {
         hash_text(&ctx, wanted[i].branch);
         hash_text(&ctx, wanted[i].tag ? wanted[i].tag : "");
@@ -959,6 +1079,21 @@ static int run(int argc, char **argv) {
         if (*a == '-' && !options_done) {
             if (eq(a, "-q") || eq(a, "--quiet")) quiet = true;
             else if (eq(a, "--")) options_done = true;
+            else if (eq(a, "--depth") || !strncmp(a, "--depth=", 8)) {
+                const char *value = a + 8;
+                if (eq(a, "--depth")) {
+                    if (i + 1 == argc) return 129;
+                    value = git_args[out++] = argv[++i];
+                }
+                long n = strtol(value, NULL, 10);
+                if (unshallow || n < 1 || n > INT_MAX || value[strspn(value, "0123456789")]) return 129;
+                depth = (int)n;
+                c.single = true;
+            } else if (!cloning && eq(a, "--unshallow")) {
+                if (depth) return 129;
+                unshallow = true;
+                depth = INT_MAX;
+            } else if (cloning && !strncmp(a, "--branch=", 9)) c.branch = a + 9;
             else if (cloning) {
                 switch (source_word_index(a, "--bare\0-n\0--no-checkout\0--single-branch\0-b\0--branch\0")) {
                 case 0: c.bare = true; break;
@@ -1041,6 +1176,8 @@ int main(int argc, char **argv) {
     source_buf_free(&result);
     free(wanted);
     free(updates);
+    free(shallow.ids);
+    free(removed.ids);
     source_arena_free(&arena);
     return status;
 }
