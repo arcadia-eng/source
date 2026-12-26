@@ -30,6 +30,19 @@ typedef struct {
     char oid[65];
     uint8_t reserved[7];
 } Result;
+
+typedef struct advertised {
+    struct advertised *next;
+    char *name;
+    source_oid oid, peeled;
+    bool selected;
+} advertised;
+
+typedef struct {
+    char *branch, *tag;
+    advertised *match;
+} selection;
+
 static source_repo repo;
 static source_hash_alg alg;
 static source_net_url endpoint;
@@ -37,9 +50,13 @@ static source_net_conn *conn;
 static source_odb odb;
 static source_fetch_ref_update *updates;
 static size_t count, capacity;
-static char *remote, *url, *branch, *tag, *mapping, *merge_ref, *head, *result_path;
+static selection *wanted;
+static size_t nwanted;
+static advertised *tags;
+static char *remote, *url, *mapping, *merge_ref, *head, *result_path;
 static char **fetch_args;
-static bool no_write, no_tags, json, quiet, log_refs;
+static enum { FOLLOW_TAGS, NO_TAGS, ALL_TAGS } tag_mode;
+static bool no_write, json, quiet, log_refs;
 static int lock_fd, head_fd, peer;
 static uint64_t start;
 static source_arena arena;
@@ -65,10 +82,6 @@ static char *str(const char *fmt, ...) {
     return s;
 }
 static bool eq(const char *a, const char *b) { return a && b && !strcmp(a, b); }
-static void digest(char *out, const char *s) {
-    if (source_sha256_hex(s, strlen(s), out))
-        exit(1);
-}
 static char *runtime_dir(void) {
     const char *base = source_getenv_nonempty("XDG_RUNTIME_DIR");
     if (!base)
@@ -166,8 +179,9 @@ static bool config_file(const char *path, const char *current, source_hash_ctx *
             } else if (source_str_eq_ci(p, "fetch")) {
                 if (spec) return false;
                 spec = value + (*value == '+');
-            } else if (source_str_eq_ci(p, "tagopt") && eq(value, "--no-tags")) no_tags = true;
-            else if (!source_str_eq_ci(p, "pushurl")) return false;
+            } else if (source_str_eq_ci(p, "tagopt") && eq(value, "--no-tags")) {
+                if (tag_mode == FOLLOW_TAGS) tag_mode = NO_TAGS;
+            } else if (!source_str_eq_ci(p, "pushurl")) return false;
         } else if (source_str_eq_ci(section, "branch") && eq(subsection, current)) {
             if (source_str_eq_ci(p, "remote")) branch_remote = value;
             if (source_str_eq_ci(p, "merge")) merge_ref = value;
@@ -216,7 +230,7 @@ static bool configure(char *key) {
             (!eq(spec + 11, "*") && !source_refs_is_valid_branch_name(spec + 11))) return false;
         if (eq(spec + 11, "*")) spec = NULL;
     } else {
-        if (!branch || !strpbrk(remote, "/:")) return false;
+        if (!nwanted || !strpbrk(remote, "/:")) return false;
         url = remote;
     }
     if (source_net_parse_url(url, &endpoint)) return false;
@@ -390,51 +404,85 @@ static bool send_command(void) {
     return !frame(&peer, (uint8_t *)request.data, request.len);
 }
 
-static bool listed(char *ref, const source_oid *oid) {
-    bool is_tag = eq(ref, tag);
-    if (!is_tag && (strncmp(ref, "refs/heads/", 11) || (branch && !eq(ref, branch)) ||
-                    (!branch && spec && !eq(ref, spec)))) return true;
-    if (count && updates[0].is_tag) return !is_tag;
-    if (is_tag) count = 0;
-    if (strlen(ref) >= sizeof(updates->remote_ref) || !source_refs_is_valid_branch_name(ref) ||
-        !source_vec_grow((void **)&updates, &capacity, count + 1, sizeof(*updates), 8)) return false;
-    source_fetch_ref_update *u = &updates[count++];
-    *u = (source_fetch_ref_update){.new_oid = *oid, .is_tag = is_tag,
-                                   .not_for_merge = !branch && !eq(ref, merge_ref)};
-    strcpy(u->remote_ref, ref);
-    if (!is_tag && mapping && (!spec || eq(ref, spec))) {
-        if (strlen(mapping) + strlen(ref + 11) >= sizeof(u->local_ref)) return false;
+static bool listed(const advertised *ref, bool store_tag) {
+    const char *name = ref->name;
+    bool is_tag = !strncmp(name, "refs/tags/", 10);
+    if (!source_vec_grow((void **)&updates, &capacity, count + 1, sizeof(*updates), 8)) return false;
+    source_fetch_ref_update *u = &updates[count];
+    *u = (source_fetch_ref_update){.new_oid = ref->oid, .is_tag = is_tag,
+                                   .not_for_merge = store_tag || (!nwanted && !eq(name, merge_ref))};
+    strcpy(u->remote_ref, name);
+    if (store_tag) strcpy(u->local_ref, name);
+    else if (!is_tag && !ref->selected && mapping && (!spec || eq(name, spec))) {
+        if (strlen(mapping) + strlen(name + 11) >= sizeof(u->local_ref)) return false;
         strcpy(u->local_ref, mapping);
-        strcat(u->local_ref, ref + 11);
+        strcat(u->local_ref, name + 11);
+    }
+    if (*u->local_ref) {
         if (source_read_symref_joined(repo.common_dir, u->local_ref, NULL, 0)) return false;
         u->has_old = !source_refs_resolve_ref(repo.git_dir, repo.common_dir, alg, u->local_ref, &u->old_oid);
+        if (store_tag && u->has_old) {
+            if (tag_mode != ALL_TAGS) return true;
+            if (!source_oid_eq(&u->old_oid, &u->new_oid)) return false;
+        }
     }
-    if (!u->not_for_merge && count > 1) {
-        source_fetch_ref_update first = updates[0];
-        updates[0] = *u;
-        *u = first;
-    }
+    count++;
     return true;
 }
 
 static bool list_refs(void) {
     command("ls-refs");
-    emit("symrefs", "");
     emit("peel", "");
-    emit("ref-prefix ", branch ? branch : spec ? spec : "refs/heads/");
-    if (tag) emit("ref-prefix ", tag);
+    bool follow = tag_mode == ALL_TAGS || (mapping && !nwanted && tag_mode == FOLLOW_TAGS);
+    if (follow) emit("ref-prefix ", "refs/tags/");
+    if (!nwanted) emit("ref-prefix ", spec ? spec : "refs/heads/");
+    for (size_t i = 0; i < nwanted; i++) {
+        emit("ref-prefix ", wanted[i].branch);
+        if (!follow && wanted[i].tag) emit("ref-prefix ", wanted[i].tag);
+    }
     if (!send_command()) return false;
+    advertised **tail = &tags, *heads = NULL, **last = &heads;
     int n;
     while ((n = packet(false)) > 4) {
-        char *ref = strchr(line, ' ');
-        if (!ref) return false;
-        *ref++ = 0;
-        ref[strcspn(ref, " ")] = 0;
-        source_oid oid;
-        if (source_oid_from_hex(line, strlen(line), alg, &oid) || source_oid_is_zero(&oid) || !listed(ref, &oid))
-            return false;
+        char *name = strchr(line, ' ');
+        if (!name) return false;
+        *name++ = 0;
+        char *attr = strchr(name, ' ');
+        if (attr) *attr++ = 0;
+        bool is_tag = !strncmp(name, "refs/tags/", 10);
+        if (!is_tag && strncmp(name, "refs/heads/", 11)) continue;
+        advertised *ref = source_arena_alloc(&arena, sizeof(*ref), _Alignof(advertised));
+        if (!ref || strlen(name) >= sizeof(updates->remote_ref) || !source_refs_is_valid_branch_name(name)) return false;
+        *ref = (advertised){.name = str("%s", name)};
+        if (source_oid_from_hex(line, strlen(line), alg, &ref->oid) || source_oid_is_zero(&ref->oid)) return false;
+        if (attr && !strncmp(attr, "peeled:", 7) &&
+            source_oid_from_hex(attr + 7, strcspn(attr + 7, " "), alg, &ref->peeled)) return false;
+        for (size_t i = 0; i < nwanted; i++) {
+            selection *s = &wanted[i];
+            if (eq(name, s->tag) || (!s->match && eq(name, s->branch))) s->match = ref;
+        }
+        if (is_tag && follow) {
+            *tail = ref;
+            tail = &ref->next;
+        } else if (!is_tag && !nwanted && (!spec || eq(name, spec))) {
+            if (heads && eq(name, merge_ref)) {
+                ref->next = heads;
+                heads = ref;
+            } else {
+                *last = ref;
+                last = &ref->next;
+            }
+        }
     }
-    return !n && response_end() && (count || !branch);
+    if (n || !response_end()) return false;
+    for (size_t i = 0; i < nwanted; i++) {
+        advertised *match = wanted[i].match;
+        if (!match || !listed(match, false)) return false;
+        match->selected = true;
+    }
+    for (advertised *ref = heads; ref; ref = ref->next)
+        if (!listed(ref, false)) return false;
+    return true;
 }
 
 static void emit_oid(const char *prefix, const source_oid *oid) {
@@ -475,6 +523,26 @@ static bool receive_pack(void) {
     return !source_odb_open(&odb, repo.common_dir, alg);
 }
 
+static bool download(Result *r, size_t first) {
+    if (first == count) return true;
+    command("fetch");
+    emit("ofs-delta", "");
+    emit("thin-pack", "");
+    if (quiet || json) emit("no-progress", "");
+    if (tags && tag_mode != ALL_TAGS && !first) emit("include-tag", "");
+    bool need_pack = false;
+    for (size_t i = first; i < count; i++) {
+        source_fetch_ref_update *u = updates + i;
+        source_obj_type type;
+        if (source_odb_read_header(&odb, &u->new_oid, &type)) {
+            emit_oid("want ", &u->new_oid);
+            need_pack = true;
+        }
+        if (need_pack || !u->has_old || !source_oid_eq(&u->new_oid, &u->old_oid)) r->outcome = FETCHED;
+    }
+    return !need_pack || receive_pack();
+}
+
 static int update(Result *r, const char *key) {
     if (!no_write) {
         if (!lock_head() || source_write_file_atomic(head, "", 0, 0666)) return 1;
@@ -485,21 +553,14 @@ static int update(Result *r, const char *key) {
     r->outcome = capabilities();
     if (r->outcome == DELEGATE) return 0;
     if (r->outcome == ERROR || !list_refs()) return 1;
-    command("fetch");
-    emit("ofs-delta", "");
-    emit("thin-pack", "");
-    if (quiet || json) emit("no-progress", "");
-    bool need_pack = false;
-    for (size_t i = 0; i < count; i++) {
-        source_fetch_ref_update *u = updates + i;
+    size_t branches = count;
+    if (tag_mode != ALL_TAGS && !download(r, 0)) return 1;
+    for (advertised *t = tags; t; t = t->next) {
         source_obj_type type;
-        if (source_odb_read_header(&odb, &u->new_oid, &type)) {
-            emit_oid("want ", &u->new_oid);
-            need_pack = true;
-        }
-        if (need_pack || !u->has_old || !source_oid_eq(&u->new_oid, &u->old_oid)) r->outcome = FETCHED;
+        if (tag_mode != ALL_TAGS && source_odb_read_header(&odb, t->peeled.len ? &t->peeled : &t->oid, &type)) continue;
+        if (!listed(t, true)) return 1;
     }
-    if (need_pack && !receive_pack()) return 1;
+    if (!download(r, tag_mode == ALL_TAGS ? 0 : branches)) return 1;
     if (r->outcome == FETCHED && source_fetch_verify_connectivity(&odb, updates, count)) return 1;
     if (count) source_oid_to_hex(&updates->new_oid, r->oid);
     return !lock_head() || source_fetch_publish_refs(&repo, alg, remote, url, updates, count, no_write, log_refs, &result) != 0;
@@ -544,8 +605,14 @@ static int coordinate(const char *common) {
     int rc = source_odb_open(&odb, common, alg);
     if (rc == SOURCE_ERR_UNSUPPORTED || odb.has_promisor_pack) return delegate();
     if (rc) return finish((Result){.status = 1}, false);
-    digest(id, str("%s:%d:%d:%d:%s:%s", key, tag != NULL, no_tags, no_write, branch ? branch : "",
-                   !branch && merge_ref ? merge_ref : ""));
+    source_hash_ctx ctx;
+    source_hash_init(&ctx, SOURCE_HASH_SHA256, false);
+    hash_text(&ctx, str("%s:%d:%d:%s", key, tag_mode, no_write, !nwanted && merge_ref ? merge_ref : ""));
+    for (size_t i = 0; i < nwanted; i++) {
+        hash_text(&ctx, wanted[i].branch);
+        hash_text(&ctx, wanted[i].tag ? wanted[i].tag : "");
+    }
+    if (!hash_end(&ctx, id)) return 1;
     char *dir = str("%s/source/fetch", common);
     if (source_mkdir_p(dir, 0700))
         return finish((Result){.status = 1}, false);
@@ -574,8 +641,9 @@ static int run(int argc, char **argv) {
         return 129;
     fetch_args = argv;
     fetch_args[0] = "git";
-    int out = 2, args_count = 0;
-    char *ref = NULL;
+    int out = 2;
+    wanted = calloc((size_t)argc, sizeof(*wanted));
+    if (!wanted) return 1;
     bool unsupported = false, options_done = false;
     for (int i = 2; i < argc; i++) {
         char *a = argv[i];
@@ -590,35 +658,38 @@ static int run(int argc, char **argv) {
             if (eq(a, "--no-write-fetch-head"))
                 no_write = true;
             else if (eq(a, "--no-tags"))
-                no_tags = true;
+                tag_mode = NO_TAGS;
+            else if (eq(a, "--tags"))
+                tag_mode = ALL_TAGS;
             else if (eq(a, "-q") || eq(a, "--quiet"))
                 quiet = true;
             else
                 unsupported = true;
             if (eq(a, "--"))
                 options_done = true;
-        } else if (args_count++ == 0)
+        } else if (!remote)
             remote = a;
         else
-            ref = a;
+            wanted[nwanted++].branch = a;
     }
     fetch_args[out] = NULL;
     if (source_repo_env() || source_repo_discover(NULL, &repo))
         return delegate();
     head = str("%s/FETCH_HEAD", repo.git_dir);
     if (!remote) remote = "origin";
-    if (unsupported || args_count > 2 || strpbrk(remote, " \t\r\n") ||
+    if (unsupported || strpbrk(remote, " \t\r\n") ||
         (!strpbrk(remote, "/:") && !source_refs_is_valid_branch_name(remote))) return delegate();
-    if (ref) {
+    for (size_t i = 0; i < nwanted; i++) {
+        char *ref = wanted[i].branch;
         if (!strncmp(ref, "refs/heads/", 11)) ref += 11;
         else {
             if (!strncmp(ref, "refs/", 5) || eq(ref, "tag") || eq(ref, "HEAD") ||
                 !source_oid_from_hex(ref, strlen(ref), SOURCE_HASH_SHA1, NULL) ||
                 !source_oid_from_hex(ref, strlen(ref), SOURCE_HASH_SHA256, NULL)) return delegate();
-            tag = str("refs/tags/%s", ref);
+            wanted[i].tag = str("refs/tags/%s", ref);
         }
         if (*ref == '+' || strlen(ref) > 500 || !source_refs_is_valid_branch_name(ref)) return delegate();
-        branch = str("refs/heads/%s", ref);
+        wanted[i].branch = str("refs/heads/%s", ref);
     }
     signal(SIGPIPE, SIG_IGN);
     return coordinate(repo.common_dir);
@@ -634,6 +705,7 @@ int source_fetch_main(int argc, char **argv) {
     if (odb.objects_dir[0]) source_odb_close(&odb);
     source_buf_free(&request);
     source_buf_free(&result);
+    free(wanted);
     free(updates);
     source_arena_free(&arena);
     return status;

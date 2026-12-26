@@ -2,6 +2,7 @@ import concurrent.futures
 import http.server
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,9 @@ import threading
 src = Path(sys.argv[1]).resolve()
 requests = packs = 0
 broken = False
+fault = None
+redirects = {}
+traffic = []
 gate = threading.Event()
 gate.set()
 
@@ -28,11 +32,30 @@ class Upload(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def edge(self, code, name, value):
+        self.send_response(code)
+        self.send_header(name, value)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def record(self):
+        traffic.append((self.headers["Host"], self.path, "Authorization" in self.headers))
+
     def do_GET(self):
+        self.record()
+        base, _, suffix = self.path.partition("/info/refs")
+        if base.startswith("/private") and self.headers.get("Authorization") != "Basic dGVzdDpvaw==":
+            self.edge(401, "WWW-Authenticate", 'Basic realm="fetch"')
+            return
+        if base in redirects:
+            code, target = redirects[base]
+            self.edge(code, "Location", target + "/info/refs" + suffix)
+            return
         self.reply(self.pack("--advertise-refs"), "advertisement")
 
     def do_POST(self):
         global requests, packs
+        self.record()
         data = self.rfile.read(int(self.headers["Content-Length"]))
         if b"command=ls-refs" in data:
             requests += 1
@@ -44,7 +67,14 @@ class Upload(http.server.BaseHTTPRequestHandler):
             assert gate.wait(10)
         else:
             packs += 1
-        self.reply(self.pack("--stateless-rpc", data), "result")
+        body = self.pack("--stateless-rpc", data)
+        if fault and b"command=fetch" in data:
+            start = body.index(b"PACK") + 12
+            if fault == "truncate":
+                body = body[:-12]
+            else:
+                body = body[:start] + bytes([body[start] ^ 1]) + body[start + 1:]
+        self.reply(body, "result")
 
     def pack(self, option, data=b""):
         return subprocess.check_output(["git", "upload-pack", option, source], input=data,
@@ -54,37 +84,65 @@ class Upload(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def native(repo, *args):
-    subprocess.check_call([src, "-C", repo, "fetch", "-q", *args], timeout=20,
-                          env=dict(os.environ, PATH=""))
+def native(repo, *args, status=0):
+    p = subprocess.run([src, "-C", repo, "fetch", "-q", *args], timeout=20,
+                       env=dict(os.environ, PATH=tmp, GIT_EXEC_PATH=tmp))
+    assert not denied.exists(), denied.read_text()
+    assert p.returncode == status, (args, p.returncode)
+
+
+def parity(*args, delegated=False):
+    git(control, "-c", "protocol.version=2", "fetch", "-q", *args)
+    if delegated:
+        subprocess.check_call([src, "-C", repo, "fetch", "-q", *args], timeout=20)
+    else:
+        native(repo, *args)
+    expected = (control / ".git" / "FETCH_HEAD").read_bytes()
+    assert head.read_bytes() == expected, (head.read_bytes(), expected)
+    assert git(repo, "show-ref") == git(control, "show-ref")
 
 
 def fetch(repo):
     native(repo, "origin", "main")
 
 
-def check(repo):
+def check(*repos):
     oid = git(source, "rev-parse", "main")
-    assert git(repo, "rev-parse", "origin/main") == oid
-    data = (Path(git(repo, "rev-parse", "--absolute-git-dir")) / "FETCH_HEAD").read_text()
-    assert data == f"{oid}\t\tbranch 'main' of {url[:-4]}\n", data
-    git(repo, "fsck", "--full", "--strict")
+    for tree in repos:
+        git_dir, tracked = git(tree, "rev-parse", "--absolute-git-dir", "origin/main").splitlines()
+        assert tracked == oid
+        data = Path(git_dir, "FETCH_HEAD").read_text()
+        assert data == f"{oid}\t\tbranch 'main' of {url[:-4]}\n", data
+    git(repos[0], "fsck", "--full", "--strict")
 
 
 with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                       XDG_RUNTIME_DIR=tmp, GIT_AUTHOR_NAME="Test Author", GIT_COMMITTER_NAME="Test Author",
                       GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_EMAIL="test@example.invalid")
+    denied = Path(tmp, "denied")
+    os.environ.update(GIT_TERMINAL_PROMPT="0", NO_PROXY="*", REAL_GIT=shutil.which("git"))
+    shim = Path(tmp, "git")
+    shim.write_text('''#!/bin/sh
+if [ "${0##*/}" = git ] && [ "$1" = credential ]; then exec "$REAL_GIT" "$@"; fi
+echo "$0 $1" >> "$XDG_RUNTIME_DIR/denied"
+exit 99
+''')
+    shim.chmod(0o700)
+    for name in ("git-fetch", "git-remote-http", "git-remote-https"):
+        Path(tmp, name).symlink_to(shim)
     source = Path(tmp, "source")
     repo = Path(tmp, "clone")
+    control = Path(tmp, "control")
     git(tmp, "init", "-q", "-b", "main", source)
     text = "".join(f"line {i}\n" for i in range(5000))
     (source / "file").write_text(text)
     git(source, "add", "file")
     git(source, "commit", "-qm", "base")
-    git(tmp, "clone", "-q", source, repo)
     url = f"http://127.0.0.1:{server.server_port}/source.git"
-    git(repo, "remote", "set-url", "origin", url)
+    for clone in (repo, control):
+        git(tmp, "clone", "-q", source, clone)
+        git(clone, "remote", "set-url", "origin", url)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     head = repo / ".git" / "FETCH_HEAD"
     head.write_text("preserve")
@@ -105,6 +163,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfi
     trees = [Path(tmp, str(i)) for i in range(10)]
     for tree in trees:
         git(repo, "worktree", "add", "-q", "--detach", tree)
+    before = head.read_bytes()
     requests = 0
     gate.clear()
     with concurrent.futures.ThreadPoolExecutor(10) as pool:
@@ -113,8 +172,8 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfi
         for future in futures:
             future.result()
     assert requests == 1 and packs == 2, (requests, packs)
-    for tree in trees:
-        check(tree)
+    check(*trees)
+    assert head.read_bytes() == before
 
     broken = True
     args = [src, "-C", repo, "fetch", "-q", "origin", "main"]
@@ -134,17 +193,91 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server, tempfi
     broken = False
 
     git(source, "branch", "topic")
+    native(trees[0], "origin", "topic")
+    topic_head = Path(git(trees[0], "rev-parse", "--absolute-git-dir"), "FETCH_HEAD")
+    assert "\t\tbranch 'topic' of " in topic_head.read_text()
+    check(trees[1])
+    assert head.read_bytes() == published
     git(source, "commit", "--allow-empty", "-qm", "default")
-    native(repo, "origin")
-    for branch in ("main", "topic"):
-        oid = git(source, "rev-parse", branch)
-        assert git(repo, "rev-parse", "origin/" + branch) == oid
-        assert oid in head.read_text()
-    git(repo, "fsck", "--full", "--strict")
+    parity("origin")
+
+    git(source, "commit", "--allow-empty", "-qm", "rollback")
+    pack_dir = repo / ".git" / "objects" / "pack"
+    files = set(pack_dir.iterdir())
+    refs = git(repo, "show-ref")
+    for fault in ("truncate", "corrupt"):
+        count = packs
+        native(repo, "origin", "main", status=1)
+        assert packs == count + 1 and set(pack_dir.iterdir()) == files
+        assert git(repo, "show-ref") == refs and not head.read_bytes()
+    fault = None
+
+    base = url.removesuffix("/source.git")
+    other = base.replace("127.0.0.1", "localhost")
+    info = "/info/refs?service=git-upload-pack"
+    redirects = {"/old": (301, "/moved"), "/moved": (302, base + "/next"),
+                 "/next": (307, "/final"), "/final": (308, other + "/source.git"),
+                 "/loop": (302, "/loop"), "/private/moved": (307, other + "/public")}
+    traffic.clear()
+    native(repo, base + "/old", "main")
+    assert [path for _, path, _ in traffic] == [p + info for p in ("/old", "/moved", "/next", "/final", "/source.git")] + [
+        "/source.git/git-upload-pack"] * 2, traffic
+    traffic.clear()
+    native(repo, base + "/loop", "main", status=1)
+    assert 1 < len(traffic) <= 21
+
+    log = Path(tmp, "credentials")
+    helper = Path(tmp, "helper")
+    helper.write_text('''#!/bin/sh
+while IFS= read -r field; do
+    case "$field" in host=*) host=$field;; esac
+done
+echo "$1 $host" >> "$XDG_RUNTIME_DIR/credentials"
+if [ "$1" = get ]; then echo username=test; echo password="$TEST_PASSWORD"; fi
+''')
+    helper.chmod(0o700)
+    git(repo, "config", "credential.helper", helper)
+    host = "host=" + base.removeprefix("http://")
+    for name, password, status, action in (("good", "ok", 0, "store"), ("bad", "no", 1, "erase")):
+        log.write_text("")
+        os.environ["TEST_PASSWORD"] = password
+        native(repo, base + "/private/" + name, "main", status=status)
+        assert log.read_text().splitlines() == ["get " + host, action + " " + host], log.read_text()
+    traffic.clear()
+    log.write_text("")
+    os.environ["TEST_PASSWORD"] = "ok"
+    native(repo, base + "/private/moved", "main")
+    assert [auth for _, _, auth in traffic[:2]] == [False, True]
+    assert len(traffic) >= 4 and all(h == other.removeprefix("http://") and not auth for h, _, auth in traffic[2:]), traffic
+    assert log.read_text().splitlines() == ["get " + host]
+    git(repo, "config", "--unset", "credential.helper")
+
+    git(source, "reset", "--hard", "HEAD~2")
+    git(source, "commit", "--allow-empty", "-qm", "rewritten")
+    other_commit = git(source, "commit-tree", "HEAD^{tree}", "-m", "unrelated")
+    git(source, "tag", "other", other_commit)
+    git(source, "tag", "light")
+    git(source, "tag", "-am", "release", "release")
+    git(source, "commit", "--allow-empty", "-qm", "tip")
+    parity("origin")
+    git(source, "tag", "-am", "late", "late", "HEAD^")
+    parity("origin", "main")
+    parity("origin")
+    parity("--tags", "origin")
+    git(source, "branch", "stale")
+    parity("origin", "topic", "main", "stale", "refs/heads/stale")
+    for clone in (repo, control):
+        git(clone, "pack-refs", "--all")
+    git(source, "commit", "--allow-empty", "-qm", "loose")
+    git(source, "branch", "-f", "stale")
+    parity("origin", "stale")
+    git(source, "branch", "-D", "topic", "stale")
+    parity("--prune", "origin", delegated=True)
 
     git(source, "tag", "main")
-    fetch(repo)
-    assert "\t\ttag 'main' of " in head.read_text()
+    parity("origin", "main")
+    git(repo, "fsck", "--full", "--strict")
+
     source = Path(tmp, "sha256")
     repo = Path(tmp, "clone256")
     git(tmp, "init", "-q", "-b", "main", "--object-format=sha256", source)
