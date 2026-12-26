@@ -42,17 +42,12 @@
 
 static volatile sig_atomic_t g_source_cancel = 0;
 
-static const char *const k_git_env_vars[4] = {
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR"
-};
+static const char k_git_env_vars[] = "GIT_DIR\0GIT_WORK_TREE\0GIT_INDEX_FILE\0GIT_COMMON_DIR\0";
 
 static const char k_tf[][6] = {"false", "true"};
 static SOURCE_WT_NOINLINE void unset_git_env(void) {
-    for (size_t i = 0; i < 4; i++) {
-        unsetenv(k_git_env_vars[i]);
+    for (const char *p = k_git_env_vars; *p; p += strlen(p) + 1) {
+        unsetenv(p);
     }
 }
 
@@ -608,19 +603,14 @@ static SOURCE_WT_COLD void free_donors(source_donor_wt *donors, size_t count) {
     for (size_t i = 0; i < count; i++) {
         if (donors[i].loaded) {
             source_index_free(&donors[i].index);
-            donors[i].loaded = false;
         }
     }
 }
 
 static SOURCE_WT_COLD const char *path_basename_ptr(const char *path) {
-    size_t len = source_path_trim_len(path);
-    for (size_t i = len; i > 0; i--) {
-        if (path[i - 1] == '/') {
-            return path + i;
-        }
-    }
-    return path;
+    size_t i = source_path_trim_len(path);
+    while (i && path[i - 1] != '/') i--;
+    return path + i;
 }
 
 static SOURCE_WT_COLD int find_or_create_admin_dir(
@@ -713,15 +703,10 @@ static SOURCE_WT_COLD void extract_commit_subject(source_odb *odb, const source_
         free(data);
         return;
     }
-    const char *sep = strstr((const char *)data, "\n\n");
-    if (sep != NULL) {
+    char *sep = strstr((char *)data, "\n\n");
+    if (sep) {
         sep += 2;
-        size_t slen = strcspn(sep, "\n");
-        if (slen >= subj_sz) {
-            slen = subj_sz - 1;
-        }
-        memcpy(subj_out, sep, slen);
-        subj_out[slen] = '\0';
+        source_copy_cstr(subj_out, subj_sz, strsep(&sep, "\n"));
     }
     free(data);
 }
@@ -891,8 +876,8 @@ static SOURCE_WT_NOINLINE void emit_json_result(
 }
 
 static SOURCE_WT_COLD bool has_git_env_override(void) {
-    for (size_t i = 0; i < 4; i++) {
-        if (source_getenv_nonempty(k_git_env_vars[i]) != NULL) {
+    for (const char *p = k_git_env_vars; *p; p += strlen(p) + 1) {
+        if (source_getenv_nonempty(p) != NULL) {
             return true;
         }
     }
@@ -907,7 +892,7 @@ static SOURCE_WT_COLD int is_ambiguous_start_point(
 ) {
     if (spec == NULL || spec[0] == '\0' ||
         source_word_index(spec, "HEAD\0@\0") >= 0 ||
-        strncmp(spec, "refs/", 5) == 0 ||
+        source_strip_key_prefix(spec, "refs/") ||
         strstr(spec, "@{") != NULL ||
         strstr(spec, "..") != NULL) {
         return 0;
@@ -920,34 +905,27 @@ static SOURCE_WT_COLD int is_ambiguous_start_point(
 }
 
 static SOURCE_WT_COLD bool has_dwim_remote_branch(const char *repo_cwd, const char *branch, const char *default_remote) {
-    if (branch == NULL || branch[0] == '\0' || branch[0] == '/' || strncmp(branch, "refs/", 5) == 0) {
+    if (branch == NULL || branch[0] == '\0' || branch[0] == '/' || source_strip_key_prefix(branch, "refs/")) {
         return false;
     }
     source_buf out = {0};
     static const char *const argv[] = {"for-each-ref", "--format=%(refname:strip=2)", "refs/remotes", NULL};
     int matches = 0;
-    bool default_matched = false;
     if (source_run_git_trimmed(repo_cwd, argv, false, &out)) {
-        char *next = out.data;
-        while (*next) {
-            char *line = next;
-            next += strcspn(line, "\r\n");
-            if (*next) {
-                *next++ = '\0';
-            }
-            char *slash = strchr(line, '/');
-            if (slash != NULL && strcmp(slash + 1, branch) == 0) {
-                matches++;
-                *slash = '\0';
-                if (default_remote != NULL && default_remote[0] != '\0' && strcmp(line, default_remote) == 0) {
-                    default_matched = true;
+        char *next = out.data, *line;
+        while ((line = strsep(&next, "\r\n"))) {
+            char *remote = strsep(&line, "/");
+            if (line && !strcmp(line, branch)) {
+                if (default_remote && *default_remote && !strcmp(remote, default_remote)) {
+                    matches = 1;
                     break;
                 }
+                matches++;
             }
         }
     }
     source_buf_free(&out);
-    return matches == 1 || default_matched;
+    return matches == 1;
 }
 
 static SOURCE_WT_COLD void copy_worktree_config_filtered(const char *src_path, const char *dst_path) {
@@ -1091,7 +1069,7 @@ SOURCE_WT_COLD int source_cmd_prune(char **argv, bool dry, bool verbose, const c
     const char *args[] = {"rev-parse", disabled ? "--max-age=0" : path, "--git-common-dir", NULL};
     if ((!disabled && snprintf(path, sizeof(path), "--since=%s", expire) >= SOURCE_PATH_MAX) ||
         source_run_git_capture(NULL, args, true, &info) != 0 || !info.len ||
-        info.data[info.len - 1] != '\n' || strncmp(info.data, "--max-age=", 10) != 0) {
+        info.data[info.len - 1] != '\n' || !source_strip_key_prefix(info.data, "--max-age=")) {
         source_buf_free(&info);
         return source_run_git(NULL, (const char *const *)argv, NULL, NULL, NULL, 0);
     }
@@ -1213,7 +1191,7 @@ static SOURCE_WT_NOINLINE int delegate_git_worktree_add(const source_add_opts *o
         int idx = source_word_index(a, "--json\0--include\0--no-include\0--require-cow\0--verify\0--index-version\0");
         if (idx >= 0) {
             i += idx >= 4;
-        } else if (strncmp(a, "--verify=", 9) != 0 && strncmp(a, "--index-version=", 16) != 0) {
+        } else if (!source_strip_key_prefix(a, "--verify=") && !source_strip_key_prefix(a, "--index-version=")) {
             argv[k++] = a;
         }
     }
@@ -1272,6 +1250,8 @@ static SOURCE_WT_COLD const char *preflight_delegate_reason(const source_add_opt
     return NULL;
 }
 
+static const char delegated_hooks[] = "post-index-change\0reference-transaction\0";
+
 static SOURCE_WT_NOINLINE const char *config_delegate_reason(
     const source_config *cfg,
     const source_config_extra *extra,
@@ -1280,35 +1260,36 @@ static SOURCE_WT_NOINLINE const char *config_delegate_reason(
     bool target_mode,
     char *scratch
 ) {
-    static const struct {
-        uint16_t off;
-        uint8_t is_extra;
-        char reason[sizeof("worktree_rel_include")];
-    } k_flags[8] = {
-        {(uint16_t)offsetof(source_config, has_promisor), 0, "promisor_repo"},
-        {(uint16_t)offsetof(source_config, has_config_hooks), 0, "config_hooks"},
-        {(uint16_t)offsetof(source_config, has_reftable), 0, "reftable_repo"},
-        {(uint16_t)offsetof(source_config_extra, shared_repository), 1, "shared_repository"},
-        {(uint16_t)offsetof(source_config_extra, has_attr_tree), 1, "attr_tree"},
-        {(uint16_t)offsetof(source_config_extra, ignore_stat), 1, "ignore_stat"},
-        {(uint16_t)offsetof(source_config_extra, has_invalid_config), 1, "invalid_config"},
-        {(uint16_t)offsetof(source_config_extra, has_worktree_rel_include), 1, "worktree_rel_include"}
+    static const uint8_t offsets[] = {
+        offsetof(source_config, has_promisor),
+        offsetof(source_config, has_config_hooks),
+        offsetof(source_config, has_reftable),
+        offsetof(source_config_extra, shared_repository),
+        offsetof(source_config_extra, has_attr_tree),
+        offsetof(source_config_extra, ignore_stat),
+        offsetof(source_config_extra, has_invalid_config),
+        offsetof(source_config_extra, has_worktree_rel_include)
     };
-    const char *r = NULL;
-    for (size_t i = 0; i < 8; i++) {
-        const char *base = k_flags[i].is_extra ? (const char *)extra : (const char *)cfg;
-        if (*(const bool *)(base + k_flags[i].off)) {
-            r = k_flags[i].reason;
-            break;
+    const char *r = "promisor_repo\0config_hooks\0reftable_repo\0shared_repository\0"
+                    "attr_tree\0ignore_stat\0invalid_config\0worktree_rel_include\0";
+    for (size_t i = 0; i < sizeof(offsets); i++) {
+        const char *base = i < 3 ? (const char *)cfg : (const char *)extra;
+        if (*(const bool *)(base + offsets[i])) {
+            return target_mode ? "branch_config_delegated" : r;
         }
+        r += strlen(r) + 1;
     }
-    if (r == NULL && cfg->has_include_if &&
+    r = NULL;
+    if (cfg->has_include_if &&
         (target_mode || extra->has_onbranch_include || extra->has_gitdir_include)) {
         r = "include_if_onbranch";
-    } else if (r == NULL &&
-               (hook_exists_exec(cfg->hooks_path, common_dir, repo_cwd, "post-index-change", scratch) ||
-                hook_exists_exec(cfg->hooks_path, common_dir, repo_cwd, "reference-transaction", scratch))) {
-        r = "hook_delegated";
+    } else {
+        for (const char *p = delegated_hooks; *p; p += strlen(p) + 1) {
+            if (hook_exists_exec(cfg->hooks_path, common_dir, repo_cwd, p, scratch)) {
+                r = "hook_delegated";
+                break;
+            }
+        }
     }
     return (target_mode && r != NULL) ? "branch_config_delegated" : r;
 }
@@ -1502,7 +1483,7 @@ static SOURCE_WT_COLD long read_wt_holder(int fd, long long *started) {
     return pid;
 }
 
-static SOURCE_WT_COLD int acquire_wt_lock(add_ctx *a, bool json) {
+static SOURCE_WT_NOINLINE int acquire_wt_lock(add_ctx *a, bool json) {
     source_buf error = {0};
     int fd = open_wt_lock(a->common_dir, a->scratch, false);
     const char *path = a->scratch[0] ? a->scratch : a->common_dir;
@@ -1572,11 +1553,8 @@ static SOURCE_WT_COLD bool target_tree_has_delegated_hook(const source_config *c
     while (hp[0] == '.' && hp[1] == '/') {
         hp += 2;
     }
-    size_t hlen = strlen(hp);
-    while (hlen > 0 && hp[hlen - 1] == '/') {
-        hlen--;
-    }
-    if (hlen == 1 && hp[0] == '.') {
+    size_t hlen = source_path_trim_len(hp);
+    if (hlen == 1 && (*hp == '.' || *hp == '/')) {
         hlen = 0;
     }
     for (size_t pi = 0; pi < plan->count; pi++) {
@@ -1585,11 +1563,11 @@ static SOURCE_WT_COLD bool target_tree_has_delegated_hook(const source_config *c
             continue;
         }
         size_t mlen = pe->path_len < hlen ? pe->path_len : hlen;
-        if (mlen > 0 && memcmp(pe->path, hp, mlen) != 0) {
+        if (memcmp(pe->path, hp, mlen)) {
             continue;
         }
         if (hlen == 0 || (pe->path_len > hlen && pe->path[hlen] == '/')) {
-            if (source_word_index(pe->path + (hlen > 0 ? hlen + 1 : 0), "post-index-change\0reference-transaction\0") >= 0) {
+            if (source_word_index(pe->path + (hlen > 0 ? hlen + 1 : 0), delegated_hooks) >= 0) {
                 return true;
             }
         } else if (S_ISLNK(pe->mode) && pe->path_len > 0 && (pe->path_len == hlen || hp[pe->path_len] == '/')) {
@@ -1600,39 +1578,27 @@ static SOURCE_WT_COLD bool target_tree_has_delegated_hook(const source_config *c
 }
 
 static SOURCE_WT_COLD int register_worktree_git(add_ctx *a, const source_add_opts *opts) {
-    const char *reg_argv[24];
-    size_t rk = 0;
-    reg_argv[rk++] = "worktree";
-    reg_argv[rk++] = "add";
-    reg_argv[rk++] = "--no-checkout";
-    if (opts->quiet || opts->json_output) {
-        reg_argv[rk++] = "-q";
+    bool branch = !a->detach && a->create_new_branch;
+    bool reason = opts->lock && opts->lock_reason;
+    const char *reg_argv[] = {
+        "worktree", "add", "--no-checkout",
+        opts->quiet || opts->json_output ? "-q" : NULL,
+        opts->relative_paths_explicit ? "--relative-paths" : NULL,
+        opts->force > 0 ? "-f" : NULL,
+        opts->force > 1 ? "-f" : NULL,
+        opts->lock ? "--lock" : NULL,
+        reason ? "--reason" : NULL, reason ? opts->lock_reason : NULL,
+        a->detach ? "--detach" : "--no-guess-remote",
+        branch ? (a->overwrite_branch ? "-B" : "-b") : NULL,
+        branch ? a->target_short_branch : NULL,
+        "--", a->dest_abs, a->detach || branch ? a->target_hex : a->target_short_branch,
+        NULL
+    };
+    size_t count = 0;
+    for (size_t i = 0; i < sizeof(reg_argv) / sizeof(*reg_argv); i++) {
+        if (reg_argv[i]) reg_argv[count++] = reg_argv[i];
     }
-    if (opts->relative_paths_explicit) {
-        reg_argv[rk++] = "--relative-paths";
-    }
-    if (opts->force > 0) {
-        reg_argv[rk++] = "-f";
-        if (opts->force > 1) {
-            reg_argv[rk++] = "-f";
-        }
-    }
-    if (opts->lock) {
-        reg_argv[rk++] = "--lock";
-        if (opts->lock_reason != NULL) {
-            reg_argv[rk++] = "--reason";
-            reg_argv[rk++] = opts->lock_reason;
-        }
-    }
-    reg_argv[rk++] = a->detach ? "--detach" : "--no-guess-remote";
-    if (!a->detach && a->create_new_branch) {
-        reg_argv[rk++] = a->overwrite_branch ? "-B" : "-b";
-        reg_argv[rk++] = a->target_short_branch;
-    }
-    reg_argv[rk++] = "--";
-    reg_argv[rk++] = a->dest_abs;
-    reg_argv[rk++] = (a->detach || a->create_new_branch) ? a->target_hex : a->target_short_branch;
-    reg_argv[rk] = NULL;
+    reg_argv[count] = NULL;
     int grc = source_run_git_capture(a->repo_cwd, reg_argv, false, NULL);
     if (grc != 0) {
         a->fail_exit_code = grc;
@@ -1757,11 +1723,11 @@ static SOURCE_WT_COLD int initialize_worktree_native(add_ctx *a) {
 static SOURCE_WT_COLD const char *upstream_ref_for_new_branch(const add_ctx *a, const source_add_opts *opts) {
     const char *up_ref = a->resolved_branch_ref;
     if (up_ref[0] == '\0' &&
-        (opts->commit_ish == NULL || strcmp(opts->commit_ish, "HEAD") == 0 || strcmp(opts->commit_ish, "@") == 0) &&
-        strncmp(a->source_head_full_ref, "refs/heads/", 11) == 0) {
+        (opts->commit_ish == NULL || source_word_index(opts->commit_ish, "HEAD\0@\0") >= 0) &&
+        source_strip_key_prefix(a->source_head_full_ref, "refs/heads/")) {
         up_ref = a->source_head_full_ref;
     }
-    const char *rslash = strncmp(up_ref, "refs/remotes/", 13) == 0 ? strchr(up_ref + 13, '/') : NULL;
+    const char *rslash = source_strip_key_prefix(up_ref, "refs/remotes/") ? strchr(up_ref + 13, '/') : NULL;
     bool is_remote = rslash != NULL && source_lines_contain(
         a->cfg_extra.configured_remotes,
         a->cfg_extra.configured_remotes_len,
@@ -1770,7 +1736,7 @@ static SOURCE_WT_COLD const char *upstream_ref_for_new_branch(const add_ctx *a, 
     );
     source_auto_setup_merge m = a->cfg_extra.auto_setup_merge;
     bool ok = (m == SOURCE_ASM_TRUE && is_remote) ||
-              (m == SOURCE_ASM_ALWAYS && (is_remote || strncmp(up_ref, "refs/heads/", 11) == 0)) ||
+              (m == SOURCE_ASM_ALWAYS && (is_remote || source_strip_key_prefix(up_ref, "refs/heads/"))) ||
               (m == SOURCE_ASM_SIMPLE && is_remote && strcmp(rslash + 1, a->target_short_branch) == 0);
     return ok ? up_ref : NULL;
 }
@@ -1932,7 +1898,7 @@ static SOURCE_WT_COLD int add_worktree(add_ctx *a, const source_add_opts *opts, 
     } else if (!a->detach && opts->commit_ish == NULL) {
         branch_src = path_basename_ptr(a->dest_abs);
     } else if (!a->detach && opts->commit_ish != NULL &&
-               strncmp(opts->commit_ish, "refs/", 5) != 0 &&
+               !source_strip_key_prefix(opts->commit_ish, "refs/") &&
                source_refs_branch_exists(a->common_dir, opts->commit_ish)) {
         branch_src = opts->commit_ish;
     }
@@ -1984,7 +1950,7 @@ static SOURCE_WT_COLD int add_worktree(add_ctx *a, const source_add_opts *opts, 
     source_oid_to_hex(&a->target_commit, a->target_hex);
 
     if (opts->new_branch == NULL && !a->detach && opts->commit_ish != NULL && a->target_full_ref[0] == '\0') {
-        if (strncmp(a->resolved_branch_ref, "refs/heads/", 11) == 0 &&
+        if (source_strip_key_prefix(a->resolved_branch_ref, "refs/heads/") &&
             strcmp(a->resolved_branch_ref + 11, opts->commit_ish) == 0) {
             source_copy_cstr(a->target_full_ref, sizeof(a->target_full_ref), a->resolved_branch_ref);
             source_copy_cstr(a->target_short_branch, sizeof(a->target_short_branch), a->resolved_branch_ref + 11);
@@ -2221,11 +2187,9 @@ SOURCE_WT_COLD int source_cmd_add(const source_add_opts *opts) {
     double t_start = opts->json_output ? source_now_ms() : 0;
     source_bump_nofile();
 
-    if (opts->dest_path == NULL || opts->dest_path[0] == '\0') {
-        return fatal_err("missing worktree path");
-    }
-    if (opts->detach && opts->new_branch != NULL) {
-        return fatal_err("options '-b', '-B', and '--detach' cannot be used together");
+    if (!opts->dest_path || !*opts->dest_path) return source_error(false, "missing worktree path", 128);
+    if (opts->detach && opts->new_branch) {
+        return source_error(false, "options '-b', '-B', and '--detach' cannot be used together", 128);
     }
     const char *del_reason = preflight_delegate_reason(opts);
     if (del_reason != NULL) {

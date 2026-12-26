@@ -86,27 +86,22 @@ static SOURCE_COLD int parse_and_run_add(int argc, char **argv) {
                 continue;
             }
             if (a[1] != '-') {
-                for (size_t j = 1; a[j] != '\0'; j++) {
-                    char c = a[j];
-                    if (c == 'f') {
-                        opts.force++;
-                    } else if (c == 'd') {
-                        opts.detach = true;
-                    } else if (c == 'q') {
-                        opts.quiet = true;
-                    } else if (c == 'b' || c == 'B') {
-                        bmask |= c == 'B' ? 2u : 1u;
-                        opts.force_branch = c == 'B';
-                        opts.new_branch = a[j + 1] != '\0' ? a + j + 1 : *++arg;
-                        if (opts.new_branch == NULL) {
-                            goto bad129;
-                        }
-                        break;
-                    } else {
-                    delegate_flag:
-                        return delegate_cli_add(&opts, arg + 1, "flag_delegated");
+                for (const char *p = a + 1; *p; p++) {
+                    switch (*p) {
+                    case 'f': opts.force++; break;
+                    case 'd': opts.detach = true; break;
+                    case 'q': opts.quiet = true; break;
+                    case 'b':
+                    case 'B':
+                        opts.force_branch = *p == 'B';
+                        bmask |= 1u << opts.force_branch;
+                        opts.new_branch = p[1] ? p + 1 : *++arg;
+                        if (!opts.new_branch) goto bad129;
+                        goto next_arg;
+                    default: goto delegate_flag;
                     }
                 }
+            next_arg:
                 continue;
             }
             static const char k_bool_names[] =
@@ -141,15 +136,11 @@ static SOURCE_COLD int parse_and_run_add(int argc, char **argv) {
                 }
                 continue;
             }
-            static const char *const k_val_opts[3] = {"--reason", "--verify", "--index-version"};
-            for (int k = 0;; k++) {
-                if (k == 3) {
-                    goto delegate_flag;
-                }
-                const char *v = NULL;
-                if (!opt_val(&arg, k_val_opts[k], &v)) {
-                    continue;
-                }
+            const char *names = "--reason\0--verify\0--index-version\0";
+            for (int k = 0;; k++, names += strlen(names) + 1) {
+                if (!*names) goto delegate_flag;
+                const char *v;
+                if (!opt_val(&arg, names, &v)) continue;
                 if (v == NULL) {
                     goto bad129;
                 }
@@ -158,12 +149,12 @@ static SOURCE_COLD int parse_and_run_add(int argc, char **argv) {
                 } else if (k == 1) {
                     int vm = source_word_index(v, "stat\0hash\0");
                     if (vm < 0) {
-                            goto bad129;
+                        goto bad129;
                     }
                     opts.verify_mode = (source_verify_mode)vm;
                 } else {
                     if ((unsigned)(v[0] - '2') > 2u || v[1] != '\0') {
-                            goto bad129;
+                        goto bad129;
                     }
                     opts.index_version_override = v[0] - '0';
                 }
@@ -176,7 +167,8 @@ static SOURCE_COLD int parse_and_run_add(int argc, char **argv) {
         } else if (opts.commit_ish == NULL) {
             opts.commit_ish = a;
         } else {
-            goto delegate_flag;
+        delegate_flag:
+            return delegate_cli_add(&opts, arg + 1, "flag_delegated");
         }
     }
 
@@ -257,31 +249,25 @@ SOURCE_COLD int main(int argc, char **argv) {
         execvp("git", argv);
         return 127;
     }
-    if (ci < 0 || ci == 12) {
-        if (ci == 12) {
-            bool dry = false;
-            bool verbose = false;
-            const char *expire = "1.hour.ago";
-            char **arg = argv + 2;
-            for (; *arg; arg++) {
-                const char *a = *arg;
-                if (strcmp(a, "--dry-run") == 0) {
-                    dry = true;
-                } else if (strcmp(a, "--verbose") == 0) {
-                    verbose = true;
-                } else if (a[0] == '-' && a[1] && !a[1 + strspn(a + 1, "nv")]) {
-                    dry |= strchr(a, 'n') != NULL;
-                    verbose |= strchr(a, 'v') != NULL;
-                } else if (!opt_val(&arg, "--expire", &expire) || !expire) {
-                    break;
+    if (ci == 12) {
+        bool dry = false, verbose = false;
+        const char *expire = "1.hour.ago";
+        for (char **arg = argv + 2; *arg; arg++) {
+            const char *a = *arg;
+            if (*a != '-' || !a[1]) goto delegate;
+            if (a[1] != '-') {
+                for (a++; *a; a++) {
+                    if (*a == 'n') dry = true;
+                    else if (*a == 'v') verbose = true;
+                    else goto delegate;
                 }
-            }
-            if (!*arg && expire != NULL) {
-                return source_cmd_prune(argv, dry, verbose, expire);
-            }
+            } else if (!strcmp(a, "--dry-run")) dry = true;
+            else if (!strcmp(a, "--verbose")) verbose = true;
+            else if (!opt_val(&arg, "--expire", &expire) || !expire) goto delegate;
         }
-        source_exec_git_worktree(argc, argv);
+        return source_cmd_prune(argv, dry, verbose, expire);
     }
+    if (ci < 0) goto delegate;
     if (ci < 6) {
         if (ci < 3) {
             print_usage();
@@ -291,6 +277,8 @@ SOURCE_COLD int main(int argc, char **argv) {
         return 0;
     }
     return run_local(ci, argc, argv);
+delegate:
+    source_exec_git_worktree(argc, argv);
 }
 
 static SOURCE_COLD __attribute__((noinline)) int run_local(int ci, int argc, char **argv) {

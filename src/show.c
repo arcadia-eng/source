@@ -34,14 +34,16 @@ enum { RECURSE = 1, DIRS = 2, TREES = 4, ZERO = 8, NAMES = 16 };
 
 static const char kinds[][7] = {"", "commit", "tree", "blob", "tag"};
 
-static SOURCE_COLD bool plain(const unsigned char *name) {
-    const unsigned char *p = name;
-    while ((unsigned)*p - 32 < 95 && *p != '"' && *p != '\\')
-        p++;
-    return !*p;
-}
-
-static SOURCE_COLD bool quoted(source_buf *out, const unsigned char *name, size_t len) {
+static SOURCE_COLD bool append_name(source_buf *out, char *path, size_t len, bool zero) {
+    const unsigned char *name = (const unsigned char *)path;
+    const unsigned char *q = name;
+    if (!zero) {
+        while ((unsigned)*q - 32 < 95 && *q != '"' && *q != '\\') q++;
+    }
+    if (zero || !*q) {
+        if (!zero) path[len] = '\n';
+        return !source_buf_append(out, path, len + 1);
+    }
     if (source_buf_reserve(out, 4 * len + 3))
         return false;
     char *p = out->data + out->len;
@@ -151,15 +153,8 @@ static SOURCE_COLD bool tree(reader *r, const uint8_t *p, size_t len, source_oid
                 if (source_buf_appendf(&r->out, "%06o %s %s\t", mode, dir ? "tree" : mode == 0160000 ? "commit" : "blob", hex))
                     return false;
             }
-            if (!(flags & ZERO) && !plain((const unsigned char *)r->name)) {
-                if (!quoted(&r->out, (const unsigned char *)r->name, base + n))
-                    return false;
-            } else {
-                if (!(flags & ZERO))
-                    r->name[base + n] = '\n';
-                if (source_buf_append(&r->out, r->name, base + n + 1))
-                    return false;
-            }
+            if (!append_name(&r->out, r->name, base + n, flags & ZERO))
+                return false;
         }
         if (descend) {
             source_obj_type type;
@@ -177,6 +172,8 @@ static SOURCE_COLD bool tree(reader *r, const uint8_t *p, size_t len, source_oid
     return r != NULL;
 }
 
+static const char prefixes[][14] = {"refs/heads/", "refs/remotes/", "refs/tags/", "refs/"};
+
 static bool resolve(reader *r, const char *rev, size_t n, source_oid *oid) {
     source_hash_alg alg = r->db.hash_alg;
     if (!source_oid_from_hex(rev, n, alg, oid))
@@ -191,13 +188,12 @@ static bool resolve(reader *r, const char *rev, size_t n, source_oid *oid) {
         return !source_refs_read_head(git, common, alg, oid, NULL, 0);
     if (!source_refs_is_valid_branch_name(name))
         return false;
-    const char *prefix = "refs/\0refs/tags/\0refs/heads/\0refs/remotes/\0";
-    for (;;) {
+    static const unsigned char order[] = {3, 2, 0, 1};
+    for (size_t i = 0;; i++) {
         if (source_strip_key_prefix(name, "refs/") && !source_refs_resolve_ref(git, common, alg, name, oid))
             return true;
-        if (!*prefix || snprintf(name, sizeof(r->name), "%s%.*s", prefix, (int)n, rev) >= SOURCE_PATH_MAX)
+        if (i == sizeof(order) || snprintf(name, sizeof(r->name), "%s%.*s", prefixes[order[i]], (int)n, rev) >= SOURCE_PATH_MAX)
             break;
-        prefix += strlen(prefix) + 1;
     }
     return false;
 }
@@ -367,8 +363,6 @@ missing:
         fprintf(stderr, "fatal: Not a valid object name %s\n", rev);
     return 128;
 }
-
-static const char prefixes[][14] = {"refs/heads/", "refs/remotes/", "refs/tags/", "refs/"};
 
 static SOURCE_COLD bool number(const char *s, int *out) {
     char *end;
