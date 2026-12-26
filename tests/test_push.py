@@ -79,6 +79,39 @@ def script(path, body):
     path.chmod(0o700)
 
 
+def act_push(src, repo, remote, server, base, new):
+    env = dict(os.environ, GIT_CONFIG_COUNT="6", GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_GLOBAL=os.devnull)
+    for i, (key, value) in enumerate((("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"),
+                                      ("maintenance.auto", "false"), ("gc.auto", "0"),
+                                      ("core.quotepath", "false"), ("core.lockfilePid", "true"))):
+        env[f"GIT_CONFIG_KEY_{i}"] = key
+        env[f"GIT_CONFIG_VALUE_{i}"] = value
+    ref = "refs/heads/review"
+    control = repo.parent / "control"
+    git(repo, "init", "-q", "--bare", "--object-format=" + git(repo, "rev-parse", "--show-object-format"), control)
+    for value in (base, new, new, base, "+" + base, "+" + new, "", "f" * len(base), git(repo, "rev-parse", "HEAD^{tree}")):
+        if value == "+" + base:
+            git(repo, "config", "core.abbrev", "11")
+        args = ["-C", repo, "push", "--porcelain", "--", "origin", value + ":" + ref]
+        server.repo = control
+        expected = subprocess.run([os.environ["REAL_GIT"], *args], env=env, capture_output=True, timeout=30)
+        server.repo = remote
+        actual = subprocess.run([src, *args], env=dict(env, PATH="", GIT_EXEC_PATH=""), capture_output=True, timeout=30)
+        assert (actual.returncode, actual.stdout) == (expected.returncode, expected.stdout), (expected, actual)
+        assert git(remote, "for-each-ref", ref) == git(control, "for-each-ref", ref)
+    assert not (repo / "hook-input").exists()
+    git(repo, "config", "--unset", "core.abbrev")
+    shim = repo.parent / "git"
+    script(shim, 'test "$1" = push && exit 99\n')
+    for bad in ({"GIT_CONFIG_VALUE_0": "/tmp/evil"}, {"GIT_CONFIG_VALUE_1": "true"},
+                {"GIT_CONFIG_KEY_3": "unknown.key"}, {"GIT_CONFIG_COUNT": "6x"},
+                {"GIT_CONFIG_COUNT": "7", "GIT_CONFIG_KEY_6": "core.fsmonitor"},
+                {"GIT_CONFIG_PARAMETERS": "'core.hooksPath'='/tmp/evil'"}):
+        p = subprocess.run([src, *args], env=dict(env, PATH=str(repo.parent), **bad), timeout=20)
+        assert p.returncode == 99, (bad, p)
+    shim.unlink()
+
+
 def exercise(src, root, fmt, server=None, other=None):
     url = start(server, root / "remote") if server else None
     repo, remote = root / "client", root / "remote"
@@ -191,6 +224,8 @@ def exercise(src, root, fmt, server=None, other=None):
 
     hook = repo / ".git/hooks/pre-push"
     script(hook, 'cat >hook-input\nexit 1\n')
+    if server:
+        act_push(src, repo, remote, server, base, new)
     push("origin", "main", status=1, path=os.environ["PATH"])
     assert (repo / "hook-input").read_text().split() == ["refs/heads/main", new, "refs/heads/main", base]
     assert tip(remote) == base
