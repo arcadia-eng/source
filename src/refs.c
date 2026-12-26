@@ -31,6 +31,7 @@ static SOURCE_COLD int resolve_ref_depth(
     size_t symref_sz,
     bool holder
 ) {
+    if (symref_out && symref_sz) *symref_out = 0;
     char *owned = NULL;
     const char *ref = refname;
     int rc = SOURCE_ERR_FORMAT;
@@ -78,9 +79,6 @@ static SOURCE_COLD int resolve_ref_depth(
 }
 
 SOURCE_COLD int source_refs_read_head(const char *git_dir, const char *common_dir, source_hash_alg alg, source_oid *oid_out, char *symref_out, size_t symref_sz) {
-    if (symref_out != NULL && symref_sz > 0) {
-        symref_out[0] = '\0';
-    }
     return resolve_ref_depth(git_dir, common_dir, alg, "HEAD", oid_out, symref_out, symref_sz, false);
 }
 
@@ -155,7 +153,7 @@ static SOURCE_COLD int scan_ref_cands(
         "", "refs/", "refs/tags/", "refs/heads/", "refs/remotes/", "refs/remotes/"
     };
     if (!check_ambig) {
-        if (strcmp(name, "HEAD") == 0 || (name[0] == '@' && name[1] == '\0')) {
+        if (source_word_index(name, "HEAD\0@\0") >= 0) {
             return source_refs_read_head(git_dir, common_dir, alg, oid_out, NULL, 0);
         }
         if (source_oid_from_hex(name, strlen(name), alg, oid_out) == SOURCE_OK) {
@@ -165,7 +163,6 @@ static SOURCE_COLD int scan_ref_cands(
     char *cand = malloc(SOURCE_PATH_MAX * (branch_out ? 2u : 1u));
     if (!cand) return SOURCE_ERR_NOMEM;
     char *sym = branch_out ? cand + SOURCE_PATH_MAX : NULL;
-    bool found = false;
     int rc = SOURCE_ERR_NOTFOUND;
     for (int i = 0; i < 6; i++) {
         int n = snprintf(cand, SOURCE_PATH_MAX, "%s%s%s", prefixes[i], name, i == 5 ? "/HEAD" : "");
@@ -173,15 +170,14 @@ static SOURCE_COLD int scan_ref_cands(
             rc = SOURCE_ERR_IO;
             break;
         }
-        if (sym) *sym = 0;
         int status = resolve_ref_depth(git_dir, common_dir, alg, cand, oid_out, sym, SOURCE_PATH_MAX, false);
         if (status == SOURCE_ERR_NOMEM || status == SOURCE_ERR_IO) {
             rc = status;
             break;
         }
         if (status) continue;
-        if (check_ambig && !found) {
-            found = true;
+        if (check_ambig) {
+            check_ambig = false;
             continue;
         }
         if (branch_out && !strncmp(cand, "refs/", 5) && strncmp(cand, "refs/tags/", 10)) {
@@ -274,7 +270,7 @@ SOURCE_COLD int source_refs_resolve_commitish(
 }
 
 SOURCE_COLD bool source_refs_is_valid_branch_name(const char *branch) {
-    if (!branch || *branch == '-' || !strcmp(branch, "@") || !strcmp(branch, "HEAD")) return false;
+    if (!branch || *branch == '-' || source_word_index(branch, "HEAD\0@\0") >= 0) return false;
     const char *start = branch;
     for (const char *p = branch;; p++) {
         unsigned char ch = (unsigned char)*p;
@@ -348,7 +344,6 @@ static SOURCE_COLD int admin_read_status(void) {
 }
 
 static SOURCE_COLD int check_gitdir_ref(const char *common_dir, const char *wt_gitdir, const char *full_ref, char *cur) {
-    cur[0] = 0;
     int rc = resolve_ref_depth(wt_gitdir, common_dir, 0, "HEAD", NULL, cur, SOURCE_PATH_MAX, true);
     if (rc != SOURCE_OK) return rc;
     if (same_ref(common_dir, cur, full_ref)) return SOURCE_ERR_EXISTS;

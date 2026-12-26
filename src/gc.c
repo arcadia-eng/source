@@ -952,7 +952,7 @@ done:
     return ok;
 }
 
-static SOURCE_GC_COLD bool create_attic_snapshot(gc_ws *w, gc_wt_entry *wt) {
+static SOURCE_GC_COLD __attribute__((noinline)) bool create_attic_snapshot(gc_ws *w, gc_wt_entry *wt) {
     memset(&w->lo.m, 0, sizeof(w->lo.m));
     source_buf_reset(&w->lo.rt.b[2]);
     time_t now = time(NULL);
@@ -1130,7 +1130,7 @@ static SOURCE_GC_COLD __attribute__((noinline)) bool collect_entries(gc_ws *w, c
     return true;
 }
 
-SOURCE_GC_COLD int source_cmd_gc(const source_gc_opts *opts) {
+SOURCE_GC_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts *opts) {
     double t_start = source_now_ms();
     int rc = 0;
     gc_ws *w = ws_open(opts->json_output, &rc);

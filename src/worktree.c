@@ -259,8 +259,7 @@ static SOURCE_WT_COLD int run_post_checkout_hook(
 typedef struct {
     const char *src_wt_real;
     const char *dst_wt;
-    const source_index *src_idx;
-    const source_index *dst_idx;
+    const source_index *indexes;
     const source_pattern_rule *rules;
     size_t rule_count;
     char *rel_buf;
@@ -284,9 +283,6 @@ static SOURCE_WT_NOINLINE bool read_safe_symlink(
 }
 
 static SOURCE_WT_COLD bool index_contains_path(const source_index *idx, const char *path) {
-    if (idx == NULL || idx->count == 0) {
-        return false;
-    }
     size_t lo = 0;
     size_t hi = idx->count;
     while (lo < hi) {
@@ -304,32 +300,11 @@ static SOURCE_WT_COLD bool index_contains_path(const source_index *idx, const ch
     return false;
 }
 
-static SOURCE_WT_COLD void eval_inc_rules(
-    const source_pattern_rule *rules,
-    size_t rule_count,
-    const char *rel,
-    bool is_dir,
-    bool parent_included,
-    int parent_rule_idx,
-    bool *included_out,
-    int *rule_idx_out
+static SOURCE_WT_COLD bool any_rule_can_descend(
+    const source_pattern_rule *rules, size_t rule_count, const char *dir_rel, size_t start
 ) {
-    bool included = parent_included;
-    int rule_idx = parent_rule_idx;
-    for (size_t r = rule_idx < 0 ? 0 : (size_t)rule_idx; r < rule_count; r++) {
-        if (source_gitignore_match_path(rules[r].pat, rel, rules[r].anchored, is_dir, rules[r].dir_only)) {
-            included = !rules[r].negated;
-            rule_idx = (int)r;
-        }
-    }
-    *included_out = included;
-    *rule_idx_out = rule_idx;
-}
-
-static SOURCE_WT_COLD bool any_rule_can_descend(const source_pattern_rule *rules, size_t rule_count, const char *dir_rel, int min_rule_idx) {
-    for (size_t r = (size_t)(min_rule_idx + 1); r < rule_count; r++) {
-        if (!rules[r].negated &&
-            source_gitignore_prefix_could_match(rules[r].pat, dir_rel, rules[r].anchored)) {
+    for (size_t r = start; r < rule_count; r++) {
+        if (!rules[r].negated && (!dir_rel || source_gitignore_prefix_could_match(rules[r].pat, dir_rel, rules[r].anchored))) {
             return true;
         }
     }
@@ -349,8 +324,7 @@ static SOURCE_WT_COLD int walk_include_dir(
     inc_walk_ctx *ctx,
     int dir_fd,
     size_t base_len,
-    bool parent_included,
-    int parent_rule_idx,
+    size_t inherited,
     int depth
 ) {
     if (depth > 128 ||
@@ -369,12 +343,9 @@ static SOURCE_WT_COLD int walk_include_dir(
     struct dirent *ent;
     int rc = SOURCE_OK;
     while ((ent = readdir(d)) != NULL) {
-        if (source_is_dot_dir(ent->d_name) || strcmp(ent->d_name, ".git") == 0) {
-            continue;
-        }
         size_t nlen = strlen(ent->d_name);
         size_t rel_len = base_len + (base_len > 0 ? 1 : 0) + nlen;
-        if (rel_len >= SOURCE_PATH_MAX) {
+        if (rel_len >= SOURCE_PATH_MAX || !source_path_is_safe(ent->d_name, nlen)) {
             continue;
         }
         size_t off = base_len;
@@ -384,21 +355,25 @@ static SOURCE_WT_COLD int walk_include_dir(
         memcpy(ctx->rel_buf + off, ent->d_name, nlen + 1);
         const char *rel = ctx->rel_buf;
         struct stat st;
-        if (!source_path_is_safe(rel, rel_len) || fstatat(dir_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (fstatat(dir_fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
             continue;
         }
         bool is_dir = S_ISDIR(st.st_mode);
         if (!is_dir && !S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) {
             continue;
         }
-        bool child_inc = false;
-        int child_ridx = -1;
-        eval_inc_rules(ctx->rules, ctx->rule_count, rel, is_dir, parent_included, parent_rule_idx, &child_inc, &child_ridx);
+        size_t match = ctx->rule_count;
+        while (match > inherited) {
+            const source_pattern_rule *r = &ctx->rules[match - 1];
+            if (source_gitignore_match_path(r->pat, rel, r->anchored, is_dir, r->dir_only)) break;
+            match--;
+        }
+        bool child_inc = match && !ctx->rules[match - 1].negated;
         if (is_dir) {
-            if (child_inc || any_rule_can_descend(ctx->rules, ctx->rule_count, rel, child_ridx)) {
+            if (child_inc || any_rule_can_descend(ctx->rules, ctx->rule_count, rel, match)) {
                 int sub_fd = openat(dir_fd, ent->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                 if (sub_fd >= 0) {
-                    rc = walk_include_dir(ctx, sub_fd, rel_len, child_inc, child_ridx, depth + 1);
+                    rc = walk_include_dir(ctx, sub_fd, rel_len, match, depth + 1);
                     if (rc != SOURCE_OK) {
                         break;
                     }
@@ -407,7 +382,7 @@ static SOURCE_WT_COLD int walk_include_dir(
             continue;
         }
         struct stat st_dst;
-        if (!child_inc || index_contains_path(ctx->src_idx, rel) || index_contains_path(ctx->dst_idx, rel) ||
+        if (!child_inc || index_contains_path(ctx->indexes, rel) || index_contains_path(ctx->indexes + 1, rel) ||
             strlen(ctx->dst_wt) + 1 + rel_len >= SOURCE_PATH_MAX ||
             joined_lstat(ctx->dst_wt, rel, ctx->scratch, &st_dst)) {
             continue;
@@ -427,8 +402,7 @@ static SOURCE_WT_COLD int walk_include_dir(
 
 static SOURCE_WT_NOINLINE bool read_safe_include_file(const char *src_wt_real, const char *name, char *inc_path, uint8_t **raw_out, size_t *len_out) {
     struct stat st;
-    if (source_path_join(inc_path, SOURCE_PATH_MAX, src_wt_real, name) != SOURCE_OK ||
-        lstat(inc_path, &st) != 0) {
+    if (!joined_lstat(src_wt_real, name, inc_path, &st)) {
         return false;
     }
     if (S_ISLNK(st.st_mode) &&
@@ -475,14 +449,7 @@ static SOURCE_WT_NOINLINE int apply_include_file(
     size_t rule_count = 0;
     int prc = source_parse_pattern_rules(raw, len, 0u, &rules, &rule_count, NULL);
     free(raw);
-    bool has_positive = false;
-    for (size_t r = 0; prc == SOURCE_OK && r < rule_count; r++) {
-        if (!rules[r].negated) {
-            has_positive = true;
-            break;
-        }
-    }
-    if (prc != SOURCE_OK || !has_positive) {
+    if (prc != SOURCE_OK || !any_rule_can_descend(rules, rule_count, NULL, 0)) {
         source_free_pattern_rules(rules, rule_count);
         free(b);
         return prc;
@@ -502,8 +469,7 @@ static SOURCE_WT_NOINLINE int apply_include_file(
     memset(&ctx, 0, sizeof(ctx));
     ctx.src_wt_real = src_wt_real;
     ctx.dst_wt = dst_wt;
-    ctx.src_idx = &idxs[0];
-    ctx.dst_idx = &idxs[1];
+    ctx.indexes = idxs;
     ctx.rules = rules;
     ctx.rule_count = rule_count;
     ctx.rel_buf = src_item;
@@ -512,7 +478,7 @@ static SOURCE_WT_NOINLINE int apply_include_file(
 
     int root_fd = open(src_wt_real, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (root_fd >= 0) {
-        (void)walk_include_dir(&ctx, root_fd, 0, false, -1, 0);
+        (void)walk_include_dir(&ctx, root_fd, 0, 0, 0);
     }
 
     if (ctx.stdin_buf.len > 0) {
@@ -527,8 +493,7 @@ static SOURCE_WT_NOINLINE int apply_include_file(
                 struct stat st;
                 struct stat pst;
                 if (sl == 0 ||
-                    source_path_join(src_item, SOURCE_PATH_MAX, src_wt_real, key) != SOURCE_OK ||
-                    lstat(src_item, &st) != 0 ||
+                    !joined_lstat(src_wt_real, key, src_item, &st) ||
                     source_path_join(dst_item, SOURCE_PATH_MAX, dst_wt, key) != SOURCE_OK ||
                     source_path_dirname(dst_item, p, SOURCE_PATH_MAX) != SOURCE_OK ||
                     source_mkdir_p(p, 0777) != SOURCE_OK ||
@@ -672,7 +637,7 @@ static SOURCE_WT_COLD int find_or_create_admin_dir(
         admin_dir_out[0] = '\0';
         return SOURCE_ERR_IO;
     }
-    size_t wlen = source_path_trim_len(admin_dir_out);
+    size_t wlen = strlen(admin_dir_out);
     if (wlen + 2 >= admin_sz) {
         admin_dir_out[0] = '\0';
         return SOURCE_ERR_FORMAT;
@@ -750,8 +715,7 @@ static SOURCE_WT_COLD void extract_commit_subject(source_odb *odb, const source_
     const char *sep = strstr((const char *)data, "\n\n");
     if (sep != NULL) {
         sep += 2;
-        const char *nl = strchr(sep, '\n');
-        size_t slen = nl != NULL ? (size_t)(nl - sep) : strlen(sep);
+        size_t slen = strcspn(sep, "\n");
         if (slen >= subj_sz) {
             slen = subj_sz - 1;
         }
@@ -809,10 +773,7 @@ static SOURCE_WT_COLD int run_attr_checkout_hybrid(
             }
         }
     }
-    if (stdin_paths.len == 0) {
-        source_buf_free(&stdin_paths);
-        return SOURCE_OK;
-    }
+    if (!stdin_paths.len) return SOURCE_OK;
     const char *argv[] = {"--git-dir", wt_git_dir, "--work-tree", dest_root, "checkout-index", "-f", "--stdin", "-z", NULL};
     int rc = source_run_git(dest_root, argv, NULL, NULL, stdin_paths.data, stdin_paths.len);
     source_buf_free(&stdin_paths);
@@ -944,7 +905,7 @@ static SOURCE_WT_COLD int is_ambiguous_start_point(
     const char *spec
 ) {
     if (spec == NULL || spec[0] == '\0' ||
-        strcmp(spec, "HEAD") == 0 || strcmp(spec, "@") == 0 ||
+        source_word_index(spec, "HEAD\0@\0") >= 0 ||
         strncmp(spec, "refs/", 5) == 0 ||
         strstr(spec, "@{") != NULL ||
         strstr(spec, "..") != NULL) {
@@ -1125,7 +1086,7 @@ SOURCE_WT_COLD int source_cmd_prune(char **argv, bool dry, bool verbose, const c
     int rc = 0;
     int guard = -1;
     argv[0] = "worktree";
-    bool disabled = source_str_eq_ci(expire, "never") || source_str_eq_ci(expire, "false");
+    bool disabled = source_word_index_ci(expire, "never\0false\0") >= 0;
     const char *args[] = {"rev-parse", disabled ? "--max-age=0" : path, "--git-common-dir", NULL};
     if ((!disabled && snprintf(path, sizeof(path), "--since=%s", expire) >= SOURCE_PATH_MAX) ||
         source_run_git_capture(NULL, args, true, &info) != 0 || !info.len ||
@@ -1137,11 +1098,7 @@ SOURCE_WT_COLD int source_cmd_prune(char **argv, bool dry, bool verbose, const c
     char *end;
     time_t cutoff = (time_t)strtoll(info.data + 10, &end, 10);
     const char *common = end + 1;
-    if (*end != '\n' || !*common) {
-        rc = 1;
-        goto done;
-    }
-    if (g_source_cancel) {
+    if (*end != '\n' || !*common || g_source_cancel) {
         rc = 1;
         goto done;
     }
@@ -1537,8 +1494,7 @@ static SOURCE_WT_COLD long read_wt_holder(int fd, long long *started) {
     char *end;
     errno = 0;
     long pid = strtol(info + 4, &end, 10);
-    if (pid <= 0 || pid > INT_MAX || errno != 0 ||
-        (*end != '\0' && *end != ' ' && *end != '\n' && *end != '\r' && *end != '\t')) {
+    if (pid <= 0 || pid > INT_MAX || errno != 0 || !strchr(" \n\r\t", *end)) {
         return 0;
     }
     (void)sscanf(end, " started=%10lld", started);
@@ -1667,14 +1623,10 @@ static SOURCE_WT_COLD int register_worktree_git(add_ctx *a, const source_add_opt
             reg_argv[rk++] = opts->lock_reason;
         }
     }
-    if (a->detach) {
-        reg_argv[rk++] = "--detach";
-    } else {
-        reg_argv[rk++] = "--no-guess-remote";
-        if (a->create_new_branch) {
-            reg_argv[rk++] = a->overwrite_branch ? "-B" : "-b";
-            reg_argv[rk++] = a->target_short_branch;
-        }
+    reg_argv[rk++] = a->detach ? "--detach" : "--no-guess-remote";
+    if (!a->detach && a->create_new_branch) {
+        reg_argv[rk++] = a->overwrite_branch ? "-B" : "-b";
+        reg_argv[rk++] = a->target_short_branch;
     }
     reg_argv[rk++] = "--";
     reg_argv[rk++] = a->dest_abs;
@@ -1856,7 +1808,7 @@ static SOURCE_WT_COLD void emit_add_summary(add_ctx *a, const source_add_opts *o
             stderr,
             "Preparing worktree (%s%.*s%s)\nHEAD is now at %.7s %s\n",
             a->detach ? "detached HEAD " : (a->create_new_branch ? "new branch '" : "checking out '"),
-            a->detach ? 7 : (int)strlen(a->target_short_branch),
+            a->detach ? 7 : -1,
             a->detach ? a->target_hex : a->target_short_branch,
             a->detach ? "" : "'",
             a->target_hex,

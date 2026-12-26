@@ -323,7 +323,7 @@ SOURCE_COLD int source_path_join(char *out, size_t out_sz, const char *a, const 
     return SOURCE_OK;
 }
 
-static SOURCE_COLD int copy_path(char *out, size_t size, const char *path, size_t len) {
+static SOURCE_COLD __attribute__((noinline)) int copy_path(char *out, size_t size, const char *path, size_t len) {
     if (len >= size) return SOURCE_ERR_FORMAT;
     memmove(out, path, len);
     out[len] = 0;
@@ -1086,7 +1086,7 @@ SOURCE_COLD bool source_next_line(const uint8_t *raw, size_t len, size_t *pos_io
 }
 
 static SOURCE_COLD int word_index(const char *s, const char *words, bool icase) {
-    size_t len = strlen(s);
+    size_t len = icase ? strlen(s) : 0;
     for (int i = 0; *words; i++, words += strlen(words) + 1) {
         if (icase ? source_str_eq_ci_n(s, len, words) : !strcmp(s, words)) return i;
     }
@@ -1429,21 +1429,20 @@ SOURCE_COLD int source_scan_packed_refs(const char *common_dir, const char *refn
         size_t hlen = (size_t)(sp - line);
         const char *ref = (const char *)(sp + 1);
         size_t clen = l - hlen - 1;
-        size_t m = (mode == 1 && clen < rlen) ? clen : rlen;
-        if (clen >= m && memcmp(ref, refname, m) == 0) {
-            bool match;
-            if (mode == 0) {
-                source_hash_alg a = alg != 0 ? (source_hash_alg)alg
-                    : (hlen == SOURCE_OID_SHA256_RAWSZ * 2 ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1);
-                match = clen == rlen && source_oid_from_hex((const char *)line, hlen, a, oid_out) == SOURCE_OK;
-            } else {
-                match = mode != 1 || (clen != rlen && (clen > rlen ? ref[m] : refname[m]) == '/');
-            }
-            if (match) {
-                found = SOURCE_OK;
-                break;
-            }
+        size_t m = rlen;
+        if (mode == 1) {
+            if (clen == rlen) continue;
+            if (clen < rlen) m = clen;
+            if ((clen > rlen ? ref : refname)[m] != '/') continue;
+        } else if (clen < rlen || (!mode && clen != rlen)) continue;
+        if (memcmp(ref, refname, m)) continue;
+        if (!mode) {
+            source_hash_alg a = alg ? (source_hash_alg)alg
+                : (hlen == SOURCE_OID_SHA256_RAWSZ * 2 ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1);
+            if (source_oid_from_hex((const char *)line, hlen, a, oid_out)) continue;
         }
+        found = SOURCE_OK;
+        break;
     }
     free(raw);
     return found;

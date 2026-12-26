@@ -905,7 +905,7 @@ static SOURCE_DEDUPE_NOINLINE bool acl_check_or_clear(int fd, bool clear) {
     return ok;
 }
 
-static SOURCE_DEDUPE_COLD int apply_dedupe_darwin(
+static SOURCE_DEDUPE_NOINLINE int apply_dedupe_darwin(
     int donor_dirfd,
     const char *donor_name,
     int dst_dirfd,
@@ -1228,7 +1228,7 @@ static SOURCE_DEDUPE_COLD bool fs_may_support_dedupe(const char *fs) {
 }
 #endif
 
-SOURCE_DEDUPE_COLD int source_dedupe_run(
+SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
     const char *start_dir,
     const source_dedupe_opts *opts,
     source_dedupe_report *report_out,
