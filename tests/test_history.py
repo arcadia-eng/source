@@ -57,7 +57,9 @@ def sandbox():
     count = ("rev-list", "--count", "HEAD")
     review("refs/heads/x", **env)
     native(*count, **env)
-    native("merge-base", "--is-ancestor", "x", "HEAD", **env)
+    native("merge-base", "--is-ancestor", "--", "x", "HEAD", **env)
+    native("rev-parse", "--verify", "--end-of-options", "origin/main^{commit}", **env)
+    native("rev-parse", "--show-toplevel", **env)
     params = " ".join(f"'{key}'='{value}'" for key, value in pairs)
     native(*count, GIT_CONFIG_PARAMETERS=params)
     native(*count, GIT_CONFIG_PARAMETERS="'CORE.HOOKSPATH=/dev/null'", **env)
@@ -78,10 +80,28 @@ def commit(name, when, *parents):
     return Path(".git/objects") / oid[:2] / oid[2:]
 
 
+def queries(*directory):
+    native(*directory, "rev-parse", "--git-dir", "--git-common-dir", "--is-inside-work-tree", "--is-bare-repository")
+    for flag in ("--show-toplevel", "--abbrev-ref HEAD", "--symbolic-full-name HEAD", "--verify HEAD"):
+        native(*directory, "rev-parse", *flag.split())
+
+
+def revisions():
+    head = git("rev-parse", "HEAD").strip().decode()
+    for rev in ("HEAD", "main", "refs/heads/main", "origin/main", "release", "release^{}",
+                "refs/tags/release^{tree}", "release^{commit}", head, head[:9], head[:12].upper(),
+                TREE + "^{tree}", "absent"):
+        native("rev-parse", "--verify", "--end-of-options", rev)
+    native("rev-parse", "--verify", "--quiet", "absent")
+    assert run(SRC, "rev-parse", "--verify", "-q", TREE + "^{commit}", PATH="") == (1, b"", b"")
+
+
 def ranges():
     for a, b in (("topic", "HEAD"), ("HEAD", "topic"), ("HEAD", "HEAD"),
                  ("x", "y"), ("right", "x"), ("x", "island")):
-        native("merge-base", "--is-ancestor", a, b)
+        native("merge-base", "--is-ancestor", "--", a, b)
+        native("rev-list", "--reverse", f"{a}...{b}")
+        native("log", "--oneline", "--no-merges", f"{a}...{b}")
         native("rev-list", "--left-right", "--count", f"{a}...{b}")
     native("rev-list", "--count", "HEAD")
     native("rev-list", "--count", "left..HEAD")
@@ -93,7 +113,14 @@ def ranges():
 
 def answers():
     ranges()
+    revisions()
+    native("merge-base", "--", "x", "HEAD")
     native("rev-list", "--count", "--first-parent", "HEAD")
+    native("rev-list", "--count", "--no-merges", "HEAD")
+    native("rev-list", "--merges", "--reverse", "-n2", "HEAD")
+    native("rev-list", "--left-right", "--count", "--no-merges", "x...topic")
+    native("rev-list", "--count", "x...topic")
+    native("log", "--first-parent", "--merges", "--reverse", "--oneline", "--max-count=2", "HEAD")
     native("rev-list", "HEAD", "--not", "right")
     native("rev-list", "--first-parent", "-3", "HEAD")
     for a, b in (("x", "y"), ("HEAD", "left"), ("HEAD", "island")):
@@ -106,6 +133,8 @@ def answers():
 def exercise(alg):
     global TREE
     git("init", "-q", "-b", "main", "--object-format=" + alg)
+    queries()
+    native("rev-parse", "--verify", "-q", "HEAD")
     fallback("merge-base", "--is-ancestor", "HEAD", "HEAD")
     TREE = git("mktree").strip().decode()
     commit("root", 1)
@@ -116,6 +145,16 @@ def exercise(alg):
     commit("y", 7, "right", "left")
     commit("topic", 5, "root")
     commit("main", 8, "x", "y", "topic")
+    git("update-ref", "refs/remotes/origin/main", "main")
+    git("tag", "-a", "release", "-m", "release")
+    queries()
+    Path("a/b").mkdir(parents=True)
+    queries("-C", "a/b")
+    git("worktree", "add", "-q", "--detach", "linked")
+    queries("-C", "linked")
+    git("clone", "-q", "--bare", ".", "bare")
+    queries("-C", "bare")
+    revisions()
     fallback("merge-base", "--is-ancestor", "HEAD", "missing")
     fallback("rev-list", "--left-right", "--count", "missing...HEAD")
     ranges()
@@ -123,8 +162,8 @@ def exercise(alg):
     commit("above", 2, "main")
     commit("main", 9, "above", "right")
     fallback("rev-list", "--count", "HEAD..topic")
+    sandbox()
     if alg == "sha1":
-        sandbox()
         answers()
         git("commit-graph", "write", "--reachable", "--split=no-merge")
         answers()
@@ -148,6 +187,7 @@ def refuse():
     for path in (".git/shallow", ".git/info/grafts"):
         Path(path).write_bytes(git("rev-parse", "x"))
         fallback(*count)
+        fallback("rev-parse", "--verify", "HEAD")
         fallback("merge-base", "--is-ancestor", "root", "x")
         fallback("rev-list", "--left-right", "--count", "x...y")
         Path(path).unlink()
@@ -213,6 +253,7 @@ def refuse():
     git("replace", "x", "island")
     git("pack-refs", "--all")
     fallback("merge-base", "--is-ancestor", "left", "x")
+    fallback("rev-parse", "--verify", "x^{commit}")
 
 
 for algorithm in ("sha1", "sha256"):

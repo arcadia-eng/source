@@ -12,6 +12,96 @@
 #include <string.h>
 #include <unistd.h>
 
+typedef struct {
+    const uint8_t *fan, *ids;
+    size_t count;
+} oid_index;
+
+static bool next_index(source_odb *odb, size_t *i, oid_index *index) {
+    while (*i < odb->pack_count) {
+        const source_pack *p = &odb->packs[(*i)++];
+        if (p->covered || !p->obj_count)
+            continue;
+        if (p->idx_version != 2)
+            return false;
+        index->fan = p->idx_map + 8;
+        index->ids = index->fan + 1024;
+        index->count = p->obj_count;
+        return true;
+    }
+    if ((*i)++ == odb->pack_count && odb->midx) {
+        index->fan = odb->midx->oidf;
+        index->ids = odb->midx->oidl;
+        index->count = source_get_be32(index->fan + 1020);
+        return true;
+    }
+    index->count = 0;
+    return true;
+}
+
+int source_history_expand(source_odb *odb, const char *name, source_oid *oid);
+
+int source_history_expand(source_odb *odb, const char *name, source_oid *oid) {
+    size_t n = strlen(name), full = source_oid_hexsz(odb->hash_alg);
+    if (n < 4 || n >= full)
+        return SOURCE_ERR_NOTFOUND;
+    char hex[SOURCE_OID_MAX_HEXSZ + 1];
+    memcpy(hex, name, n);
+    memset(hex + n, '0', full - n);
+    source_oid low;
+    if (source_oid_from_hex(hex, full, odb->hash_alg, &low))
+        return SOURCE_ERR_NOTFOUND;
+    if (source_odb_index(odb) || odb->alt_count)
+        return SOURCE_ERR_UNSUPPORTED;
+    source_oid_to_hex(&low, hex);
+    char dir[] = {hex[0], hex[1], 0};
+    DIR *d = source_opendir_joined(odb->objects_dir, dir, NULL, 0);
+    int rc = SOURCE_ERR_NOTFOUND;
+    if (d) {
+        errno = 0;
+        struct dirent *entry;
+        while ((entry = readdir(d))) {
+            const char *s = entry->d_name;
+            if (strncmp(s, hex + 2, n - 2) || strlen(s) != full - 2)
+                continue;
+            memcpy(hex + 2, s, full - 2);
+            source_oid id;
+            if (source_oid_from_hex(hex, full, odb->hash_alg, &id))
+                continue;
+            if (!rc) {
+                closedir(d);
+                return SOURCE_ERR_EXISTS;
+            }
+            *oid = id;
+            rc = 0;
+        }
+        int error = errno;
+        if (closedir(d) || error)
+            return SOURCE_ERR_IO;
+    } else if (errno != ENOENT) {
+        return SOURCE_ERR_IO;
+    }
+    size_t i = 0;
+    oid_index index;
+    for (;;) {
+        if (!next_index(odb, &i, &index))
+            return SOURCE_ERR_UNSUPPORTED;
+        if (!index.count)
+            return rc;
+        size_t start = source_oid_lower_bound(&low, index.fan, index.ids);
+        for (size_t j = start; j < index.count; j++) {
+            const uint8_t *id = index.ids + j * low.len;
+            if (memcmp(id, low.bytes, n / 2) || (n % 2 && (id[n / 2] & 0xf0) != low.bytes[n / 2]))
+                break;
+            if (!rc && memcmp(oid->bytes, id, low.len))
+                return SOURCE_ERR_EXISTS;
+            memcpy(oid->bytes, id, low.len);
+            oid->len = low.len;
+            rc = 0;
+        }
+    }
+}
+
 static void extend_oid(const source_oid *id, const uint8_t *other, size_t *width) {
     size_t byte = 0;
     while (byte < id->len && id->bytes[byte] == other[byte])
@@ -80,16 +170,20 @@ static void *scan_loose(void *arg) {
 static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t count,
                        commit **rows, const source_oid *ids) {
     size_t full = source_oid_hexsz(odb->hash_alg);
-    source_midx *m = odb->midx;
-    size_t indexed = m ? source_get_be32(m->oidf + 1020) : 0;
-    size_t packed = indexed;
-    for (size_t i = 0; i < odb->pack_count; i++) {
-        const source_pack *p = &odb->packs[i];
-        if (p->covered)
-            continue;
-        if (p->idx_version != 2)
+    size_t pos = 0, packed = 0;
+    oid_index index;
+    for (size_t i = 0; i < count; i++)
+        names[i].width = 0;
+    for (;;) {
+        if (!next_index(odb, &pos, &index))
             return false;
-        packed += p->obj_count;
+        if (!index.count)
+            break;
+        packed += index.count;
+        for (size_t i = 0; i < count; i++) {
+            const source_oid *id = rows ? &rows[i]->oid : &ids[i];
+            neighbors(id, index.fan, index.ids, index.count, &names[i].width);
+        }
     }
     if (!width) {
         width = 7;
@@ -102,16 +196,8 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
         short_name *n = names + i;
         const source_oid *id = rows ? &rows[i]->oid : &ids[i];
         source_oid_to_hex(id, n->hex);
-        n->width = width;
-        if (m)
-            neighbors(id, m->oidf, m->oidl, indexed, &n->width);
-        for (size_t j = 0; j < odb->pack_count; j++) {
-            const source_pack *p = &odb->packs[j];
-            if (p->covered)
-                continue;
-            const uint8_t *fan = p->idx_map + 8;
-            neighbors(id, fan, fan + 1024, p->obj_count, &n->width);
-        }
+        if (n->width < width)
+            n->width = width;
         if (n->width == full)
             continue;
         n->next = scan.buckets[id->bytes[0]];
