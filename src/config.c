@@ -7,7 +7,6 @@
 #include "config.h"
 #include "util.h"
 
-#include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,7 +20,7 @@ typedef struct {
     const char *git_dir;
     const char *logical_git_dir;
     const char *target_branch;
-    char *scratch;
+    char (*scratch)[SOURCE_PATH_MAX];
     bool in_worktree_cfg;
     bool invalid;
 } cfg_parse_ctx;
@@ -38,9 +37,7 @@ SOURCE_COLD void source_config_init(source_config *cfg) {
 
 static SOURCE_COLD void reset_cfg_state(source_config *cfg, source_config_extra *extra) {
     source_config_init(cfg);
-    if (extra != NULL) {
-        memset(extra, 0, sizeof(*extra));
-    }
+    if (extra) memset(extra, 0, sizeof(*extra));
 }
 
 static SOURCE_COLD bool parse_cfg_bool(const char *v, bool fallback, source_config_extra *extra) {
@@ -58,74 +55,85 @@ SOURCE_COLD bool source_config_parse_bool(const char *v, bool fallback) {
     return parse_cfg_bool(v, fallback, NULL);
 }
 
-static SOURCE_COLD void mark_complex_if(source_config *cfg, source_config_extra *extra) {
-    cfg->has_include_if = true;
-    if (extra != NULL) {
-        extra->has_onbranch_include = true;
-    }
-}
-
-static SOURCE_COLD __attribute__((noinline)) bool match_dir_glob(const char *pattern, const char *target, bool icase) {
-    if (!target || !*target || !*pattern) {
-        return false;
-    }
-    size_t plen = strlen(pattern);
-    if (plen + 3 > SOURCE_PATH_MAX) {
-        return false;
-    }
-    if (!icase && pattern[plen - 1] != '/') {
-        return source_gitignore_match_path(pattern, target, true, false, false);
-    }
-    size_t tlen = strlen(target);
-    char *mem = malloc(plen + tlen + 4);
-    if (mem == NULL) {
-        return false;
-    }
-    memcpy(mem, pattern, plen + 1);
-    if (mem[plen - 1] == '/') {
-        memcpy(mem + plen, "**", 3);
-        plen += 2;
-    }
-    char *tbuf = mem + plen + 1;
-    memcpy(tbuf, target, tlen + 1);
-    if (icase) {
-        source_ascii_tolower_buf(mem, plen);
-        source_ascii_tolower_buf(tbuf, tlen);
-    }
-    bool ok = source_gitignore_match_path(mem, tbuf, true, false, false);
-    free(mem);
-    return ok;
-}
-
-static SOURCE_COLD __attribute__((noinline)) bool gitdir_pattern_matches(
-    const char *base_file,
-    const char *pattern,
-    const cfg_parse_ctx *ctx,
-    bool icase
-) {
-    if (!*pattern) return false;
-    char *buf = ctx->scratch;
+static SOURCE_COLD bool include_matches(cfg_parse_ctx *ctx, const char *base_file, const char *sub,
+                                        bool worktree, bool relative) {
+    source_config_extra *extra = ctx->extra;
+    size_t n = strlen(sub);
+    if (n >= SOURCE_PATH_MAX - 8 || source_has_complex_wildmatch(sub, n, false)) goto complex;
+    char *buf = ctx->scratch[0];
+    char *glob = ctx->scratch[1];
     size_t prefix = 0;
-    if (pattern[0] == '.' && pattern[1] == '/') {
-        if (!base_file || source_path_realpath(base_file, buf, SOURCE_PATH_MAX)) return false;
-        char *slash = strrchr(buf, '/');
-        if (!slash) return false;
-        slash[1] = 0;
-        prefix = (size_t)(slash + 1 - buf);
-        pattern += 2;
-    } else if (pattern[0] == '~' && pattern[1] == '/') {
-        if (!source_resolve_tilde_path(pattern, NULL, true, buf, SOURCE_PATH_MAX)) return false;
-        pattern = buf;
-    } else if (*pattern != '/') {
-        snprintf(buf, SOURCE_PATH_MAX, "**/%s", pattern);
-        pattern = buf;
+    bool branch = source_str_prefix_ci(sub, "onbranch:");
+    bool icase = false;
+    const char *pattern;
+    if (branch) {
+        pattern = sub + 9;
+        if (*pattern == '/') goto complex;
+        if (extra) extra->has_onbranch_include = true;
+        if (relative) extra->has_worktree_rel_include = true;
+    } else {
+        icase = source_str_prefix_ci(sub, "gitdir/i:");
+        if (!icase && !source_str_prefix_ci(sub, "gitdir:")) {
+            ctx->cfg->has_include_if = true;
+            return false;
+        }
+        pattern = sub + (icase ? 9 : 7);
+        if (icase && strchr(pattern, '[')) goto complex;
+        bool local = pattern[0] == '.' && pattern[1] == '/';
+        bool tilde = pattern[0] == '~' && pattern[1] == '/';
+        if (tilde) {
+            const char *home = getenv("HOME");
+            if (home) {
+                size_t len = strlen(home);
+                if (!len || home[len - 1] == '/' || source_has_complex_wildmatch(home, len, icase)) goto complex;
+            }
+        }
+        if (extra) extra->has_gitdir_include = true;
+        if (local && worktree) relative = true;
+        if (relative) extra->has_worktree_rel_include = true;
+        if (!*pattern) return false;
+        if (local) {
+            if (!base_file || source_path_realpath(base_file, buf, SOURCE_PATH_MAX)) return false;
+            char *slash = strrchr(buf, '/');
+            if (!slash) return false;
+            slash[1] = 0;
+            prefix = (size_t)(slash + 1 - buf);
+            pattern += 2;
+        } else if (tilde) {
+            if (!source_resolve_tilde_path(pattern, NULL, true, buf, SOURCE_PATH_MAX)) return false;
+            pattern = buf;
+        } else if (*pattern != '/') {
+            snprintf(buf, SOURCE_PATH_MAX, "**/%s", pattern);
+            pattern = buf;
+        }
     }
-    for (int k = 0; k < 2; k++) {
-        const char *gd = k ? ctx->logical_git_dir : ctx->git_dir;
-        if (!gd || !*gd) continue;
-        if (prefix && !(icase ? source_str_prefix_ci(gd, buf) : !strncmp(gd, buf, prefix))) continue;
-        if (!*pattern || match_dir_glob(pattern, gd + prefix, icase)) return true;
+    n = strlen(pattern);
+    if (n + 3 > SOURCE_PATH_MAX || (!n && !prefix)) return false;
+    memcpy(glob, pattern, n + 1);
+    if (n && glob[n - 1] == '/') memcpy(glob + n, "**", 3);
+    if (icase) source_ascii_tolower_buf(glob, n);
+    const char *target = branch ? ctx->target_branch : ctx->git_dir;
+    const char *next = branch ? NULL : ctx->logical_git_dir;
+    for (; target; target = next, next = NULL) {
+        if (prefix && !(icase ? source_str_prefix_ci(target, buf) : !strncmp(target, buf, prefix))) continue;
+        if (!n) return true;
+        target += prefix;
+        if (!*target) continue;
+        char *lower = NULL;
+        if (icase) {
+            lower = strdup(target);
+            if (!lower) return false;
+            source_ascii_tolower_buf(lower, strlen(lower));
+            target = lower;
+        }
+        bool ok = source_gitignore_match_path(glob, target, true, false, false);
+        free(lower);
+        if (ok) return true;
     }
+    return false;
+complex:
+    ctx->cfg->has_include_if = true;
+    if (extra) extra->has_onbranch_include = true;
     return false;
 }
 
@@ -136,8 +144,8 @@ static SOURCE_COLD void include_config_path(const char *base_file, const char *v
         return;
     }
     char *p = malloc(SOURCE_PATH_MAX);
-    const char *base = base_file && *base_file && !source_path_dirname(base_file, ctx->scratch, SOURCE_PATH_MAX)
-        ? ctx->scratch : NULL;
+    const char *base = base_file && !source_path_dirname(base_file, ctx->scratch[0], SOURCE_PATH_MAX)
+        ? ctx->scratch[0] : NULL;
     if (p && source_resolve_tilde_path(val, base, false, p, SOURCE_PATH_MAX))
         parse_config_file(p, ctx, depth + 1);
     else
@@ -218,49 +226,11 @@ static SOURCE_COLD void apply_config_kv(
         return;
     }
     if (sec <= 1) {
-        bool rel_inc = depth == 0 && ctx->in_worktree_cfg && extra != NULL && val != NULL && val[0] != '\0' &&
-                       !source_path_is_abs_or_tilde(val);
+        bool worktree = depth == 0 && ctx->in_worktree_cfg && extra;
+        bool relative = worktree && val && *val && !source_path_is_abs_or_tilde(val);
         bool is_path = source_str_eq_ci(key, "path");
-        bool do_inc = sec == 0;
-        size_t sub_len = strlen(subsection);
-        if (sec == 0) {
-            if (rel_inc && is_path) extra->has_worktree_rel_include = true;
-        } else if (sub_len >= SOURCE_PATH_MAX - 8 ||
-                   source_has_complex_wildmatch(subsection, sub_len, false)) {
-        complex_include_if:
-            mark_complex_if(cfg, extra);
-        } else if (source_str_prefix_ci(subsection, "onbranch:")) {
-            if (subsection[9] == '/') {
-                goto complex_include_if;
-            }
-            if (extra != NULL) {
-                extra->has_onbranch_include = true;
-                if (rel_inc) {
-                    extra->has_worktree_rel_include = true;
-                }
-            }
-            do_inc = match_dir_glob(subsection + 9, ctx->target_branch, false);
-        } else if (source_str_prefix_ci(subsection, "gitdir") &&
-                   (subsection[6] == ':' || source_str_prefix_ci(subsection + 6, "/i:"))) {
-            bool icase = subsection[6] == '/';
-            const char *gpat = subsection + (icase ? 9 : 7);
-            const char *home = (gpat[0] == '~' && gpat[1] == '/') ? getenv("HOME") : NULL;
-            size_t hlen = home != NULL ? strlen(home) : 0;
-            if ((icase && strchr(gpat, '[') != NULL) ||
-                (home != NULL && (hlen == 0 || home[hlen - 1] == '/' ||
-                                  source_has_complex_wildmatch(home, hlen, icase)))) {
-                goto complex_include_if;
-            }
-            if (extra != NULL) {
-                extra->has_gitdir_include = true;
-                if (rel_inc || (depth == 0 && ctx->in_worktree_cfg && gpat[0] == '.' && gpat[1] == '/')) {
-                    extra->has_worktree_rel_include = true;
-                }
-            }
-            do_inc = gitdir_pattern_matches(base_file, gpat, ctx, icase);
-        } else {
-            cfg->has_include_if = true;
-        }
+        bool do_inc = !sec || include_matches(ctx, base_file, subsection, worktree, relative);
+        if (!sec && is_path && relative) extra->has_worktree_rel_include = true;
         if (do_inc && is_path) {
             include_config_path(base_file, val, ctx, depth);
         }
@@ -273,31 +243,25 @@ static SOURCE_COLD void apply_config_kv(
     if (sec == 3) {
         if (source_str_eq_ci(key, "promisor") && source_config_parse_bool(val, false)) {
             cfg->has_promisor = true;
-        } else if (extra != NULL && *subsection != '\0') {
-            if (strchr(subsection, '/') != NULL) {
-                extra->has_custom_fetch = true;
-            } else if (source_str_eq_ci(key, "fetch") && val != NULL) {
-                size_t rlen = strlen(subsection);
-                size_t cl = extra->configured_remotes_len;
-                if (!source_lines_contain(extra->configured_remotes, cl, subsection, rlen)) {
-                    if (cl + rlen + 1 < sizeof(extra->configured_remotes)) {
-                        char *cr = extra->configured_remotes + cl;
-                        memcpy(cr, subsection, rlen);
-                        cr[rlen] = '\n';
-                        cr[rlen + 1] = '\0';
-                        extra->configured_remotes_len = cl + rlen + 1;
-                    } else {
-                        extra->has_custom_fetch = true;
-                    }
-                }
-                const char *fv = val[0] == '+' ? val + 1 : val;
-                if (strncmp(fv, "refs/heads/*:refs/remotes/", 26) != 0 ||
-                    strncmp(fv + 26, subsection, rlen) != 0 ||
-                    strcmp(fv + 26 + rlen, "/*") != 0) {
-                    extra->has_custom_fetch = true;
-                }
-            }
+            return;
         }
+        if (!extra || !*subsection) return;
+        if (strchr(subsection, '/')) goto custom;
+        if (!val || !source_str_eq_ci(key, "fetch")) return;
+        size_t n = strlen(subsection);
+        size_t used = extra->configured_remotes_len;
+        char *names = extra->configured_remotes;
+        if (!source_lines_contain(names, used, subsection, n)) {
+            if (used + n + 1 >= sizeof(extra->configured_remotes)) goto custom;
+            memcpy(names + used, subsection, n);
+            memcpy(names + used + n, "\n", 2);
+            extra->configured_remotes_len = used + n + 1;
+        }
+        if (*val == '+') val++;
+        snprintf(ctx->scratch[0], SOURCE_PATH_MAX, "refs/heads/*:refs/remotes/%s/*", subsection);
+        if (!strcmp(val, ctx->scratch[0])) return;
+    custom:
+        extra->has_custom_fetch = true;
         return;
     }
     const char *name = cfg_names;
@@ -365,13 +329,18 @@ static SOURCE_COLD void apply_config_kv(
     }
 }
 
+static SOURCE_COLD char *split(char *s, char delim) {
+    char *tail = strchr(s, delim);
+    if (tail) *tail++ = 0;
+    return tail;
+}
+
 static SOURCE_COLD void apply_dotted_kv(cfg_parse_ctx *ctx, char *key, const char *value) {
-    char *first = strchr(key, '.');
-    if (!first) return;
-    char *last = strrchr(first, '.');
-    *first = 0;
-    *last = 0;
-    apply_config_kv(ctx, NULL, 0, key, first == last ? "" : first + 1, last + 1, value);
+    char *name = strrchr(key, '.');
+    if (!name) return;
+    *name++ = 0;
+    const char *sub = split(key, '.');
+    apply_config_kv(ctx, NULL, 0, key, sub ? sub : "", name, value);
 }
 
 static SOURCE_COLD void parse_config_file(const char *path, cfg_parse_ctx *ctx, int depth) {
@@ -382,15 +351,18 @@ static SOURCE_COLD void parse_config_file(const char *path, cfg_parse_ctx *ctx, 
     if (rc == SOURCE_ERR_NOTFOUND) return;
     if (rc || depth > 10) goto invalid;
 
-    char *p = (char *)raw, *end = p + len;
+    char *p = (char *)raw;
     if (len >= 3 && !memcmp(p, "\xef\xbb\xbf", 3)) p += 3;
     const char *section = "", *sub = "";
-    while (p < end) {
+    for (;;) {
         p += strspn(p, " \t\r\n");
-        if (p == end) break;
+        if (!*p) {
+            if (p != (char *)raw + len) goto invalid;
+            break;
+        }
         if (*p == '[') {
             section = ++p;
-            while (p < end && *p != ']' && *p != ' ' && *p != '\t' && *p != '\n') p++;
+            p += strcspn(p, "] \t\n");
             char *stop = p;
             sub = "";
             if (*p != ']') {
@@ -398,8 +370,8 @@ static SOURCE_COLD void parse_config_file(const char *path, cfg_parse_ctx *ctx, 
                 if (*p != '"') goto invalid;
                 sub = ++p;
                 char *dst = p;
-                while (p < end && *p != '"' && *p != '\n') {
-                    if (*p == '\\' && p + 1 < end) p++;
+                while (*p && *p != '"' && *p != '\n') {
+                    if (*p == '\\' && p[1]) p++;
                     *dst++ = *p++;
                 }
                 if (*p != '"') goto invalid;
@@ -412,51 +384,44 @@ static SOURCE_COLD void parse_config_file(const char *path, cfg_parse_ctx *ctx, 
             continue;
         }
 
-        char *key = p, *dst = p;
-        while (p < end && *p != '=' && *p != '\n' && *p != '#' && *p != ';') {
+        char *key = p, *value = NULL, *dst = p, *keep = p;
+        bool quoted = false;
+        while (*p && *p != '\n' && (quoted || (*p != '#' && *p != ';'))) {
             char ch = *p++;
-            if (ch != ' ' && ch != '\t' && ch != '\r') *dst++ = ch;
-        }
-        char *value = NULL, *keep = NULL;
-        if (*p == '=') {
-            p++;
-            p += strspn(p, " \t");
-            value = p;
-            char *write = p;
-            keep = p;
-            bool quoted = false;
-            while (p < end && *p != '\n' && (quoted || (*p != '#' && *p != ';'))) {
-                char ch = *p++;
-                if (ch == '"') {
-                    quoted = !quoted;
-                    continue;
-                }
-                if (ch == '\r') continue;
-                if (ch == '\\') {
-                    if (p == end) goto invalid;
-                    ch = *p++;
-                    if (ch == '\n' || ch == '\r') {
-                        if (ch == '\r' && *p == '\n') p++;
-                        continue;
-                    }
-                    static const char escapes[] = "ntb\\\"";
-                    const char *ep = strchr(escapes, ch);
-                    if (!ch || !ep) goto invalid;
-                    ch = "\n\t\b\\\""[ep - escapes];
-                } else if (!quoted && (ch == ' ' || ch == '\t')) {
-                    *write++ = ch;
-                    continue;
-                }
-                *write++ = ch;
-                keep = write;
+            if (ch == '\r') continue;
+            if (!quoted && (ch == ' ' || ch == '\t')) {
+                if (value) *dst++ = ch;
+                continue;
             }
-            if (quoted) goto invalid;
+            if (!value) {
+                if (ch == '=') {
+                    *dst = 0;
+                    p += strspn(p, " \t");
+                    value = dst = keep = p;
+                    continue;
+                }
+            } else if (ch == '"') {
+                quoted = !quoted;
+                continue;
+            } else if (ch == '\\') {
+                ch = *p++;
+                if (ch == '\n' || ch == '\r') {
+                    if (ch == '\r' && *p == '\n') p++;
+                    continue;
+                }
+                static const char escapes[] = "ntb\\\"";
+                const char *ep = strchr(escapes, ch);
+                if (!ch || !ep) goto invalid;
+                ch = "\n\t\b\\\""[ep - escapes];
+            }
+            *dst++ = ch;
+            keep = dst;
         }
-        while (p < end && *p != '\n') p++;
-        if (p < end) p++;
-        if (keep) *keep = 0;
-        *dst = 0;
-        if (*section && *key) apply_config_kv(ctx, path, depth, section, sub, key, value);
+        if (quoted) goto invalid;
+        if (*p != '\n') p += strcspn(p, "\n");
+        if (*p) p++;
+        *keep = 0;
+        if (*key) apply_config_kv(ctx, path, depth, section, sub, key, value);
     }
     free(raw);
     return;
@@ -488,15 +453,15 @@ static SOURCE_COLD void apply_config_parameters(const char *params, cfg_parse_ct
         }
         if (*p) p++;
         *dst = 0;
-        if (!eq) eq = strchr(key, '=');
         if (eq) *eq++ = 0;
+        else eq = split(key, '=');
         apply_dotted_kv(ctx, key, eq);
     }
     free(buf);
 }
 
 bool source_config_list(source_buf *list) {
-    const char *args[] = {"config", "--null", "--list", "--show-origin", NULL};
+    static const char *const args[] = {"config", "--null", "--list", "--show-origin", NULL};
     source_buf_reset(list);
     return !source_run_git_capture(NULL, args, true, list);
 }
@@ -515,9 +480,7 @@ char *source_config_next(const source_buf *list, size_t *pos, const char **origi
     *pos += size;
     if (auth)
         source_hash_update(auth, key, size);
-    *value = strchr(key, '\n');
-    if (*value)
-        *(*value)++ = 0;
+    *value = split(key, '\n');
     return key;
 }
 
@@ -526,7 +489,7 @@ static SOURCE_COLD void load_config_via_git(const char *worktree_dir, cfg_parse_
     static const char *const argv_full[] = {"config", "--null", "--list", NULL};
     if (source_run_git_capture(worktree_dir, argv_full, false, &out) == 0) {
         reset_cfg_state(ctx->cfg, ctx->extra);
-        for (size_t pos = 0; pos < out.len;) {
+        for (size_t pos = 0;;) {
             char *value;
             char *key = source_config_next(&out, &pos, NULL, &value, NULL);
             if (!key)
@@ -549,6 +512,11 @@ static SOURCE_COLD __attribute__((noinline)) void parse_joined_config_file(const
     }
 }
 
+static SOURCE_COLD __attribute__((noinline)) const char *config_env(char *buf, const char *field, long i) {
+    snprintf(buf, 48, "GIT_CONFIG_%s_%ld", field, i);
+    return getenv(buf);
+}
+
 SOURCE_COLD int source_config_load_target(
     const char *config_git_dir,
     const char *match_git_dir,
@@ -560,7 +528,7 @@ SOURCE_COLD int source_config_load_target(
 ) {
     reset_cfg_state(cfg, extra);
     bool custom_target = config_git_dir != NULL && match_git_dir != NULL && strcmp(config_git_dir, match_git_dir) != 0;
-    char (*pbuf)[SOURCE_PATH_MAX] = malloc(3 * sizeof(*pbuf));
+    char (*pbuf)[SOURCE_PATH_MAX] = malloc(4 * sizeof(*pbuf));
     if (pbuf == NULL) {
         return SOURCE_ERR_NOMEM;
     }
@@ -571,18 +539,14 @@ SOURCE_COLD int source_config_load_target(
         const char *pwd = getenv("PWD");
         struct stat st_p;
         struct stat st_c;
-        if (pwd != NULL && pwd[0] == '/' && getcwd(tmp_path, SOURCE_PATH_MAX) != NULL &&
-            strcmp(pwd, tmp_path) != 0 && stat(pwd, &st_p) == 0 && stat(tmp_path, &st_c) == 0 &&
-            st_p.st_dev == st_c.st_dev && st_p.st_ino == st_c.st_ino) {
-            if (worktree_dir[0] != '\0' && strcmp(tmp_path, worktree_dir) == 0 &&
-                source_path_is_within(worktree_dir, match_git_dir)) {
-                if (snprintf(logical_git_dir, SOURCE_PATH_MAX, "%s%s", pwd, match_git_dir + strlen(worktree_dir)) >= SOURCE_PATH_MAX) {
-                    logical_git_dir[0] = '\0';
-                }
-            }
-        }
+        if (pwd && pwd[0] == '/' && strcmp(pwd, worktree_dir) && getcwd(tmp_path, SOURCE_PATH_MAX) &&
+            !strcmp(tmp_path, worktree_dir) && source_path_is_within(worktree_dir, match_git_dir) &&
+            !stat(pwd, &st_p) && !stat(tmp_path, &st_c) &&
+            st_p.st_dev == st_c.st_dev && st_p.st_ino == st_c.st_ino &&
+            snprintf(logical_git_dir, SOURCE_PATH_MAX, "%s%s", pwd, match_git_dir + strlen(worktree_dir)) >= SOURCE_PATH_MAX)
+            logical_git_dir[0] = 0;
     }
-    cfg_parse_ctx ctx = {cfg, extra, match_git_dir, logical_git_dir, target_branch, pbuf[2], false, false};
+    cfg_parse_ctx ctx = {cfg, extra, match_git_dir, logical_git_dir, target_branch, pbuf + 2, false, false};
 
     const char *nosystem = source_getenv_nonempty("GIT_CONFIG_NOSYSTEM");
     if (nosystem == NULL || !source_config_parse_bool(nosystem, false)) {
@@ -608,15 +572,13 @@ SOURCE_COLD int source_config_load_target(
     }
     const char *cnt_s = source_getenv_nonempty("GIT_CONFIG_COUNT");
     if (cnt_s != NULL) {
-        char *endp = NULL;
+        char *endp;
         long cnt = strtol(cnt_s, &endp, 10);
-        if (endp != NULL && *endp == '\0' && cnt > 0 && cnt <= 4096) {
+        if (*endp == '\0' && cnt > 0 && cnt <= 4096) {
             for (long idx = 0; idx < cnt; idx++) {
-                snprintf(tmp_path, 48, "GIT_CONFIG_%s_%ld", "KEY", idx);
-                const char *k = source_getenv_nonempty(tmp_path);
-                snprintf(tmp_path, 48, "GIT_CONFIG_%s_%ld", "VALUE", idx);
-                const char *v = getenv(tmp_path);
-                char *copy = k && v ? strdup(k) : NULL;
+                const char *k = config_env(tmp_path, "KEY", idx);
+                const char *v = config_env(tmp_path, "VALUE", idx);
+                char *copy = k && *k && v ? strdup(k) : NULL;
                 if (copy) {
                     apply_dotted_kv(&ctx, copy, v);
                     free(copy);
