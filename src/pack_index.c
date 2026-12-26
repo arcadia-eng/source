@@ -52,8 +52,6 @@ typedef struct {
 } temp_file;
 
 struct source_pack_writer {
-    temp_file pack, idx;
-    char dir[SOURCE_PATH_MAX];
     source_hash_alg alg;
     size_t pack_len, rawsz;
     uint8_t *map;
@@ -65,6 +63,8 @@ struct source_pack_writer {
     pthread_mutex_t lock;
     int error;
     size_t probed;
+    temp_file pack, idx;
+    char dir[SOURCE_PATH_MAX];
 };
 
 static void discard(temp_file *f) {
@@ -171,7 +171,13 @@ static entry *by_offset(entry *entries, size_t n, uint64_t off) {
     return NULL;
 }
 
+static void release_data(entry *e) {
+    free(e->data);
+    e->data = NULL;
+}
+
 static int inflate_entry(source_pack_writer *w, entry *e) {
+    if (e->data) return SOURCE_OK;
     size_t avail = w->pack_len - w->rawsz - e->pos;
     if (e->type == SOURCE_OBJ_NONE && avail > PROBE_BYTES) avail = PROBE_BYTES;
     if (e->len / 1032 > avail) return SOURCE_ERR_FORMAT;
@@ -211,18 +217,14 @@ static int parse_entries(source_pack_writer *w) {
             e->consumed = ahead->consumed;
             e->data = ahead->data;
             ahead->data = NULL;
-        } else {
-            int rc = inflate_entry(w, e);
-            if (rc) return rc;
         }
+        int rc = inflate_entry(w, e);
+        if (rc) return rc;
         if (e->len != h.size) return SOURCE_ERR_FORMAT;
         pos = e->pos + e->consumed;
         size_t charge = e->len + INITIAL_BYTES;
         if (budget >= charge) budget -= charge;
-        else {
-            free(e->data);
-            e->data = NULL;
-        }
+        else release_data(e);
         e->crc = crc32_entry(w->map + e->off, pos - e->off);
         entry **pending;
         if (h.type == SOURCE_OBJ_OFS_DELTA) {
@@ -247,33 +249,25 @@ static int resolve(source_pack_writer *w, entry *base) {
         entry **pending = base->child ? &base->child : &base->id->waiting;
         entry *e = *pending;
         if (!e) {
-            if (base->off) {
-                free(base->data);
-                base->data = NULL;
-            }
+            if (base->off) release_data(base);
             if (!depth) break;
             depth--;
             base = base->base;
             continue;
         }
         if (++depth > SOURCE_DELTA_MAX_DEPTH) return SOURCE_ERR_FORMAT;
-        if (!e->data) {
-            int rc = inflate_entry(w, e);
-            if (rc) return rc;
-        }
+        int rc = inflate_entry(w, e);
+        if (rc) return rc;
         *pending = e->next;
         e->base = base;
         e->type = base->type;
         uint8_t *data;
-        int rc = source_odb_apply_delta(base->data, base->len, e->data, e->len, &data, &e->len);
+        rc = source_odb_apply_delta(base->data, base->len, e->data, e->len, &data, &e->len);
         if (rc) return rc;
         free(e->data);
         e->data = data;
         if (identify(w, e)) return SOURCE_ERR_FORMAT;
-        if (base->off && !base->child && !base->id->waiting) {
-            free(base->data);
-            base->data = NULL;
-        }
+        if (base->off && !base->child && !base->id->waiting) release_data(base);
         base = e;
     }
     return SOURCE_OK;
@@ -286,7 +280,7 @@ static void *process_entries(void *arg) {
         entry *e = w->jobs;
         w->jobs = e->next;
         pthread_mutex_unlock(&w->lock);
-        int rc = e->data ? SOURCE_OK : inflate_entry(w, e);
+        int rc = inflate_entry(w, e);
         if (e->type != SOURCE_OBJ_NONE && !rc) {
             rc = identify(w, e);
             if (!rc) rc = resolve(w, e);
@@ -304,10 +298,10 @@ static void *process_entries(void *arg) {
 
 static void run_workers(source_pack_writer *w) {
     pthread_t workers[MAX_WORKERS - 1];
-    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
-    size_t n = 0;
+    int cpus = source_cpu_count();
+    int n = 0;
     if (w->count >= 128 && w->jobs && w->jobs->next) {
-        while (n + 1 < MAX_WORKERS && (long)n + 1 < cpus &&
+        while (n + 1 < MAX_WORKERS && n + 1 < cpus &&
                !pthread_create(&workers[n], NULL, process_entries, w)) n++;
     }
     process_entries(w);
@@ -364,22 +358,27 @@ static int append_base(source_pack_writer *w, entry *e) {
     *p++ = b;
     *p++ = 0x78;
     *p++ = 1;
-    uint32_t a = 1, sum = 0;
+    uint32_t a = 1;
+    uint64_t sum = 0;
+    const uint8_t *data = e->data;
+    n = e->len;
     do {
-        size_t len = e->len - n;
-        if (len > 65535) len = 65535;
-        *p++ = n + len == e->len;
+        size_t len = n > 65535 ? 65535 : n;
+        *p++ = n == len;
         *p++ = (uint8_t)len;
         *p++ = (uint8_t)(len >> 8);
         *p++ = (uint8_t)~len;
         *p++ = (uint8_t)(~len >> 8);
         for (size_t i = 0; i < len; i++) {
-            *p = e->data[n++];
-            a = (a + *p++) % 65521;
-            sum = (sum + a) % 65521;
+            *p = *data++;
+            a += *p++;
+            sum += a;
         }
-    } while (n < e->len);
-    source_put_be32(p, sum << 16 | a);
+        a %= 65521;
+        sum %= 65521;
+        n -= len;
+    } while (n);
+    source_put_be32(p, (uint32_t)sum << 16 | a);
     size_t size = (size_t)(p - buf) + 4;
     e->off = w->pack_len;
     e->crc = crc32_entry(buf, size);
@@ -427,9 +426,11 @@ static int write_index(source_pack_writer *w) {
     source_put_be32(buf + 4, 2);
     uint8_t *oids = buf + 1032, *crc = oids + n * raw, *offs = crc + 4 * n, *large = offs + 4 * n;
     uint32_t fan = 0, hi = 0;
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0;; i++) {
         identity *id = &w->ids[i];
-        while (fan < id->oid.bytes[0]) source_put_be32(buf + 8 + 4 * fan++, i);
+        unsigned stop = i == n ? 256 : id->oid.bytes[0];
+        while (fan < stop) source_put_be32(buf + 8 + 4 * fan++, i);
+        if (i == n) break;
         memcpy(oids + i * raw, id->oid.bytes, raw);
         source_put_be32(crc + (size_t)i * 4, id->object->crc);
         size_t off = id->object->off;
@@ -444,7 +445,6 @@ static int write_index(source_pack_writer *w) {
         }
         source_put_be32(offs + (size_t)i * 4, (uint32_t)off);
     }
-    while (fan < 256) source_put_be32(buf + 8 + 4 * fan++, (uint32_t)n);
     memcpy(large, w->sum.bytes, raw);
     size_t len = (size_t)(large - buf) + raw;
     source_oid sum;
@@ -494,34 +494,29 @@ static int index_pack(source_pack_writer *w, source_odb *odb) {
     if (rc) return rc;
     w->count = source_get_be32(w->map + 8);
     size_t total = w->count;
-    if (memcmp(w->map, "PACK", 4) || source_get_be32(w->map + 4) != 2 ||
+    if (memcmp(w->map, "PACK\0\0\0\2", 8) ||
         memcmp(w->map + end, w->sum.bytes, w->rawsz) || w->count > (end - 12) / 9 || (!w->count && end != 12)) {
         rc = SOURCE_ERR_FORMAT;
     } else if (w->count) {
-        w->entries = calloc(2 * w->count, sizeof(*w->entries));
-        w->ids = calloc(2 * w->count, sizeof(*w->ids));
-        w->buckets = calloc(w->count, sizeof(*w->buckets));
-        if (!w->entries || !w->ids || !w->buckets) rc = SOURCE_ERR_NOMEM;
+        w->entries = calloc(w->count, 2 * (sizeof(entry) + sizeof(identity)) + sizeof(identity *));
+        if (!w->entries) rc = SOURCE_ERR_NOMEM;
         else if (pthread_mutex_init(&w->lock, NULL)) rc = SOURCE_ERR_GENERIC;
         else {
+            w->ids = (identity *)(w->entries + 2 * w->count);
+            w->buckets = (identity **)(w->ids + 2 * w->count);
             rc = parse_entries(w);
-            for (size_t i = w->count; i < 2 * w->count; i++) {
-                free(w->entries[i].data);
-                w->entries[i].data = NULL;
-            }
+            for (size_t i = w->count; i < 2 * w->count; i++) release_data(&w->entries[i]);
             if (!rc) rc = resolve_all(w, odb, &total);
             pthread_mutex_destroy(&w->lock);
         }
     }
     munmap(w->map, w->pack_len);
     if (!rc && w->used > w->count) rc = fix_thin(w, total);
-    free(w->buckets);
     if (w->entries) {
         for (size_t i = 0; i < total; i++) free(w->entries[i].data);
     }
     if (!rc && w->count) rc = write_index(w);
     free(w->entries);
-    free(w->ids);
     return rc;
 }
 
