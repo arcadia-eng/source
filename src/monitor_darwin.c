@@ -4,11 +4,14 @@
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
+#include <sys/mount.h>
 #include <unistd.h>
 
 #define MONITOR_FUNCTIONS(X) \
@@ -139,7 +142,104 @@ static int start_stream(const char *root) {
     return -1;
 }
 
+enum { WATCH_LIMIT = 64 };
+static struct {
+    int fd;
+    char *path;
+} watches[WATCH_LIMIT];
+static size_t watched;
+static int changes;
+
+static void clear_watches(void) {
+    close(changes);
+    while (watched) {
+        close(watches[--watched].fd);
+        free(watches[watched].path);
+    }
+}
+
+static bool watch_tree(int parent, const char *name, const char *path, dev_t device) {
+    if (watched == WATCH_LIMIT)
+        return false;
+    int fd = openat(parent, name, O_EVTONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
+        return false;
+    size_t i = watched++;
+    watches[i].fd = fd;
+    watches[i].path = NULL;
+    struct stat st;
+    if (fstat(fd, &st) || st.st_dev != device)
+        return false;
+    if (!S_ISDIR(st.st_mode) && (!S_ISREG(st.st_mode) || !(watches[i].path = strdup(path))))
+        return false;
+    struct kevent event;
+    EV_SET(&event, (uintptr_t)fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+           NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE, 0,
+           watches[i].path);
+    if (kevent(changes, &event, 1, NULL, 0, NULL))
+        return false;
+    if (watches[i].path)
+        return true;
+    DIR *dir = source_opendir_at(fd, ".");
+    if (!dir)
+        return false;
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            ok = !errno;
+            break;
+        }
+        const char *leaf = entry->d_name;
+        if (source_is_dot_dir(leaf) || (!*path && !strcmp(leaf, ".git")))
+            continue;
+        if (entry->d_type != DT_REG && entry->d_type != DT_DIR) {
+            ok = false;
+            break;
+        }
+        char child[PATH_MAX];
+        ok = (!*path || !source_path_join(child, sizeof(child), path, leaf)) &&
+             watch_tree(fd, leaf, *path ? child : leaf, device);
+    }
+    closedir(dir);
+    return ok;
+}
+
+static bool arm_watches(void) {
+    struct statfs fs;
+    struct stat st;
+    if (statfs(".", &fs) || strcmp(fs.f_fstypename, "apfs") || stat(".", &st))
+        return false;
+    changes = kqueue();
+    if (changes < 0)
+        return false;
+    if (!fcntl(changes, F_SETFD, FD_CLOEXEC) && watch_tree(AT_FDCWD, ".", "", st.st_dev))
+        return true;
+    clear_watches();
+    return false;
+}
+
+static int flush_watches(void) {
+    struct timespec zero = {0};
+    for (size_t i = 0; i <= watched; i++) {
+        struct kevent event;
+        int n = kevent(changes, NULL, 0, &event, 1, &zero);
+        if (n <= 0)
+            return n;
+        if (!event.udata || (event.flags & (EV_ERROR | EV_EOF)) ||
+            (event.fflags & (NOTE_RENAME | NOTE_DELETE | NOTE_REVOKE)))
+            break;
+        status_event(event.udata, 0);
+    }
+    clear_watches();
+    status_event("", 1);
+    return arm_watches() ? 0 : -1;
+}
+
 int monitor_start(const char *root, const char *runtime) {
+    if (arm_watches())
+        return 0;
     if (!load_monitor() || !realpath(runtime, runtime_dir) ||
         strlcat(runtime_dir, "/m-XXXXXX", sizeof(runtime_dir)) >= sizeof(runtime_dir) ||
         !mkdtemp(runtime_dir))
@@ -159,6 +259,8 @@ static bool touch_marker(const char *path) {
 }
 
 int monitor_flush(void) {
+    if (watched)
+        return flush_watches();
     static unsigned long long sequence;
     char path[PATH_MAX];
     int n = snprintf(path, sizeof(path), "%s/barrier.%llu", runtime_dir, ++sequence);
@@ -177,6 +279,8 @@ int monitor_flush(void) {
 }
 
 void monitor_stop(void) {
+    if (watched)
+        clear_watches();
     if (!stream)
         return;
     monitor_FSEventStreamStop(stream);
