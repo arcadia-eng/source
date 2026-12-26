@@ -235,9 +235,9 @@ static void test_odb_corruption(void) {
 }
 
 
-static void write_loose_tree(const char *git_dir, const uint8_t *payload, size_t len, source_oid *oid_out) {
+static void write_loose(const source_odb *odb, const char *type, const void *payload, size_t len, source_oid *oid_out) {
     char hdr[64];
-    int hlen = snprintf(hdr, sizeof(hdr), "tree %zu", len);
+    int hlen = snprintf(hdr, sizeof(hdr), "%s %zu", type, len);
     assert(hlen > 0 && (size_t)hlen < sizeof(hdr));
     size_t raw_len = (size_t)hlen + 1 + len;
     assert(raw_len <= 65535);
@@ -247,7 +247,7 @@ static void write_loose_tree(const char *git_dir, const uint8_t *payload, size_t
     if (len > 0) {
         memcpy(raw + hlen + 1, payload, len);
     }
-    assert(source_hash_buffer(SOURCE_HASH_SHA1, raw, raw_len, oid_out) == SOURCE_OK);
+    assert(source_hash_buffer(odb->hash_alg, raw, raw_len, oid_out) == SOURCE_OK);
     uint32_t s1 = 1;
     uint32_t s2 = 0;
     for (size_t i = 0; i < raw_len; i++) {
@@ -269,15 +269,44 @@ static void write_loose_tree(const char *git_dir, const uint8_t *payload, size_t
     free(raw);
     char hex[SOURCE_OID_MAX_HEXSZ + 1];
     source_oid_to_hex(oid_out, hex);
-    char sub[32];
-    snprintf(sub, sizeof(sub), "objects/%.2s", hex);
+    char sub[3] = {hex[0], hex[1]};
     char dirp[SOURCE_PATH_MAX];
-    assert(source_path_join(dirp, sizeof(dirp), git_dir, sub) == SOURCE_OK);
+    assert(source_path_join(dirp, sizeof(dirp), odb->objects_dir, sub) == SOURCE_OK);
     assert(source_mkdir_p(dirp, 0755) == SOURCE_OK);
     char objp[SOURCE_PATH_MAX];
     assert(source_path_join(objp, sizeof(objp), dirp, hex + 2) == SOURCE_OK);
     assert(source_write_file_atomic(objp, zbuf, zlen, 0644) == SOURCE_OK);
     free(zbuf);
+}
+
+static void check_loose(source_odb *odb, const char *name, source_obj_type expected, const char *body, char *hex) {
+    source_oid oid;
+    write_loose(odb, name, body, strlen(body), &oid);
+    source_oid_to_hex(&oid, hex);
+    source_obj_type type;
+    assert(source_odb_read_header(odb, &oid, &type) == SOURCE_OK && type == expected);
+    type = SOURCE_OBJ_NONE;
+    uint8_t *data;
+    size_t len;
+    assert(source_odb_read(odb, &oid, &type, &data, &len) == SOURCE_OK && type == expected);
+    assert(len == strlen(body) && !memcmp(data, body, len));
+    free(data);
+}
+
+static void test_loose_objects(source_hash_alg alg) {
+    char dir[] = "source-unit-loose-XXXXXX";
+    assert(mkdtemp(dir) != NULL);
+    source_odb odb;
+    assert(source_odb_open(&odb, dir, alg) == SOURCE_OK);
+    char hex[SOURCE_OID_MAX_HEXSZ + 1], body[256];
+    check_loose(&odb, "blob", SOURCE_OBJ_BLOB, "data", hex);
+    check_loose(&odb, "tree", SOURCE_OBJ_TREE, "", hex);
+    snprintf(body, sizeof(body), "tree %s\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\nbase\n", hex);
+    check_loose(&odb, "commit", SOURCE_OBJ_COMMIT, body, hex);
+    snprintf(body, sizeof(body), "object %s\ntype commit\ntag v1\ntagger A <a@b> 1 +0000\n\nrelease\n", hex);
+    check_loose(&odb, "tag", SOURCE_OBJ_TAG, body, hex);
+    source_odb_close(&odb);
+    (void)source_rm_rf(dir);
 }
 
 static void test_index_hardening(void) {
@@ -336,19 +365,19 @@ static void test_tree_hardening(void) {
     source_oid bad_oid;
 
     uint8_t mode_ovf[19 + 1 + 1 + 1 + 20] = "1000000000000100644 a";
-    write_loose_tree(dir, mode_ovf, sizeof(mode_ovf), &bad_oid);
+    write_loose(&odb, "tree", mode_ovf, sizeof(mode_ovf), &bad_oid);
     memset(&diff, 0, sizeof(diff));
     assert(source_tree_diff(&odb, NULL, &bad_oid, &empty_idx, &diff) == SOURCE_ERR_FORMAT);
     source_diff_free(&diff);
 
     uint8_t bad_mode[7 + 1 + 1 + 1 + 20] = "0104755 a";
-    write_loose_tree(dir, bad_mode, sizeof(bad_mode), &bad_oid);
+    write_loose(&odb, "tree", bad_mode, sizeof(bad_mode), &bad_oid);
     memset(&diff, 0, sizeof(diff));
     assert(source_tree_diff(&odb, NULL, &bad_oid, &empty_idx, &diff) == SOURCE_ERR_FORMAT);
     source_diff_free(&diff);
 
     uint8_t slash_name[6 + 1 + 3 + 1 + 20] = "100644 a/b";
-    write_loose_tree(dir, slash_name, sizeof(slash_name), &bad_oid);
+    write_loose(&odb, "tree", slash_name, sizeof(slash_name), &bad_oid);
     memset(&diff, 0, sizeof(diff));
     assert(source_tree_diff(&odb, NULL, &bad_oid, &empty_idx, &diff) == SOURCE_ERR_FORMAT);
     source_diff_free(&diff);
@@ -357,19 +386,19 @@ static void test_tree_hardening(void) {
     memset(dup_tree, 0, sizeof(dup_tree));
     memcpy(dup_tree, "100644 a\0", 9);
     memcpy(dup_tree + 29, "100644 a\0", 9);
-    write_loose_tree(dir, dup_tree, sizeof(dup_tree), &bad_oid);
+    write_loose(&odb, "tree", dup_tree, sizeof(dup_tree), &bad_oid);
     memset(&diff, 0, sizeof(diff));
     assert(source_tree_diff(&odb, NULL, &bad_oid, &empty_idx, &diff) == SOURCE_ERR_FORMAT);
     source_diff_free(&diff);
 
     source_oid child;
     uint8_t leaf[6 + 1 + 1 + 1 + 20] = "100644 f";
-    write_loose_tree(dir, leaf, sizeof(leaf), &child);
+    write_loose(&odb, "tree", leaf, sizeof(leaf), &child);
     for (int d = 0; d < 260; d++) {
         uint8_t node[5 + 1 + 1 + 1 + 20];
         memcpy(node, "40000 a\0", 8);
         memcpy(node + 8, child.bytes, 20);
-        write_loose_tree(dir, node, sizeof(node), &child);
+        write_loose(&odb, "tree", node, sizeof(node), &child);
     }
     memset(&diff, 0, sizeof(diff));
     assert(source_tree_diff(&odb, NULL, &child, &empty_idx, &diff) == SOURCE_ERR_FORMAT);
@@ -384,6 +413,8 @@ int main(void) {
     test_sha1_dc_collision();
     test_inflate();
     test_path_safety();
+    test_loose_objects(SOURCE_HASH_SHA1);
+    test_loose_objects(SOURCE_HASH_SHA256);
     test_odb_corruption();
     test_symlink_containment();
     test_index_hardening();
