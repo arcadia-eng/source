@@ -20,6 +20,7 @@ echo changed >donor
 echo stage >stage
 echo file >type
 echo mode >mode
+for i in {1..32}; do echo "old$i" >"item$i"; done
 git add .
 git commit -qm base
 git switch -qc topic
@@ -29,6 +30,7 @@ echo changed >edit
 rm old/delete type
 ln -s edit type
 chmod +x mode
+for i in {1..32}; do echo "new$i" >"item$i"; done
 git add -A
 git commit -qm target
 git ls-files -s >../expected
@@ -76,6 +78,7 @@ test ! -x mode
 test ! -L type
 test "$(cat type)" = file
 test ! -e new
+git diff --exit-code
 test ! -e .git/index.lock
 test ! -e .git/HEAD.lock
 
@@ -200,6 +203,12 @@ chmod +x .git/hooks/reference-transaction
 if "$bin" switch -q topic 2>/dev/null; then exit 1; fi
 test -f rejected
 test "$(git symbolic-ref HEAD)" = refs/heads/main
+
+rm .git/hooks/reference-transaction
+printf '#!/bin/sh\ntouch index-hook\n' >.git/hooks/post-index-change
+chmod +x .git/hooks/post-index-change
+"$bin" switch -q topic
+test -f index-hook
 
 git init -qb main "$tmp/alias"
 cd "$tmp/alias"
