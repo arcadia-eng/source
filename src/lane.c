@@ -26,7 +26,7 @@ static struct {
     const char *args[20];
     char head[65];
     source_hash_alg alg;
-    bool fold, recheck;
+    bool fold, recheck, staged;
     struct stat config;
     source_index index;
     char io[4096];
@@ -143,8 +143,13 @@ static const char *collect(int fd, enum stream kind) {
                 return unsupported;
             sides = status[1] == 'C' || status[1] == 'R' ? 2 : 1;
         } else {
-            if (kind == STATUS && (n < 4 || g.record[2] != ' ')) return unsupported;
-            const char *err = insert(g.record + (kind == STATUS ? 3 : 0));
+            char *path = g.record;
+            if (kind == STATUS) {
+                if (n < 4 || path[2] != ' ') return unsupported;
+                if (*path != ' ' && *path != '?') g.staged = true;
+                path += 3;
+            }
+            const char *err = insert(path);
             if (err) return err;
             if (sides) sides--;
         }
@@ -197,8 +202,8 @@ static int cmp(const void *a, const void *b) {
 static const char *read_set(const char *base, source_buf *out) {
 #define DIFF "\0--raw\0-z\0--no-ext-diff\0--no-textconv\0--ignore-submodules=none\0-C\0--find-copies-harder\0"
     const char *err = !strcmp(base, g.head) ? NULL : run(RAW, "diff-tree\0-r" DIFF, base, g.head);
-    if (!err) err = run(RAW, "diff-index\0--cached" DIFF, g.head, NULL);
-    if (!err) err = run(STATUS, "status\0--porcelain=v1\0--no-renames\0-z\0--untracked-files=all\0--ignored=no\0--ignore-submodules=all\0", NULL, NULL);
+    if (!err) err = run(STATUS, "status\0--porcelain=v1\0--no-renames\0-z\0--untracked-files=all\0--ignored=no\0--ignore-submodules=none\0", NULL, NULL);
+    if (!err && g.staged) err = run(RAW, "diff-index\0--cached" DIFF, g.head, NULL);
     if (!err && g.fold) err = run(ALIAS, "-c\0core.ignorecase=false\0ls-files\0-o\0-z\0--exclude-standard\0", NULL, NULL);
     for (size_t i = 0; !err && i < g.count; i++)
         if (alias(g.name[i])) err = unsupported;
@@ -245,6 +250,7 @@ static bool tracked(void) {
         return false;
     for (size_t i = 0; i < g.index.count; i++) {
         const source_index_entry *e = &g.index.entries[i];
+        if (e->ext_flags & SOURCE_CE_EXT_INTENT_TO_ADD) g.staged = true;
         if (!S_ISREG(e->mode) || (e->flags & SOURCE_CE_VALID) || (e->ext_flags & SOURCE_CE_EXT_SKIP_WORKTREE))
             return false;
     }

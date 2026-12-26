@@ -8,7 +8,6 @@
 #include "config.h"
 #include "hash.h"
 #include "index.h"
-#include "tree.h"
 #include "util.h"
 #include "worktree.h"
 #include <errno.h>
@@ -22,6 +21,7 @@
 #include <sys/inotify.h>
 #endif
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,8 +185,10 @@ static bool raw_attributes(const char *path) {
     if (!S_ISREG(st.st_mode) || source_read_entire_file(path, &data, &len))
         return false;
     const char *text = (const char *)data;
-    if (strstr(text, "diff") || strstr(text, "binary") || source_attr_blob_rules(data, len, false))
-        native_diff = false;
+    for (const char *rule = "diff\0binary\0[attr]\0ident\0 text\0\ttext\0 crlf\0\tcrlf\0";
+         native_diff && *rule; rule += strlen(rule) + 1)
+        if (strstr(text, rule))
+            native_diff = false;
     bool ok = !memchr(data, 0, len) && !strstr(text, "working-tree-encoding") &&
               !strstr(text, "filter=") && !strstr(text, "eol=");
     free(data);
@@ -341,8 +343,12 @@ static pthread_mutex_t lock;
 
 static void *scan_links(void *arg) {
     _Atomic size_t *next = arg;
-    for (;;) {
-        size_t i = (*next)++;
+    enum { BATCH = 32 };
+    for (size_t i = 0, end = 0;; i++) {
+        if (i == end) {
+            i = atomic_fetch_add_explicit(next, BATCH, memory_order_relaxed);
+            end = i + BATCH;
+        }
         if (i >= idx.count)
             return NULL;
         const source_index_entry *e = &idx.entries[i];
@@ -374,6 +380,8 @@ static bool snapshot(void) {
     table = calloc(buckets, sizeof(*table));
     if (!table)
         return false;
+    const char *last_dir = NULL;
+    size_t dir_len = 0;
     for (size_t i = 0; i < idx.count; i++) {
         source_index_entry *e = &idx.entries[i];
         if (e->mode == 0160000 || e->ext_flags || (e->flags & SOURCE_CE_VALID))
@@ -385,6 +393,10 @@ static bool snapshot(void) {
         for (size_t j = e->path_len; j; j--) {
             if (p->name[j - 1] != '/')
                 continue;
+            if (j == dir_len && !memcmp(last_dir, p->name, j))
+                break;
+            last_dir = p->name;
+            dir_len = j;
             Path *parent = lookup_n(p->name, j, true);
             if (!parent)
                 return false;
@@ -629,8 +641,8 @@ static bool render(char mode, source_buf *out) {
         for (const unsigned char *s = (const unsigned char *)p->name; *s; s++)
             if (*s <= 32 || *s >= 127 || *s == '"' || *s == '\\')
                 return false;
-        if (source_buf_appendf(out, "%c%c %s", dirty[i]->x, dirty[i]->y, p->name) ||
-            source_buf_append_ch(out, 0))
+        const char prefix[] = {dirty[i]->x, dirty[i]->y, ' '};
+        if (source_buf_append(out, prefix, sizeof(prefix)) || append_name(out, p->name))
             return false;
     }
     return true;
@@ -638,8 +650,11 @@ static bool render(char mode, source_buf *out) {
 
 bool source_private_dir(const char *dir, uid_t owner) {
     struct stat st;
-    return (!mkdir(dir, 0700) || errno == EEXIST) && !lstat(dir, &st) &&
-           S_ISDIR(st.st_mode) && st.st_uid == owner && !(st.st_mode & 077);
+    if (lstat(dir, &st)) {
+        if (errno != ENOENT || (mkdir(dir, 0700) && errno != EEXIST) || lstat(dir, &st))
+            return false;
+    }
+    return S_ISDIR(st.st_mode) && st.st_uid == owner && !(st.st_mode & 077);
 }
 
 bool source_peer_ok(int fd) {

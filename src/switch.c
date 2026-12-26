@@ -54,7 +54,7 @@ typedef struct {
     bool ignore_case;
 } switch_state;
 
-static int path_byte(unsigned char c) {
+[[gnu::noinline]] static int path_byte(unsigned char c) {
     if (!c) return 0;
     if (c == '/') return 1;
     return (c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c) + 1;
@@ -63,6 +63,10 @@ static int path_byte(unsigned char c) {
 static int path_order(const void *a, const void *b, bool overlap) {
     const char *x = *(const char *const *)a, *y = *(const char *const *)b;
     for (;;) {
+        while (*x && *x == *y) {
+            x++;
+            y++;
+        }
         int l = path_byte((unsigned char)*x++), r = path_byte((unsigned char)*y++);
         if (overlap && l <= 1 && r <= 1 && (!l || !r)) return 0;
         if (l != r || !l) return l - r;
@@ -94,10 +98,11 @@ static bool distinct_targets(const source_diff *diff, const source_index *idx) {
         ok = compare_targets(paths + i - 1, paths + i) != 0;
     for (size_t i = 0, j = 0; ok && i < idx->count; i++) {
         const char *path = idx->entries[i].path;
-        while (j < diff->count && strcmp(diff->items[j].after.path, path) < 0) j++;
-        if (j < diff->count && !strcmp(diff->items[j].after.path, path)) continue;
+        int order = 1;
+        while (j < diff->count && (order = strcmp(diff->items[j].after.path, path)) < 0) j++;
+        if (!order) continue;
         ok = !bsearch(&path, paths, n, sizeof(*paths), compare_targets) &&
-             !bsearch(&path, paths + n, deleted, sizeof(*paths), compare_targets);
+             (!deleted || !bsearch(&path, paths + n, deleted, sizeof(*paths), compare_targets));
     }
     free(paths);
     return ok;

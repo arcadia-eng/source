@@ -186,7 +186,7 @@ static bool emit(source_buf *out, char sign, const Text *text, int from, int to)
 
 bool source_diff_ids(source_odb *odb, const source_oid *old, const source_oid *new, char *ids);
 
-static bool file_patch(source_buf *out, source_odb *odb, const source_index_entry *e) {
+static bool file_patch(source_buf *out, source_odb *odb, const source_index_entry *e, source_buf *work) {
     const char *name = e->path;
     if (!S_ISREG(e->mode))
         return false;
@@ -199,13 +199,11 @@ static bool file_patch(source_buf *out, source_odb *odb, const source_index_entr
     struct stat st;
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && !((st.st_mode ^ e->mode) & 0100) &&
               st.st_size > 0 && st.st_size <= MAX_BYTES;
-    uint8_t *data = ok ? malloc((size_t)st.st_size + 1) : NULL;
-    ok = data && read(fd, data, (size_t)st.st_size + 1) == st.st_size;
+    ok = ok && !source_buf_reserve(work, (size_t)st.st_size + 1) &&
+         read(fd, work->data, (size_t)st.st_size + 1) == st.st_size;
     close(fd);
-    if (!ok) {
-        free(data);
+    if (!ok)
         return false;
-    }
 
     Text old, new;
     source_oid oid;
@@ -215,7 +213,9 @@ static bool file_patch(source_buf *out, source_odb *odb, const source_index_entr
     uint64_t bytes;
     char ids[2 * SOURCE_OID_MAX_HEXSZ + 3];
     const char *tab = strchr(name, ' ') ? "\t" : "";
+    const uint8_t *data = (const uint8_t *)work->data;
     ok = split(&new, data, size) &&
+         !source_odb_index(odb) && !odb->alt_count && !odb->midx &&
          !source_odb_blob_size(odb, &e->oid, &bytes) && bytes && bytes <= MAX_BYTES &&
          !source_odb_read(odb, &e->oid, &type, &base, &len) && type == SOURCE_OBJ_BLOB &&
          split(&old, base, len) &&
@@ -225,7 +225,6 @@ static bool file_patch(source_buf *out, source_odb *odb, const source_index_entr
                              name, name, ids, e->mode, name, tab, name, tab) &&
          hunks(out, &old, &new);
     free(base);
-    free(data);
     return ok;
 }
 
@@ -234,9 +233,11 @@ bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg 
     source_odb odb;
     if (source_odb_prepare(&odb, common_dir, alg))
         return false;
-    bool ok = !source_odb_index(&odb) && !odb.alt_count && !odb.midx;
+    source_buf work = {0};
+    bool ok = true;
     for (size_t i = 0; ok && i < count; i++)
-        ok = file_patch(out, &odb, entries[i]);
+        ok = file_patch(out, &odb, entries[i], &work);
+    source_buf_free(&work);
     source_odb_close(&odb);
     return ok;
 }
