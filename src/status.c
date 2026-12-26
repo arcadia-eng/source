@@ -1259,7 +1259,8 @@ int main(int argc, char **argv) {
     if (i >= argc)
         return 129;
     char **args = argv + i;
-    bool history = source_word_index_ci(*args, "rev-list\0log\0merge-base\0rev-parse\0") >= 0;
+    bool history = source_word_index_ci(*args,
+        "rev-list\0log\0merge-base\0rev-parse\0symbolic-ref\0show-ref\0check-ref-format\0") >= 0;
     bool diff = !strcmp(*args, "diff"), json = false, fast = true;
     if (!history && !diff && strcmp(*args, "status"))
         return source_fetch_main(argc - i + 1, args - 1);
