@@ -329,15 +329,6 @@ static bool number(const char *s, uint64_t *n) {
     return *n < UINT64_MAX;
 }
 
-static bool is_pseudoref_name(const char *s) {
-    if (!*s)
-        return false;
-    for (; *s; s++)
-        if (!((*s >= 'A' && *s <= 'Z') || *s == '_'))
-            return false;
-    return true;
-}
-
 static bool resolve_ref(history *h, const char *name, source_oid *oid) {
     source_hash_alg alg = h->odb.hash_alg;
     const char *git = h->repo.git_dir, *common = h->repo.common_dir;
@@ -349,43 +340,25 @@ static bool resolve_ref(history *h, const char *name, source_oid *oid) {
         return false;
     if (!strncmp(name, "refs/", 5))
         return !source_refs_resolve_ref(git, common, alg, name, oid);
+    static const char *const prefixes[] = {
+        NULL, "refs", "refs/tags", "refs/heads", "refs/remotes", "refs/remotes"
+    };
     bool found = false;
-    if (is_pseudoref_name(name)) {
-        source_oid id;
-        int rc = source_refs_resolve_ref(git, common, alg, name, &id);
-        if (!rc) {
-            found = true;
-            *oid = id;
-        } else if (rc != SOURCE_ERR_NOTFOUND)
-            return false;
-    }
-    const char *prefix[] = {"refs/", "refs/tags/", "refs/heads/", "refs/remotes/"};
-    for (size_t i = 0; i < sizeof(prefix) / sizeof(*prefix); i++) {
+    size_t first = name[strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")] ? 1 : 0;
+    for (size_t i = first; i < sizeof(prefixes) / sizeof(*prefixes); i++) {
         char ref[SOURCE_PATH_MAX];
         source_oid id;
-        if (source_path_join(ref, sizeof(ref), prefix[i], name))
+        if ((i && source_path_join(ref, sizeof(ref), prefixes[i], name)) ||
+            (i == 5 && source_path_join(ref, sizeof(ref), ref, "HEAD")))
             return false;
-        int rc = source_refs_resolve_ref(git, common, alg, ref, &id);
-        if (!rc) {
-            if (found)
-                return false;
-            found = true;
-            *oid = id;
-        } else if (rc != SOURCE_ERR_NOTFOUND)
+        int rc = source_refs_resolve_ref(git, common, alg, i ? ref : name, &id);
+        if (rc == SOURCE_ERR_NOTFOUND)
+            continue;
+        if (rc || found)
             return false;
-    }
-    char remote_head[SOURCE_PATH_MAX];
-    source_oid id;
-    if (snprintf(remote_head, sizeof(remote_head), "refs/remotes/%s/HEAD", name) >= (int)sizeof(remote_head))
-        return false;
-    int rc = source_refs_resolve_ref(git, common, alg, remote_head, &id);
-    if (!rc) {
-        if (found)
-            return false;
-        found = true;
         *oid = id;
-    } else if (rc != SOURCE_ERR_NOTFOUND)
-        return false;
+        found = true;
+    }
     return found;
 }
 
@@ -514,12 +487,39 @@ static bool parse(history *h, query *r, char **args) {
     return !log || h->format != IDS;
 }
 
-static bool is_alpha(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+static char *skip_space(char *p) {
+    return p + strspn(p, " \t");
 }
 
-static bool is_name_char(char c) {
-    return is_alpha(c) || (c >= '0' && c <= '9') || c == '-';
+static char *name_end(char *p) {
+    return p + strspn(p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-");
+}
+
+static bool config_value(char *p) {
+    static const char escapes[] = "\\\"ntb";
+    char *out = p, *trim = p;
+    bool quoted = false;
+    while (*p) {
+        char c = *p++;
+        if (c == '"') {
+            quoted = !quoted;
+        } else if (c == '\\') {
+            const char *escape = strchr(escapes, *p);
+            if (!escape || !*p)
+                return false;
+            p++;
+            *out++ = "\\\"\n\t\b"[escape - escapes];
+        } else {
+            if (!quoted && (c == '#' || c == ';' || c == '\r'))
+                break;
+            *out++ = c;
+            if (!quoted && (c == ' ' || c == '\t'))
+                continue;
+        }
+        trim = out;
+    }
+    *trim = 0;
+    return !quoted;
 }
 
 static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool conditional) {
@@ -532,108 +532,53 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
     bool has_sub = false;
     bool ok = depth <= 10 && !memchr(raw, 0, len);
     for (char *line = (char *)raw; ok && line;) {
-        char *nl = strchr(line, '\n');
-        if (nl)
-            *nl++ = 0;
-        char *p = line + strspn(line, " \t");
-        line = nl;
+        char *p = skip_space(line);
+        line = strchr(p, '\n');
+        if (line)
+            *line++ = 0;
         if (!*p || *p == '\r' || *p == '#' || *p == ';')
             continue;
+        ok = false;
         if (*p == '[') {
-            char *sec = p + 1, *e = sec;
-            while (is_name_char(*e))
-                e++;
-            if (e == sec) {
-                ok = false;
+            section = p + 1;
+            char *e = name_end(section);
+            if (e == section)
                 break;
-            }
-            if (*e == ']') {
-                has_sub = false;
+            has_sub = *e == ' ' || *e == '\t';
+            if (has_sub) {
                 *e++ = 0;
-            } else if (*e == ' ' || *e == '\t') {
-                has_sub = true;
-                *e++ = 0;
-                e += strspn(e, " \t");
-                if (*e++ != '"') {
-                    ok = false;
+                e = skip_space(e);
+                if (*e++ != '"')
                     break;
-                }
                 while (*e && *e != '"' && *e != '\r') {
-                    if (*e == '\\' && (!e[1] || e[1] == '\r')) {
-                        ok = false;
+                    if (*e == '\\' && (!e[1] || e[1] == '\r'))
                         break;
-                    }
                     e += *e == '\\' ? 2 : 1;
                 }
-                if (!ok || *e != '"' || e[1] != ']') {
-                    ok = false;
+                if (*e++ != '"')
                     break;
-                }
-                e += 2;
-            } else {
-                ok = false;
-                break;
             }
-            if (e[strspn(e, " \t\r")]) {
-                ok = false;
+            if (*e != ']')
                 break;
-            }
-            section = sec;
+            *e++ = 0;
+            ok = !e[strspn(e, " \t\r")];
             continue;
         }
-        if (!section || !is_alpha(*p)) {
-            ok = false;
+        if (!section || (unsigned)((*p | 32) - 'a') >= 26)
             break;
-        }
-        char *k = p, *q = p + 1;
-        while (is_name_char(*q))
-            q++;
-        char *ke = q;
-        q += strspn(q, " \t");
+        char *k = p, *end = name_end(k);
+        char *q = skip_space(end);
         char sep = *q;
-        *ke = 0;
+        *end = 0;
         char *val = NULL;
         if (sep == '=') {
-            q++;
-            q += strspn(q, " \t");
-            char *dst = q, *out = dst, *trim = dst;
-            bool in_q = false;
-            while (*q) {
-                if (!in_q && (*q == '#' || *q == ';' || *q == '\r'))
-                    break;
-                if (*q == '"') {
-                    in_q = !in_q;
-                    q++;
-                    trim = out;
-                    continue;
-                }
-                if (*q == '\\') {
-                    q++;
-                    char esc = *q == '\\' || *q == '"' ? *q : *q == 'n' ? '\n' : *q == 't' ? '\t' : *q == 'b' ? '\b' : 0;
-                    if (!esc) {
-                        ok = false;
-                        break;
-                    }
-                    q++;
-                    *out++ = esc;
-                    trim = out;
-                    continue;
-                }
-                char ch = *q++;
-                *out++ = ch;
-                if (in_q || (ch != ' ' && ch != '\t'))
-                    trim = out;
-            }
-            if (!ok || in_q) {
-                ok = false;
+            val = skip_space(q + 1);
+            if (!config_value(val))
                 break;
-            }
-            *trim = 0;
-            val = dst;
         } else if (sep && sep != '\r' && sep != '#' && sep != ';') {
-            ok = false;
             break;
         }
+        ok = true;
         static const char keys[] =
             "include.path\0core.abbrev\0i18n.commitencoding\0i18n.logoutputencoding\0"
             "core.repositoryformatversion\0extensions.objectformat\0extensions.refstorage\0"
@@ -670,19 +615,14 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
         } else if (index == 2 || index == 3) {
             ok = val && source_word_index_ci(val, "utf-8\0utf8\0") >= 0;
         } else if (index == 4) {
-            if (conditional || !val || (strcmp(val, "0") && strcmp(val, "1")))
+            if (conditional || !val || (*val != '0' && *val != '1') || val[1])
                 ok = false;
             else
                 cfg->repo_fmt_ver = val[0] - '0';
         } else if (index == 5) {
-            if (conditional || !val)
-                ok = false;
-            else if (source_str_eq_ci(val, "sha1"))
-                cfg->hash_alg = SOURCE_HASH_SHA1;
-            else if (source_str_eq_ci(val, "sha256"))
-                cfg->hash_alg = SOURCE_HASH_SHA256;
-            else
-                ok = false;
+            int alg = val ? source_word_index_ci(val, "sha1\0sha256\0") : -1;
+            ok = !conditional && alg >= 0;
+            cfg->hash_alg = alg ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
             cfg->requires_v1 = true;
         } else if (index == 6) {
             ok = !conditional && val && source_str_eq_ci(val, "files");
@@ -710,12 +650,8 @@ static bool load_config(history *h, hist_cfg *cfg) {
     const char *nosys = source_getenv_nonempty("GIT_CONFIG_NOSYSTEM");
     if (!nosys || !source_config_parse_bool(nosys, false)) {
         const char *sys = getenv("GIT_CONFIG_SYSTEM");
-        if (sys) {
-            if (*sys && !settings(cfg, sys, 0, false))
-                return false;
-        } else if (!settings(cfg, "/etc/gitconfig", 0, false)) {
+        if ((!sys || *sys) && !settings(cfg, sys ? sys : "/etc/gitconfig", 0, false))
             return false;
-        }
     }
     const char *global = getenv("GIT_CONFIG_GLOBAL");
     if (global) {

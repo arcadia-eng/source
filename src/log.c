@@ -33,17 +33,9 @@ typedef struct short_name {
     struct short_name *next;
 } short_name;
 
-static bool abbreviate(history *h, commit **rows, size_t count, short_name *names) {
-    source_odb *odb = &h->odb;
-    size_t raw = source_oid_rawsz(odb->hash_alg);
-    size_t full = raw * 2;
-    if (h->abbrev == full) {
-        for (size_t i = 0; i < count; i++) {
-            source_oid_to_hex(&rows[i]->oid, names[i].hex);
-            names[i].width = full;
-        }
-        return true;
-    }
+static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t count,
+                       commit **rows, const source_oid **pair) {
+    size_t full = source_oid_hexsz(odb->hash_alg);
     if (source_odb_index(odb) || odb->alt_count)
         return false;
     source_midx *m = odb->midx;
@@ -57,23 +49,32 @@ static bool abbreviate(history *h, commit **rows, size_t count, short_name *name
             return false;
         packed += p->obj_count;
     }
-    if (!h->abbrev) {
-        h->abbrev = 7;
+    if (!width) {
+        width = 7;
         for (; packed >= 16384; packed >>= 2)
-            h->abbrev++;
+            width++;
     }
     short_name *buckets[256] = {0};
     for (size_t i = 0; i < count; i++) {
-        const source_oid *id = &rows[i]->oid;
         short_name *n = names + i;
+        const source_oid *id = rows ? &rows[i]->oid : pair[i];
         source_oid_to_hex(id, n->hex);
-        n->width = h->abbrev;
+        n->width = width;
         if (m)
             neighbors(id, m->oidf, m->oidl, indexed, &n->width);
         for (size_t j = 0; j < odb->pack_count; j++) {
             const source_pack *p = &odb->packs[j];
-            if (!p->covered)
-                neighbors(id, p->idx_map + 8, p->idx_map + 1032, p->obj_count, &n->width);
+            if (p->covered)
+                continue;
+            const uint8_t *fan = p->idx_map + 8;
+            if (pair) {
+                size_t b = id->bytes[0] * 4u;
+                uint32_t lo = b ? source_get_be32(fan + b - 4) : 0;
+                uint32_t hi = source_get_be32(fan + b);
+                if (lo > hi || hi > p->obj_count || hi > (p->idx_len - 1032) / id->len)
+                    return false;
+            }
+            neighbors(id, fan, fan + 1024, p->obj_count, &n->width);
         }
         n->next = buckets[id->bytes[0]];
         buckets[id->bytes[0]] = n;
@@ -114,6 +115,21 @@ static bool abbreviate(history *h, commit **rows, size_t count, short_name *name
     return ok;
 }
 
+bool source_diff_ids(source_odb *odb, const source_oid *old, const source_oid *new, char *ids);
+
+bool source_diff_ids(source_odb *odb, const source_oid *old, const source_oid *new, char *ids) {
+    const source_oid *pair[] = {old, new};
+    short_name names[2];
+    if (!abbreviate(odb, 0, names, 2, NULL, pair))
+        return false;
+    size_t n = names[0].width;
+    memcpy(ids, names[0].hex, n);
+    memcpy(ids + n, "..", 2);
+    memcpy(ids + n + 2, names[1].hex, names[1].width);
+    ids[n + 2 + names[1].width] = 0;
+    return true;
+}
+
 static bool message(source_buf *out, commit_text *t, bool raw) {
     const uint8_t *line;
     size_t pos = t->body, len, end = out->len;
@@ -124,15 +140,15 @@ static bool message(source_buf *out, commit_text *t, bool raw) {
         if (!len && !started)
             continue;
         if (raw) {
-            if ((!started && source_buf_append_ch(out, '\n')) || source_buf_append(out, "    ", 4) ||
-                source_buf_append(out, line, len) || source_buf_append_ch(out, '\n'))
+            if ((!started && source_buf_append_ch(out, '\n')) || source_buf_append(out, "    ", 4))
                 return false;
-        } else {
-            if (!len)
-                break;
-            if ((started && source_buf_append_ch(out, ' ')) || source_buf_append(out, line, len))
-                return false;
+        } else if (!len) {
+            break;
+        } else if (started && source_buf_append_ch(out, ' ')) {
+            return false;
         }
+        if (source_buf_append(out, line, len) || (raw && source_buf_append_ch(out, '\n')))
+            return false;
         started = true;
         if (len)
             end = out->len;
@@ -143,21 +159,22 @@ static bool message(source_buf *out, commit_text *t, bool raw) {
 
 static bool render(history *h, commit *c, commit_text *t, const short_name *name) {
     source_buf *out = &h->out;
-    char hex[SOURCE_OID_MAX_HEXSZ + 1];
-    size_t hex_len = (size_t)c->oid.len * 2;
-    if (!name)
-        source_oid_to_hex(&c->oid, hex);
+    short_name full;
+    if (!name) {
+        source_oid_to_hex(&c->oid, full.hex);
+        full.width = (size_t)c->oid.len * 2;
+        name = &full;
+    }
     char term = h->zero ? '\0' : '\n';
-    if (h->format == RAW)
-        return (!out->len || !source_buf_append_ch(out, term)) &&
-               !source_buf_append(out, "commit ", 7) &&
-               !source_buf_append(out, hex, hex_len) &&
-               !source_buf_append_ch(out, '\n') &&
-               !source_buf_append(out, t->data, t->body - 1) && message(out, t, true);
-    bool line = h->format == ONELINE;
-    if ((name ? source_buf_append(out, name->hex, name->width) : source_buf_append(out, hex, hex_len)) ||
-        source_buf_append_ch(out, line ? ' ' : '\0') || !message(out, t, false))
+    bool raw = h->format == RAW, line = h->format == ONELINE;
+    if (raw && ((out->len && source_buf_append_ch(out, term)) || source_buf_append(out, "commit ", 7)))
         return false;
+    if (source_buf_append(out, name->hex, name->width) ||
+        source_buf_append_ch(out, raw ? '\n' : line ? ' ' : '\0') ||
+        (raw && source_buf_append(out, t->data, t->body - 1)) || !message(out, t, raw))
+        return false;
+    if (raw)
+        return true;
     if (!line && (source_buf_append_ch(out, 0) || source_buf_append(out, t->author, t->author_len) ||
                   source_buf_append_ch(out, 0) ||
                   source_buf_append(out, t->timestamp, t->timestamp_len) ||
@@ -169,11 +186,11 @@ static bool render(history *h, commit *c, commit_text *t, const short_name *name
 
 bool source_history_log(history *h, commit **rows, size_t count) {
     short_name *names = NULL;
-    if (h->format == ONELINE && count) {
+    if (h->format == ONELINE && count && h->abbrev != source_oid_hexsz(h->odb.hash_alg)) {
         if (count > SIZE_MAX / sizeof(*names))
             return false;
         names = source_arena_alloc(&h->arena, count * sizeof(*names), _Alignof(short_name));
-        if (!names || !abbreviate(h, rows, count, names))
+        if (!names || !abbreviate(&h->odb, h->abbrev, names, count, rows, NULL))
             return false;
     }
     for (size_t i = 0; i < count; i++) {

@@ -124,15 +124,17 @@ static const char *collect(int fd, enum stream kind) {
         if (kind == CHECK) {
             char *value = strchr(g.record, '\n');
             if (value) *value++ = 0;
-            if (!strcmp(g.record, "core.ignorecase")) {
+            int key = source_word_index(g.record, "core.ignorecase\0extensions.objectformat\0"
+                                                "extensions.worktreeconfig\0extensions.relativeworktrees\0");
+            if (!key) {
                 g.fold = !value || source_parse_git_bool(value, true) != 0;
-            } else if (!strcmp(g.record, "extensions.objectformat")) {
-                if (!value) return unsupported;
-                if (!strcmp(value, "sha256")) g.alg = SOURCE_HASH_SHA256;
-                else if (strcmp(value, "sha1")) return unsupported;
-            } else if (!strncmp(g.record, "include", 7) || !strcmp(g.record, "extensions.worktreeconfig")) {
+            } else if (key == 1) {
+                int alg = value ? source_word_index(value, "sha1\0sha256\0") : -1;
+                if (alg < 0) return unsupported;
+                if (alg) g.alg = SOURCE_HASH_SHA256;
+            } else if (key == 2 || !strncmp(g.record, "include", 7)) {
                 g.recheck = true;
-            } else if (strcmp(g.record, "extensions.relativeworktrees")) return unsupported;
+            } else if (key < 0) return unsupported;
         } else if (kind == ALIAS) {
             if (alias(g.record)) return unsupported;
         } else if (kind == RAW && !sides) {
