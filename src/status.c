@@ -1149,23 +1149,81 @@ static bool safe_config(void) {
            source_safe_config_keys(false);
 }
 
-bool source_safe_config_keys(bool history) {
-    const char *count_env = getenv("GIT_CONFIG_COUNT");
-    if (!count_env)
-        return true;
-    long n = strtol(count_env, NULL, 10);
-    if (n < 0 || n > 64)
+static bool safe_pair(const char *key, const char *value) {
+    if (!key || !value)
         return false;
-    for (long i = 0; i < n; i++) {
-        char key[64];
-        snprintf(key, sizeof(key), "GIT_CONFIG_KEY_%ld", i);
-        const char *s = getenv(key);
-        if (history && s && (!strncmp(s, "http.", 5) || !strncmp(s, "credential.", 11)))
-            continue;
-        if (!s || source_word_index(s, "gc.auto\0maintenance.auto\0") < 0)
+    if (source_str_eq_ci(key, "gc.auto"))
+        return !strcmp(value, "0");
+    if (source_str_eq_ci(key, "maintenance.auto"))
+        return source_str_eq_ci(value, "false");
+    if (source_str_eq_ci(key, "core.hooksPath"))
+        return !strcmp(value, "/dev/null");
+    if (source_str_eq_ci(key, "core.lockfilePid"))
+        return source_word_index_ci(value, "0\0" "1\0true\0false\0") >= 0;
+    bool monitor = source_str_eq_ci(key, "core.fsmonitor");
+    if (!*value)
+        return monitor;
+    return (monitor || source_str_eq_ci(key, "core.quotepath")) &&
+           source_word_index_ci(value, "0\0false\0no\0off\0") >= 0;
+}
+
+static int config_count(void) {
+    const char *s = getenv("GIT_CONFIG_COUNT");
+    if (!s)
+        return 0;
+    if (!*s || s[strspn(s, "0123456789")])
+        return -1;
+    long n = strtol(s, NULL, 10);
+    return n <= 64 ? (int)n : -1;
+}
+
+static void config_names(int i, char *key, char *value) {
+    snprintf(key, 32, "GIT_CONFIG_KEY_%d", i);
+    snprintf(value, 32, "GIT_CONFIG_VALUE_%d", i);
+}
+
+bool source_safe_config_keys(bool) {
+    int n = config_count();
+    for (int i = 0; i < n; i++) {
+        char key[32], value[32];
+        config_names(i, key, value);
+        if (!safe_pair(getenv(key), getenv(value)))
             return false;
     }
-    return true;
+    return n >= 0;
+}
+
+static void number_parameters(char *p) {
+    int n = config_count();
+    if (n < 0)
+        return;
+    while (*p) {
+        char key[32], value[32];
+        size_t len = strcspn(p, " \t");
+        if (n == 64 || len < 4 || *p != '\'' || p[len - 1] != '\'')
+            return;
+        char *pair = p + 1;
+        p[len - 1] = 0;
+        char *eq = strchr(pair, '=');
+        if (!eq)
+            return;
+        if (eq > pair && eq[-1] == '\'' && eq[1] == '\'') {
+            eq[-1] = 0;
+            eq += 2;
+        } else
+            *eq++ = 0;
+        if (!safe_pair(pair, eq))
+            return;
+        config_names(n++, key, value);
+        if (setenv(key, pair, 1) || setenv(value, eq, 1))
+            return;
+        p += len;
+        p += strspn(p, " \t");
+    }
+    char total[16];
+    snprintf(total, sizeof(total), "%d", n);
+    if (!setenv("GIT_CONFIG_COUNT", total, 1))
+        unsetenv("GIT_CONFIG_PARAMETERS");
 }
 
 int main(int argc, char **argv) {
@@ -1201,15 +1259,23 @@ int main(int argc, char **argv) {
     if (i >= argc)
         return 129;
     char **args = argv + i;
-    if (source_word_index_ci(*args, "rev-list\0log\0merge-base\0") >= 0) {
+    bool history = source_word_index_ci(*args, "rev-list\0log\0merge-base\0") >= 0;
+    bool diff = !strcmp(*args, "diff"), json = false, fast = true;
+    if (!history && !diff && strcmp(*args, "status"))
+        return source_fetch_main(argc - i + 1, args - 1);
+    const char *params = getenv("GIT_CONFIG_PARAMETERS");
+    if (params) {
+        char *copy = strdup(params);
+        if (copy)
+            number_parameters(copy);
+        free(copy);
+    }
+    if (history) {
         int result = source_history_main(args);
         if (result >= 0)
             return result;
         goto delegate;
     }
-    bool diff = !strcmp(*args, "diff"), json = false, fast = true;
-    if (!diff && strcmp(*args, "status"))
-        return source_fetch_main(argc - i + 1, args - 1);
     if (diff) {
         int diff_result = source_diff_main(args, query);
         if (diff_result >= 0)
