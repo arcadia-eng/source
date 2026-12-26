@@ -20,6 +20,13 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+enum {
+    INFLATE_BUDGET = 8 * SOURCE_DELTA_CACHE_MAX_BYTES,
+    INITIAL_BYTES = 512,
+    PROBE_BYTES = 32 * 1024,
+    MAX_WORKERS = 10
+};
+
 typedef struct entry entry;
 typedef struct identity identity;
 
@@ -31,7 +38,7 @@ struct identity {
 };
 
 struct entry {
-    size_t off, pos, len;
+    size_t off, pos, len, consumed;
     uint32_t crc;
     source_obj_type type;
     uint8_t *data;
@@ -54,10 +61,10 @@ struct source_pack_writer {
     size_t count, used;
     entry *entries;
     identity *ids, **buckets;
-    entry *roots;
+    entry *jobs;
     pthread_mutex_t lock;
     int error;
-    bool hash_only;
+    size_t probed;
 };
 
 static void discard(temp_file *f) {
@@ -164,22 +171,31 @@ static entry *by_offset(entry *entries, size_t n, uint64_t off) {
     return NULL;
 }
 
-static int inflate_entry(source_pack_writer *w, entry *e, size_t *end) {
-    size_t len, consumed;
+static int inflate_entry(source_pack_writer *w, entry *e) {
     size_t avail = w->pack_len - w->rawsz - e->pos;
+    if (e->type == SOURCE_OBJ_NONE && avail > PROBE_BYTES) avail = PROBE_BYTES;
     if (e->len / 1032 > avail) return SOURCE_ERR_FORMAT;
-    int rc = source_zlib_inflate(w->map + e->pos, avail, &e->data, &len, e->len, &consumed);
-    if (rc) return rc;
-    if (!consumed || consumed > avail || len != e->len) return SOURCE_ERR_FORMAT;
-    *end = e->pos + consumed;
-    return SOURCE_OK;
+    return source_zlib_inflate(w->map + e->pos, avail, &e->data, &e->len, e->len, &e->consumed);
 }
 
-static int run_workers(source_pack_writer *w, bool hash_only);
+static void run_workers(source_pack_writer *w);
 
 static int parse_entries(source_pack_writer *w) {
-    size_t budget = SOURCE_DELTA_CACHE_MAX_BYTES;
-    size_t pos = 12, end = w->pack_len - w->rawsz;
+    size_t budget = INFLATE_BUDGET;
+    entry *ahead = w->entries + w->count;
+    entry *limit = ahead;
+    size_t end = w->pack_len - w->rawsz;
+    for (size_t i = 12; i + 1 < end && limit < ahead + w->count; i++) {
+        uint8_t flags = w->map[i + 1];
+        if (w->map[i] == 0x78 && !(flags & 0x20) && (0x7800u + flags) % 31 == 0) {
+            limit->len = INITIAL_BYTES;
+            limit->pos = i;
+            limit->next = w->jobs;
+            w->jobs = limit++;
+        }
+    }
+    run_workers(w);
+    size_t pos = 12;
     for (size_t i = 0; i < w->count; i++) {
         entry *e = &w->entries[i];
         source_pack_header h;
@@ -189,8 +205,24 @@ static int parse_entries(source_pack_writer *w) {
         e->pos = h.pos;
         e->len = (size_t)h.size;
         e->type = h.type;
-        int rc = inflate_entry(w, e, &pos);
-        if (rc) return rc;
+        while (ahead < limit && ahead->pos < h.pos) ahead++;
+        if (ahead < limit && ahead->pos == h.pos && ahead->data) {
+            e->len = ahead->len;
+            e->consumed = ahead->consumed;
+            e->data = ahead->data;
+            ahead->data = NULL;
+        } else {
+            int rc = inflate_entry(w, e);
+            if (rc) return rc;
+        }
+        if (e->len != h.size) return SOURCE_ERR_FORMAT;
+        pos = e->pos + e->consumed;
+        size_t charge = e->len + INITIAL_BYTES;
+        if (budget >= charge) budget -= charge;
+        else {
+            free(e->data);
+            e->data = NULL;
+        }
         e->crc = crc32_entry(w->map + e->off, pos - e->off);
         entry **pending;
         if (h.type == SOURCE_OBJ_OFS_DELTA) {
@@ -201,16 +233,7 @@ static int parse_entries(source_pack_writer *w) {
             e->ref = lookup(w, &h.base_oid);
             pending = &e->ref->waiting;
         } else {
-            e->next = w->roots;
-            w->roots = e;
-            if (e->len >= budget) {
-                rc = run_workers(w, true);
-                if (rc) return rc;
-                budget = SOURCE_DELTA_CACHE_MAX_BYTES;
-            } else {
-                budget -= e->len;
-            }
-            continue;
+            pending = w->jobs && w->jobs->len > e->len ? &w->jobs->next : &w->jobs;
         }
         e->next = *pending;
         *pending = e;
@@ -234,9 +257,8 @@ static int resolve(source_pack_writer *w, entry *base) {
             continue;
         }
         if (++depth > SOURCE_DELTA_MAX_DEPTH) return SOURCE_ERR_FORMAT;
-        if (!base->data) {
-            size_t end;
-            int rc = inflate_entry(w, base, &end);
+        if (!e->data) {
+            int rc = inflate_entry(w, e);
             if (rc) return rc;
         }
         *pending = e->next;
@@ -257,48 +279,44 @@ static int resolve(source_pack_writer *w, entry *base) {
     return SOURCE_OK;
 }
 
-static void *resolve_roots(void *arg) {
+static void *process_entries(void *arg) {
     source_pack_writer *w = arg;
     pthread_mutex_lock(&w->lock);
-    while (w->roots && !w->error) {
-        entry *e = w->roots;
-        w->roots = e->next;
+    while (w->jobs && !w->error) {
+        entry *e = w->jobs;
+        w->jobs = e->next;
         pthread_mutex_unlock(&w->lock);
-        int rc = e->id ? SOURCE_OK : identify(w, e);
-        if (w->hash_only) {
-            free(e->data);
-            e->data = NULL;
-        } else if (!rc) {
-            rc = resolve(w, e);
+        int rc = e->data ? SOURCE_OK : inflate_entry(w, e);
+        if (e->type != SOURCE_OBJ_NONE && !rc) {
+            rc = identify(w, e);
+            if (!rc) rc = resolve(w, e);
         }
         pthread_mutex_lock(&w->lock);
+        if (e->type == SOURCE_OBJ_NONE) {
+            if ((w->probed += e->len + INITIAL_BYTES) >= INFLATE_BUDGET) w->jobs = NULL;
+            continue;
+        }
         if (rc) w->error = rc;
     }
     pthread_mutex_unlock(&w->lock);
     return NULL;
 }
 
-static int run_workers(source_pack_writer *w, bool hash_only) {
-    w->hash_only = hash_only;
-    pthread_t workers[5];
+static void run_workers(source_pack_writer *w) {
+    pthread_t workers[MAX_WORKERS - 1];
+    long cpus = sysconf(_SC_NPROCESSORS_ONLN);
     size_t n = 0;
-    if (w->count >= 128 && w->roots && w->roots->next) {
-        while (n < sizeof(workers) / sizeof(*workers) && !pthread_create(&workers[n], NULL, resolve_roots, w)) n++;
+    if (w->count >= 128 && w->jobs && w->jobs->next) {
+        while (n + 1 < MAX_WORKERS && (long)n + 1 < cpus &&
+               !pthread_create(&workers[n], NULL, process_entries, w)) n++;
     }
-    resolve_roots(w);
+    process_entries(w);
     while (n) pthread_join(workers[--n], NULL);
-    return w->error;
 }
 
 static int resolve_all(source_pack_writer *w, source_odb *odb, size_t *total) {
-    for (size_t i = 0; i < w->count; i++) {
-        entry *e = &w->entries[i];
-        if (e->id && (e->child || e->id->waiting)) {
-            e->next = w->roots;
-            w->roots = e;
-        }
-    }
-    if (run_workers(w, false)) return w->error;
+    run_workers(w);
+    if (w->error) return w->error;
     for (size_t i = 0; i < w->used; i++) {
         identity *id = &w->ids[i];
         if (!id->waiting || !odb) continue;
@@ -308,10 +326,13 @@ static int resolve_all(source_pack_writer *w, source_odb *odb, size_t *total) {
         if (rc) return rc;
         (*total)++;
         e->id = id;
-        if (identify(w, e)) return SOURCE_ERR_FORMAT;
-        rc = resolve(w, e);
-        if (rc) return rc;
+        e->child = id->waiting;
+        id->waiting = NULL;
+        e->next = w->jobs;
+        w->jobs = e;
     }
+    if (w->jobs) run_workers(w);
+    if (w->error) return w->error;
     if (w->used > UINT32_MAX) return SOURCE_ERR_FORMAT;
     for (size_t i = 0; i < w->count; i++) {
         entry *e = &w->entries[i];
@@ -484,6 +505,10 @@ static int index_pack(source_pack_writer *w, source_odb *odb) {
         else if (pthread_mutex_init(&w->lock, NULL)) rc = SOURCE_ERR_GENERIC;
         else {
             rc = parse_entries(w);
+            for (size_t i = w->count; i < 2 * w->count; i++) {
+                free(w->entries[i].data);
+                w->entries[i].data = NULL;
+            }
             if (!rc) rc = resolve_all(w, odb, &total);
             pthread_mutex_destroy(&w->lock);
         }
