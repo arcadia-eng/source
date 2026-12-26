@@ -393,6 +393,11 @@ static int spawn_stream(source_net_conn *c, const char *control) {
     const source_net_url *u = &c->url;
     int pair[2];
     if (!channel(pair)) return SOURCE_ERR_IO;
+    if (u->receive_pack) {
+        int size = 131072;
+        setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof size);
+        setsockopt(pair[1], SOL_SOCKET, SO_RCVBUF, &size, sizeof size);
+    }
     c->child = fork();
     if (!c->child) {
         close(pair[0]);
@@ -505,6 +510,7 @@ static int send_request(source_net_conn *c, const source_buf *request) {
     const source_net_url *u = &c->url;
     source_buf b = {0};
     int rc = SOURCE_ERR_NOMEM;
+    bool inline_body = request && request->len <= 16384;
     if (!source_buf_appendf(&b, "%s %.*s%s%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: git/source\r\n"
                             "%sConnection: keep-alive\r\n%s",
                             request ? "POST" : "GET", (int)source_path_trim_len(u->path), u->path,
@@ -513,9 +519,10 @@ static int send_request(source_net_conn *c, const source_buf *request) {
                             c->service == receive_pack ? "" : "Git-Protocol: version=2\r\n", c->auth ? c->auth : "") &&
         (!request || !source_buf_appendf(&b, "Content-Type: application/x-%s-request\r\nContent-Length: %zu\r\n",
                                          c->service, request->len)) &&
-        !source_buf_append_str(&b, "\r\n")) {
+        !source_buf_append_str(&b, "\r\n") &&
+        (!inline_body || !source_buf_append(&b, request->data, request->len))) {
         rc = send_all(c, b.data, b.len, WRITE_DATA);
-        if (!rc && request) rc = send_all(c, request->data, request->len, WRITE_DATA);
+        if (!rc && request && !inline_body) rc = send_all(c, request->data, request->len, WRITE_DATA);
     }
     source_buf_free(&b);
     return rc;
@@ -593,9 +600,12 @@ static int read_headers(source_net_conn *c, struct response *b) {
                 if (b->body || strcasecmp(value, "chunked")) return -1;
                 b->body = CHUNKED;
                 break;
-            case 2:
-                if (!strcasecmp(value, "close")) b->close = true;
+            case 2: {
+                char *next;
+                for (char *token = strtok_r(value, ", \t", &next); token; token = strtok_r(NULL, ", \t", &next))
+                    if (!strcasecmp(token, "close")) b->close = true;
                 break;
+            }
             case 3:
                 if (*b->location || strlen(value) >= sizeof b->location) return -1;
                 strcpy(b->location, value);
@@ -711,13 +721,20 @@ static bool redirect(source_net_conn *c, char *location) {
 
 int source_net_http(source_net_conn *c, const source_buf *request, sink_fn consume, void *context, int timeout_ms) {
     c->until = deadline(timeout_ms);
+    bool push = request && c->service == receive_pack;
+    if (push && c->reused) {
+        struct pollfd idle = {.fd = c->fd, .events = POLLIN};
+        if (poll(&idle, 1, 0) > 0) disconnect(c);
+    }
     unsigned hops = 0;
     for (;;) {
         if (c->fd < 0 && open_http(c, &c->url)) return SOURCE_ERR_IO;
         struct response b = {0};
-        int code = send_request(c, request) ? -1 : read_headers(c, &b);
+        bool sent = !send_request(c, request);
+        int code = sent ? read_headers(c, &b) : -1;
         if (code < 0) {
-            if (!c->reused || b.started || (errno != EPIPE && errno != ECONNRESET)) return SOURCE_ERR_IO;
+            if (!c->reused || (push && sent) || b.started || (errno != EPIPE && errno != ECONNRESET))
+                return SOURCE_ERR_IO;
             disconnect(c);
             continue;
         }
