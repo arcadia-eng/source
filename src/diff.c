@@ -261,7 +261,7 @@ bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entr
     return ok;
 }
 
-enum { PATCH, STAT, NAMES, LIMIT = 128, DIRECT = 2048 };
+enum { PATCH, STAT, NAMES, NUMSTAT, STATUS, LIMIT = 128, DIRECT = 2048 };
 
 typedef struct {
     source_odb odb;
@@ -270,7 +270,9 @@ typedef struct {
     source_arena paths;
     Stat rows[LIMIT];
     int format, count;
-    bool added, deleted, filemode;
+    char **specs;
+    bool *clean;
+    bool added, deleted, filemode, head, nul, no_renames;
 } Diff;
 
 static bool repeat(source_buf *out, char c, int n) {
@@ -481,7 +483,7 @@ static bool binary(Side s) {
         return true;
     Text old, new;
     return split(&old, a.data, a.size) && split(&new, b.data, b.size) &&
-           hunks(out, &old, &new, d->format == STAT ? s : NULL);
+           hunks(out, &old, &new, d->format == PATCH ? NULL : s);
 }
 
 static bool absent(const char *path) {
@@ -513,15 +515,32 @@ static bool compare(Diff *d, const char *name, Side a, Side b) {
         return true;
     d->added |= !a.mode;
     d->deleted |= !b.mode;
-    if ((d->added && d->deleted) || d->count == LIMIT || !plain_name(name) || !source_path_is_safe(name, strlen(name)) ||
-        (a.mode && b.mode && (a.mode ^ b.mode) & 0170000u) || !attributes(&d->index, name))
+    bool type = a.mode && b.mode && ((a.mode ^ b.mode) & 0170000u);
+    if ((!d->no_renames && d->added && d->deleted) || (!d->nul && !plain_name(name)) ||
+        !source_path_is_safe(name, strlen(name)))
         return false;
-    if (d->format == NAMES)
-        return !source_buf_appendf(&d->out, "%s\n", name);
-    Stat *s = d->rows + d->count++;
-    s->path = source_arena_strndup(&d->paths, name, strlen(name));
+    char end = d->nul ? 0 : '\n';
+    if (d->format == STATUS && source_buf_appendf(&d->out, "%c%c", !a.mode ? 'A' : !b.mode ? 'D' : type ? 'T' : 'M',
+                                                  d->nul ? 0 : '\t'))
+        return false;
+    if (d->format == NAMES || d->format == STATUS)
+        return !source_buf_appendf(&d->out, "%s%c", name, end);
+    if (!attributes(&d->index, name) || d->count == LIMIT)
+        return false;
+    Stat row = {.path = name}, *s = &row;
+    if (d->format == STAT) {
+        s = d->rows + d->count++;
+        s->path = source_arena_strndup(&d->paths, name, strlen(name));
+    }
     bool work = b.data != NULL;
-    bool ok = s->path && load_blob(&d->odb, &a) && load_blob(&d->odb, &b) && content(d, s, a, b);
+    bool ok = s->path && load_blob(&d->odb, &a) && load_blob(&d->odb, &b);
+    if (ok && type && d->format == PATCH)
+        ok = content(d, s, a, (Side){0}) && content(d, s, (Side){0}, b);
+    else if (ok)
+        ok = content(d, s, a, b);
+    if (ok && d->format == NUMSTAT)
+        ok = !(s->binary ? source_buf_append_str(&d->out, "-\t-\t") : source_buf_appendf(&d->out, "%d\t%d\t", s->add, s->del)) &&
+             !source_buf_appendf(&d->out, "%s%c", name, end);
     if (!work && s->binary && a.oid && b.oid && source_oid_eq(a.oid, b.oid))
         s->add = s->del = 0;
     free(a.data);
@@ -534,15 +553,38 @@ static Side indexed(const source_index_entry *e) {
     return (Side){.mode = e->mode, .oid = &e->oid};
 }
 
-static bool work_file(Diff *d, const source_index_entry *e) {
+static const char *literal(const char *spec) {
+    while (spec[0] == '.' && spec[1] == '/' && spec[2]) spec += 2;
+    return !strcmp(spec, "./") ? "." : spec;
+}
+
+static bool selected(const Diff *d, const char *path, bool dir) {
+    if (!d->specs) return true;
+    for (char **s = d->specs; *s; s++) {
+        const char *spec = literal(*s);
+        size_t n = strlen(spec);
+        if (!strcmp(spec, ".") || (!strncmp(path, spec, n) && (!path[n] || path[n] == '/' || spec[n - 1] == '/')) ||
+            (dir && !strncmp(spec, path, strlen(path))))
+            return true;
+    }
+    return false;
+}
+
+static bool certified(const Diff *d, const source_index_entry *e, const struct stat *st) {
+    return source_index_entry_matches_stat(e, st, true, d->filemode) &&
+           source_index_entry_is_certifiable(e, &d->index.index_mtime);
+}
+
+static bool work_file(Diff *d, const source_index_entry *e, Side before) {
     struct stat st;
+    if (d->clean && d->clean[e - d->index.entries])
+        return compare(d, e->path, before, indexed(e));
     if (!source_path_is_safe(e->path, e->path_len))
         return false;
     if (lstat(e->path, &st))
-        return errno == ENOENT && compare(d, e->path, indexed(e), (Side){0});
-    if (source_index_entry_matches_stat(e, &st, true, d->filemode) &&
-        source_index_entry_is_certifiable(e, &d->index.index_mtime))
-        return true;
+        return errno == ENOENT && (!before.mode || compare(d, e->path, before, (Side){0}));
+    if (certified(d, e, &st))
+        return compare(d, e->path, before, indexed(e));
     if (st.st_size < 0 || st.st_size > MAX_BYTES)
         return false;
     size_t n = (size_t)st.st_size;
@@ -558,10 +600,12 @@ static bool work_file(Diff *d, const source_index_entry *e) {
     if (source_buf_reserve(&d->work, n + 1))
         return false;
     uint32_t mode = e->mode;
-    if (S_ISLNK(st.st_mode) && S_ISLNK(mode)) {
+    if (S_ISLNK(st.st_mode)) {
+        mode = 0120000;
         if (readlink(e->path, d->work.data, n + 1) != st.st_size)
             return false;
-    } else if (S_ISREG(st.st_mode) && S_ISREG(mode)) {
+    } else if (S_ISREG(st.st_mode)) {
+        if (!S_ISREG(mode)) mode = 0100644;
         int fd = open(e->path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
         if (fd < 0)
             return false;
@@ -575,7 +619,7 @@ static bool work_file(Diff *d, const source_index_entry *e) {
         return false;
     source_oid oid;
     return !source_hash_git_object(d->odb.hash_alg, "blob", d->work.data, n, false, &oid) &&
-           compare(d, e->path, indexed(e), (Side){&oid, mode, (uint8_t *)d->work.data, n});
+           compare(d, e->path, before, (Side){&oid, mode, (uint8_t *)d->work.data, n});
 }
 
 typedef struct Tree Tree;
@@ -644,9 +688,18 @@ static bool additions(Diff *d, size_t *pos, const char *until) {
         const source_index_entry *e = &d->index.entries[*pos];
         if (until && strcmp(e->path, until) >= 0)
             break;
-        if (!compare(d, e->path, (Side){0}, indexed(e)))
+        if (selected(d, e->path, false) && !(d->head ? work_file(d, e, (Side){0}) : compare(d, e->path, (Side){0}, indexed(e))))
             return false;
         (*pos)++;
+    }
+    return true;
+}
+
+static bool range_diff(Diff *d, size_t start, size_t end) {
+    for (size_t i = start; i < end; i++) {
+        const source_index_entry *e = d->index.entries + i;
+        if (selected(d, e->path, false) && !work_file(d, e, indexed(e)))
+            return false;
     }
     return true;
 }
@@ -656,7 +709,7 @@ static bool walk(Diff *d, const source_oid *id, Tree *cache, char *path, size_t 
         if (cache->count > d->index.count - *pos)
             return false;
         *pos += cache->count;
-        return true;
+        return !d->head || range_diff(d, *pos - cache->count, *pos);
     }
     uint8_t *data;
     size_t size;
@@ -693,32 +746,42 @@ static bool walk(Diff *d, const source_oid *id, Tree *cache, char *path, size_t 
             break;
         }
         if (dir) {
+            if (!selected(d, path, true)) {
+                path[len - 1] = '0';
+                *pos = source_index_lower_bound(&d->index, path, len);
+                continue;
+            }
             Tree *child = cache ? cache->child : NULL;
             while (child && strcmp(name, child->name))
                 child = child->next;
             ok = walk(d, &oid, child, path, len, pos, depth + 1);
         } else {
-            Side after = {0};
+            const source_index_entry *e = NULL;
             if (*pos < d->index.count && !strcmp(path, d->index.entries[*pos].path))
-                after = indexed(&d->index.entries[(*pos)++]);
-            ok = compare(d, path, (Side){.oid = &oid, .mode = (uint32_t)mode}, after);
+                e = &d->index.entries[(*pos)++];
+            if (selected(d, path, false)) {
+                Side before = {.oid = &oid, .mode = (uint32_t)mode};
+                ok = d->head && e ? work_file(d, e, before) : compare(d, path, before, e ? indexed(e) : (Side){0});
+            }
         }
     }
     free(data);
     return ok;
 }
 
-static bool staged(Diff *d, const source_repo *repo) {
+static bool worktree(Diff *d, source_query *query);
+
+static bool staged(Diff *d, const source_repo *repo, source_query *query) {
     source_oid head, tree;
     char path[SOURCE_PATH_MAX];
     size_t pos = 0;
     int rc = source_refs_read_head(repo->git_dir, repo->common_dir, d->odb.hash_alg, &head, path, sizeof(path));
     if (rc == SOURCE_ERR_NOTFOUND && !strncmp(path, "refs/heads/", 11))
-        return additions(d, &pos, NULL);
+        return !d->head && additions(d, &pos, NULL);
     if (rc || source_refs_commit_tree(&d->odb, &head, &tree, NULL, NULL))
         return false;
     if (d->index.has_root_tree && source_oid_eq(&tree, &d->index.root_tree_oid))
-        return true;
+        return !d->head || worktree(d, query);
     return walk(d, &tree, cached_root(d), path, 0, &pos, 0) && additions(d, &pos, NULL);
 }
 
@@ -782,11 +845,12 @@ static bool config_file(const char *path, source_hash_alg *alg, bool *filemode) 
 
 static bool settings(Diff *d, const source_repo *repo, source_hash_alg *alg) {
     char path[SOURCE_PATH_MAX];
-    const char *home = getenv("HOME"), *nosys = getenv("GIT_CONFIG_NOSYSTEM");
+    const char *home = getenv("HOME"), *nosys = getenv("GIT_CONFIG_NOSYSTEM"), *global = getenv("GIT_CONFIG_GLOBAL");
     d->filemode = true;
     return ((nosys && source_parse_git_bool(nosys, false) == 1) || config_file("/etc/gitconfig", alg, &d->filemode)) &&
-           (!source_xdg_git_path("config", path, sizeof(path)) || config_file(path, alg, &d->filemode)) &&
-           (!home || (!source_path_join(path, sizeof(path), home, ".gitconfig") && config_file(path, alg, &d->filemode))) &&
+           (global ? config_file(global, alg, &d->filemode) :
+            ((!source_xdg_git_path("config", path, sizeof(path)) || config_file(path, alg, &d->filemode)) &&
+             (!home || (!source_path_join(path, sizeof(path), home, ".gitconfig") && config_file(path, alg, &d->filemode))))) &&
            !source_path_join(path, sizeof(path), repo->common_dir, "config") && config_file(path, alg, &d->filemode) &&
            absent("/etc/gitattributes") && (!source_xdg_git_path("attributes", path, sizeof(path)) || absent(path)) &&
            !source_path_join(path, sizeof(path), repo->common_dir, "info/attributes") && absent(path);
@@ -798,16 +862,60 @@ static int by_index(const void *a, const void *b) {
     return (i > j) - (i < j);
 }
 
-static bool worktree(Diff *d, source_query *query) {
-    if (d->index.count <= DIRECT) {
-        for (size_t i = 0; i < d->index.count; i++)
-            if (!work_file(d, d->index.entries + i))
-                return false;
-        return true;
+typedef struct {
+    Diff *diff;
+    size_t start, end;
+} Scan;
+
+static void *preload(void *arg) {
+    const Scan *scan = arg;
+    Diff *d = scan->diff;
+    for (size_t i = scan->start; i < scan->end; i++) {
+        const source_index_entry *e = d->index.entries + i;
+        struct stat st;
+        d->clean[i] = source_path_is_safe(e->path, e->path_len) && !lstat(e->path, &st) &&
+                      certified(d, e, &st);
     }
+    return NULL;
+}
+
+static bool scan_index(Diff *d) {
+    enum { JOBS = 10 };
+    pthread_t workers[JOBS];
+    Scan scans[JOBS];
+    size_t count = d->index.count, started = 0;
+    d->clean = calloc(count, sizeof(bool));
+    if (!d->clean) return false;
+    size_t jobs = count / 1024 < JOBS ? count / 1024 : JOBS;
+    for (size_t i = 0; i < jobs; i++) {
+        scans[i] = (Scan){d, i * count / jobs, (i + 1) * count / jobs};
+        if (i + 1 < jobs && !pthread_create(&workers[started], NULL, preload, scans + i))
+            started++;
+        else
+            preload(scans + i);
+    }
+    while (started)
+        pthread_join(workers[--started], NULL);
+    return true;
+}
+
+static bool worktree(Diff *d, source_query *query) {
+    if (d->specs && !d->specs[1] && strcmp(literal(*d->specs), ".")) {
+        const char *path = literal(*d->specs);
+        size_t n = strlen(path), start = source_index_lower_bound(&d->index, path, n);
+        size_t end = start;
+        while (end < d->index.count && !strncmp(d->index.entries[end].path, path, n)) end++;
+        return range_diff(d, start, end);
+    }
+    if (d->index.count <= DIRECT || d->specs || d->clean)
+        return range_diff(d, 0, d->index.count);
     source_buf names = {0};
     bool ok = query(d->format == PATCH ? 'u' : 'l', &names);
-    if (ok && names.len && names.data[names.len - 1] == '\n' && d->format == PATCH) {
+    if (!ok) {
+        source_buf_free(&names);
+        return range_diff(d, 0, d->index.count);
+    }
+    if (names.len && names.data[names.len - 1] == '\n' && d->format == PATCH) {
         d->out = names;
         return true;
     }
@@ -824,55 +932,86 @@ static bool worktree(Diff *d, source_query *query) {
     source_buf_free(&names);
     qsort(positions, count, sizeof(*positions), by_index);
     for (size_t i = 0; ok && i < count; i++)
-        ok = work_file(d, d->index.entries + positions[i]);
+        ok = range_diff(d, positions[i], positions[i] + 1);
     return ok;
 }
 
 int source_diff_main(char **args, source_query *query) {
     Diff d = {.paths.default_block_size = 32768};
-    bool cached = false;
+    bool cached = false, explicit_paths = false;
     for (int i = 1; args[i]; i++) {
-        int opt = source_word_index(args[i], "--cached\0--staged\0--stat\0--name-only\0");
-        if (opt < 0 || (opt < 2 ? cached : d.format != PATCH))
-            return -1;
-        if (opt < 2)
-            cached = true;
-        else
-            d.format = opt - 1;
+        int opt = source_word_index(args[i], "--cached\0--staged\0--stat\0--name-only\0--numstat\0--name-status\0");
+        if (opt >= 0 && opt < 2) cached = true;
+        else if (opt >= 2 && d.format == PATCH) d.format = opt - 1;
+        else if (!strcmp(args[i], "--no-renames")) d.no_renames = true;
+        else if (!strcmp(args[i], "-z")) d.nul = true;
+        else if (!strcmp(args[i], "HEAD") && !d.head) d.head = true;
+        else {
+            explicit_paths = !strcmp(args[i], "--");
+            if (explicit_paths) i++;
+            if (args[i]) d.specs = args + i;
+            break;
+        }
     }
+    bool explicit_head = d.head;
+    if (cached) d.head = false;
+    if (d.format == PATCH || d.format == STAT) d.nul = false;
     source_repo repo;
     source_hash_alg alg = SOURCE_HASH_SHA1;
     char index[SOURCE_PATH_MAX];
     if (isatty(STDOUT_FILENO) || source_repo_env() || !source_safe_config_keys(false) ||
         source_env_any("GIT_EXTERNAL_DIFF\0GIT_DIFF_OPTS\0GIT_PAGER_IN_USE\0GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0"
-                       "GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0GIT_CONFIG_GLOBAL\0"
+                       "GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0GIT_ICASE_PATHSPECS\0"
                        "GIT_CONFIG_SYSTEM\0GIT_CONFIG_PARAMETERS\0GIT_GLOB_PATHSPECS\0") || access(".git", F_OK) ||
         source_repo_discover(NULL, &repo) || repo.is_bare ||
         source_path_join(index, sizeof(index), repo.git_dir, "index"))
         return -1;
     if (!settings(&d, &repo, &alg))
         return -1;
+    for (char **s = d.specs; s && *s; s++) {
+        const char *path = literal(*s);
+        size_t len = strlen(path);
+        if (!len || strpbrk(path, "*?[:!\\") || (!explicit_paths && (**s == '-' || absent(path))) ||
+            (strcmp(path, ".") && !source_path_is_safe(path, len - (path[len - 1] == '/'))))
+            return -1;
+        if (!explicit_paths && path == *s && strcmp(path, ".")) {
+            char ref[SOURCE_PATH_MAX];
+            source_oid oid;
+            if (strpbrk(path, "@~^") || strstr(path, "..") || (len >= 4 && strspn(path, "0123456789abcdefABCDEF") == len))
+                return -1;
+            for (const char *p = "refs/heads/\0refs/tags/\0refs/remotes/\0refs/\0"; *p; p += strlen(p) + 1)
+                if (source_path_join(ref, sizeof(ref), p, path) || !source_refs_resolve_ref(repo.git_dir, repo.common_dir, alg, ref, &oid))
+                    return -1;
+        }
+    }
     if (source_index_read(index, alg, &d.index)) {
         char ref[SOURCE_PATH_MAX];
         source_oid head;
-        if (absent(index) && source_refs_read_head(repo.git_dir, repo.common_dir, alg, &head, ref, sizeof(ref)) ==
+        if (!explicit_head && absent(index) && source_refs_read_head(repo.git_dir, repo.common_dir, alg, &head, ref, sizeof(ref)) ==
             SOURCE_ERR_NOTFOUND && !strncmp(ref, "refs/heads/", 11))
             return 0;
         return -1;
     }
     bool ok = !d.index.has_unmerged && !d.index.has_split_or_sparse;
+    if (cached && explicit_head) {
+        source_oid head;
+        ok = ok && !source_refs_read_head(repo.git_dir, repo.common_dir, alg, &head, NULL, 0);
+    }
     for (size_t i = 0; ok && i < d.index.count; i++) {
         const source_index_entry *e = d.index.entries + i;
         ok = !e->ext_flags && !(e->flags & SOURCE_CE_VALID) &&
              (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000);
     }
+    if (ok && !cached && !d.specs && d.index.count > DIRECT && (d.head || d.format == NUMSTAT || d.format == STATUS))
+        ok = scan_index(&d);
     if (ok && !source_odb_prepare(&d.odb, repo.common_dir, alg)) {
-        ok = !source_odb_index(&d.odb) && !d.odb.alt_count && (cached ? staged(&d, &repo) : worktree(&d, query)) &&
+        ok = !source_odb_index(&d.odb) && !d.odb.alt_count && (cached || d.head ? staged(&d, &repo, query) : worktree(&d, query)) &&
              (d.format != STAT || table(&d));
         source_odb_close(&d.odb);
     } else
         ok = false;
     int result = !ok ? -1 : d.out.len && source_write_all(STDOUT_FILENO, d.out.data, d.out.len) ? 1 : 0;
+    free(d.clean);
     source_buf_free(&d.work);
     source_buf_free(&d.out);
     source_arena_free(&d.paths);
