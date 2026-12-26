@@ -78,14 +78,14 @@ static const uint32_t k_sha1[4] = {
     0x5a827999u, 0x6ed9eba1u, 0x8f1bbcdcu, 0xca62c1d6u
 };
 
-static __attribute__((noinline)) uint32_t sha1_fk(int i, uint32_t b, uint32_t c, uint32_t d) {
-    int r = i / 20;
+static inline __attribute__((always_inline)) uint32_t sha1_fk(int i, uint32_t b, uint32_t c, uint32_t d) {
+    unsigned r = (unsigned)i / 20;
     uint32_t f = r == 0 ? (d ^ (b & (c ^ d)))
         : (r == 2 ? ((b & c) | (d & (b | c))) : (b ^ c ^ d));
     return f + k_sha1[r];
 }
 
-static __attribute__((noinline)) void sha1_fwd_rounds(
+static void sha1_fwd_rounds(
     uint32_t st[5],
     const uint32_t w[80],
     const uint32_t dm[80],
@@ -173,33 +173,32 @@ static bool sha1_check_dv_pair(
     return true;
 }
 
-static uint32_t sha1_dm_i_0[90];
-static uint32_t sha1_dm_i_2[84];
-static uint32_t sha1_dm_ii_0[93];
-static uint32_t sha1_dm_ii_2[85];
-
-static void sha1_build_dm(uint32_t *dm, int count, int k, uint32_t bit, bool type_ii) {
-    uint32_t dw[sizeof(sha1_dm_ii_0) / sizeof(uint32_t) + 5] = {0};
-    dw[k + 20] = bit;
-    if (type_ii) {
-        dw[k + 6] = dw[k + 8] = rotr32(bit, 1);
-    }
-    for (int i = k + 21; i < count + 5; i++) {
-        dw[i] = rotl32(dw[i - 3] ^ dw[i - 8] ^ dw[i - 14] ^ dw[i - 16], 1);
-    }
-    for (int i = k + 4; i >= 0; i--) {
-        dw[i] = rotr32(dw[i + 16], 1) ^ dw[i + 13] ^ dw[i + 8] ^ dw[i + 2];
-    }
-    for (int i = 0; i < count; i++) {
-        dm[i] = dw[i + 5] ^ rotl32(dw[i + 4], 5) ^ dw[i + 3] ^ rotr32(dw[i + 2] ^ dw[i + 1] ^ dw[i], 2);
-    }
-}
+enum { SHA1_DC_MAX_WORDS = 93, SHA1_DC_WORDS = 352 };
+static const uint8_t sha1_last_k[] = {52, 50, 58, 51};
+static const uint16_t sha1_offsets[] = {0, 90, 174, 267, SHA1_DC_WORDS};
+static uint32_t sha1_dm[SHA1_DC_WORDS];
 
 static void sha1_init_schedules(void) {
-    sha1_build_dm(sha1_dm_i_0, sizeof(sha1_dm_i_0) / sizeof(uint32_t), 52, 1, false);
-    sha1_build_dm(sha1_dm_i_2, sizeof(sha1_dm_i_2) / sizeof(uint32_t), 50, 4, false);
-    sha1_build_dm(sha1_dm_ii_0, sizeof(sha1_dm_ii_0) / sizeof(uint32_t), 58, 1, true);
-    sha1_build_dm(sha1_dm_ii_2, sizeof(sha1_dm_ii_2) / sizeof(uint32_t), 51, 4, true);
+    for (int group = 0; group < 4; group++) {
+        uint32_t *dm = sha1_dm + sha1_offsets[group];
+        int count = sha1_offsets[group + 1] - sha1_offsets[group];
+        int k = sha1_last_k[group];
+        uint32_t bit = group & 1 ? 4u : 1u;
+        uint32_t dw[SHA1_DC_MAX_WORDS + 5] = {0};
+        dw[k + 20] = bit;
+        if (group >= 2) {
+            dw[k + 6] = dw[k + 8] = rotr32(bit, 1);
+        }
+        for (int i = k + 21; i < count + 5; i++) {
+            dw[i] = rotl32(dw[i - 3] ^ dw[i - 8] ^ dw[i - 14] ^ dw[i - 16], 1);
+        }
+        for (int i = k + 4; i >= 0; i--) {
+            dw[i] = rotr32(dw[i + 16], 1) ^ dw[i + 13] ^ dw[i + 8] ^ dw[i + 2];
+        }
+        for (int i = 0; i < count; i++) {
+            dm[i] = dw[i + 5] ^ rotl32(dw[i + 4], 5) ^ dw[i + 3] ^ rotr32(dw[i + 2] ^ dw[i + 1] ^ dw[i], 2);
+        }
+    }
 }
 
 static void sha1_ensure_schedules(void) {
@@ -229,44 +228,59 @@ enum {
 uint64_t source_sha1_dc_mask(const uint32_t w[80]);
 const uint32_t *source_sha1_dc_schedule(int candidate, int *step);
 
-uint64_t source_sha1_dc_mask(const uint32_t w[80]) {
-    uint32_t x[25];
-    for (int t = 57; t < 77; t++) {
-        x[t - 57] = w[t] ^ (w[t + 1] >> 5);
+static bool sha1_dc_ubc_pass(const uint32_t w[80], int candidate) {
+    typedef struct {
+        int8_t left, right, shift;
+    } bit_equality;
+    static const bit_equality equal[4][4] = {
+        {{3, 0, 25}, {1, -2, 25}, {-1, -4, 25}, {-3, -6, 25}},
+        {{0, -2, 0}, {0, -4, 0}, {0, -6, 0}, {0, 1, 5}},
+        {{0, -1, 0}, {0, -2, 0}, {0, -4, 25}},
+        {{2, 4, 0}, {4, 5, 5}, {-4, -3, 5}}
+    };
+    int group = candidate / SHA1_DC_K_COUNT;
+    int k = SHA1_DC_K_BASE + candidate % SHA1_DC_K_COUNT;
+    if (k < 43 || k > 56) {
+        return true;
     }
-    for (int t = 77; t <= 81; t++) {
-        x[t - 57] = UINT32_MAX;
+    const uint32_t *p = w + k;
+    uint32_t diff = 0;
+    for (int i = 0; i < 4; i++) {
+        bit_equality test = equal[group][i];
+        diff |= p[test.left] ^ (p[test.right] << test.shift);
     }
+    return !(diff & (1u << (group & 1 ? 6 : 29)));
+}
 
-    uint64_t mask = 0;
-    for (int i = SHA1_DC_K_COUNT - 1; i >= 0; i--) {
-        uint32_t common = x[i] & (x[i + 3] >> 1) & (x[i + 6] >> 2) & (x[i + 8] >> 1);
-        uint32_t type_ii = common & x[i + 4] & (x[i + 7] >> 1);
-        mask = (mask << 1)
-            | ((uint64_t)(common & 1u) << SHA1_DC_I_0)
-            | ((uint64_t)(common & 4u) << (SHA1_DC_I_2 - 2))
-            | ((uint64_t)(type_ii & 1u) << SHA1_DC_II_0)
-            | ((uint64_t)(type_ii & 4u) << (SHA1_DC_II_2 - 2));
+uint64_t source_sha1_dc_mask(const uint32_t w[80]) {
+    uint64_t x0 = 0, x1 = 0, x2 = 0;
+    const uint64_t lanes = UINT64_C(0x100000001);
+    for (int t = 76; t >= 57; t--) {
+        uint32_t equal = ~(w[t] ^ (w[t + 1] >> 5));
+        uint64_t pair = equal | ((uint64_t)equal << 30);
+        x0 = (x0 << 1) | (pair & lanes);
+        x1 = (x1 << 1) | (pair & (lanes << 1));
+        x2 = (x2 << 1) | (pair & (lanes << 2));
     }
-    return mask & ((UINT64_C(0x7ff) << SHA1_DC_I_0)
-                 | (UINT64_C(0x1f0) << SHA1_DC_I_2)
-                 | (UINT64_C(0x1fff8) << SHA1_DC_II_0)
-                 | (UINT64_C(0x390) << SHA1_DC_II_2));
+    uint64_t common = x0 | (x1 >> 4) | (x2 >> 8) | (x1 >> 9);
+    uint64_t type_ii = common | (x0 >> 4) | (x1 >> 8);
+    uint64_t mask = ((~common & 0x7ffu) << SHA1_DC_I_0)
+        | (((~common >> 32) & 0x1f0u) << SHA1_DC_I_2)
+        | ((~type_ii & 0x1fff8u) << SHA1_DC_II_0)
+        | (((~type_ii >> 32) & 0x390u) << SHA1_DC_II_2);
+    for (uint64_t bits = mask; bits; bits &= bits - 1) {
+        if (!sha1_dc_ubc_pass(w, __builtin_ctzll(bits))) {
+            mask ^= bits & -bits;
+        }
+    }
+    return mask;
 }
 
 static const uint32_t *sha1_dc_schedule(int candidate, int *step) {
     int k = SHA1_DC_K_BASE + candidate % SHA1_DC_K_COUNT;
     *step = k + (candidate < SHA1_DC_II_0 ? 10 : 12);
-    if (candidate < SHA1_DC_I_2) {
-        return sha1_dm_i_0 + (52 - k);
-    }
-    if (candidate < SHA1_DC_II_0) {
-        return sha1_dm_i_2 + (50 - k);
-    }
-    if (candidate < SHA1_DC_II_2) {
-        return sha1_dm_ii_0 + (58 - k);
-    }
-    return sha1_dm_ii_2 + (51 - k);
+    int group = candidate / SHA1_DC_K_COUNT;
+    return sha1_dm + sha1_offsets[group] + (sha1_last_k[group] - k);
 }
 
 const uint32_t *source_sha1_dc_schedule(int candidate, int *step) {
@@ -307,7 +321,7 @@ bool source_sha1_dc_scalar(uint32_t state[5], const uint8_t block[64]) {
 }
 
 #if SOURCE_HAS_ARM_CRYPTO
-static SOURCE_SHA_TARGET inline __attribute__((always_inline)) void sha1_rounds_arm(
+static SOURCE_SHA_TARGET __attribute__((noinline)) void sha1_rounds_arm(
     uint32_t state[5], const uint8_t block[64], sha1_dc_trace *trace
 ) {
     uint32x4_t abcd = vld1q_u32(state);
@@ -583,6 +597,9 @@ static SOURCE_SHA_TARGET void sha256_compress_arm(uint32_t state[8], const uint8
     uint32x4_t m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 32)));
     uint32x4_t m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block + 48)));
 
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
     for (int i = 0; i < 64; i += 4) {
         uint32x4_t t = vaddq_u32(m0, vld1q_u32(sha256_k + i));
         uint32x4_t tmp = s0;
@@ -704,16 +721,12 @@ void source_hash_update(source_hash_ctx *ctx, const void *data, size_t len) {
 
 int source_hash_final(source_hash_ctx *ctx, source_oid *out) {
     uint64_t total_bits = ctx->total_len * 8u;
-    ctx->buf[ctx->buf_len++] = 0x80u;
-    if (ctx->buf_len > 56) {
-        if (ctx->buf_len < 64) {
-            memset(ctx->buf + ctx->buf_len, 0, 64 - ctx->buf_len);
-        }
+    size_t used = ctx->buf_len;
+    ctx->buf[used++] = 0x80u;
+    memset(ctx->buf + used, 0, 64 - used);
+    if (used > 56) {
         hash_blocks(ctx, ctx->buf, 1);
-        ctx->buf_len = 0;
-    }
-    if (ctx->buf_len < 56) {
-        memset(ctx->buf + ctx->buf_len, 0, 56 - ctx->buf_len);
+        memset(ctx->buf, 0, 56);
     }
     source_put_be64(ctx->buf + 56, total_bits);
     hash_blocks(ctx, ctx->buf, 1);
