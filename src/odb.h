@@ -61,7 +61,6 @@ typedef struct {
     pthread_mutex_t cache_mu;
     size_t cache_bytes;
     size_t cache_count;
-    source_delta_cache_entry *oldest, *newest;
     source_delta_cache_entry *cache[SOURCE_DELTA_CACHE_SLOTS];
     char objects_dir[SOURCE_PATH_MAX];
 } source_odb;

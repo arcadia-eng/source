@@ -22,22 +22,15 @@
 _Static_assert(offsetof(source_index_entry, file_size) == 9u * sizeof(uint32_t), "index entry layout");
 
 static void copy_be32_10(void *dst, const void *src) {
-    uint8_t *d = dst;
-    const uint8_t *s = src;
-    for (size_t k = 0; k < 40; k += 4) {
-        uint32_t v = source_get_be32(s + k);
-        memcpy(d + k, &v, 4);
+    for (size_t i = 0; i < 40; i += 8) {
+        uint64_t pair;
+        memcpy(&pair, (const uint8_t *)src + i, 8);
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        pair = __builtin_bswap64(pair);
+        pair = (pair >> 32) | (pair << 32);
+#endif
+        memcpy((uint8_t *)dst + i, &pair, 8);
     }
-}
-
-static uint8_t *encode_varint(uint64_t value, uint8_t buf[16], size_t *len_out) {
-    size_t pos = 15;
-    buf[pos] = (uint8_t)(value & 0x7fu);
-    while ((value >>= 7) != 0) {
-        buf[--pos] = (uint8_t)(0x80u | (--value & 0x7fu));
-    }
-    *len_out = 16 - pos;
-    return buf + pos;
 }
 
 static void parse_tree_ext_root(const uint8_t *data, size_t len, size_t rawsz, source_index *idx) {
@@ -104,28 +97,27 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
             goto fail;
         }
     }
+    size_t fixed = 42 + rawsz;
     size_t pos = 12;
 
     for (uint32_t i = 0; i < cnt; i++) {
         size_t entry_start = pos;
-        size_t fixed = 40 + rawsz + 2;
-        if (pos + fixed > end_data) {
+        if (fixed > end_data - pos) {
             goto fail;
         }
         source_index_entry *e = &idx->entries[i];
         e->offset = pos;
-        copy_be32_10(&e->ctime_sec, buf + pos);
-        pos += 40;
+        copy_be32_10(e, buf + pos);
+        pos += fixed;
         e->oid.len = (uint8_t)rawsz;
-        memcpy(e->oid.bytes, buf + pos, rawsz);
-        pos += rawsz;
-        e->flags = source_get_be16(buf + pos);
-        pos += 2;
+        if (rawsz == SOURCE_OID_SHA1_RAWSZ) memcpy(e->oid.bytes, buf + entry_start + 40, SOURCE_OID_SHA1_RAWSZ);
+        else memcpy(e->oid.bytes, buf + entry_start + 40, SOURCE_OID_SHA256_RAWSZ);
+        e->flags = source_get_be16(buf + pos - 2);
         if ((e->flags & SOURCE_CE_STAGEMASK) != 0) {
             idx->has_unmerged = true;
         }
         if ((e->flags & SOURCE_CE_EXTENDED) != 0) {
-            if (ver < 3 || pos + 2 > end_data) {
+            if (ver < 3 || end_data - pos < 2) {
                 goto fail;
             }
             e->ext_flags = source_get_be16(buf + pos);
@@ -149,7 +141,7 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
             goto fail;
         }
         e->path_len = (uint32_t)(prefix + len);
-        pos += len + 1;
+        pos = (size_t)((const uint8_t *)nul - buf) + 1;
         if (ver == 4) {
             char *stored = source_arena_alloc(&idx->arena, e->path_len + 1u, 1);
             if (!stored) {
@@ -162,7 +154,7 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
             prev_len = e->path_len;
         } else {
             e->path = suffix;
-            pos += (8 - ((pos - entry_start) & 7u)) & 7u;
+            pos += (entry_start - pos) & 7u;
             if (pos > end_data) {
                 goto fail;
             }
@@ -295,19 +287,11 @@ struct ct_node {
     source_oid tree_oid;
     ct_node *children;
     size_t child_count;
-    size_t child_cap;
 };
 
 static int ct_child_name_cmp(const void *va, const void *vb) {
     const ct_node *a = va, *b = vb;
     return source_plan_sort_cmp_paths(a->name, a->name_len, b->name, b->name_len);
-}
-
-static void ct_free_arrays(ct_node *node) {
-    for (size_t i = 0; i < node->child_count; i++) {
-        ct_free_arrays(&node->children[i]);
-    }
-    free(node->children);
 }
 
 static int ct_build_range(
@@ -318,7 +302,7 @@ static int ct_build_range(
         return SOURCE_ERR_UNSUPPORTED;
     }
     source_buf raw = {0};
-    size_t i = start;
+    size_t i = start, child_cap = 0;
     int rc = SOURCE_OK;
     while (i < count) {
         const source_index_entry *e = &entries[i];
@@ -341,7 +325,7 @@ static int ct_build_range(
                 rc = SOURCE_ERR_UNSUPPORTED;
                 break;
             }
-            if (!source_vec_grow((void **)&node->children, &node->child_cap, node->child_count + 1, sizeof(ct_node), 4)) {
+            if (!source_vec_grow((void **)&node->children, &child_cap, node->child_count + 1, sizeof(ct_node), 4)) {
                 rc = SOURCE_ERR_NOMEM;
                 break;
             }
@@ -374,27 +358,16 @@ static int ct_build_range(
     return rc;
 }
 
-static int ct_serialize(const ct_node *node, source_buf *out) {
-    if (source_buf_appendf(out, "%.*s%c%zu %zu\n", (int)node->name_len, node->name != NULL ? node->name : "", '\0', node->entry_count, node->child_count) != SOURCE_OK ||
-        source_buf_append(out, node->tree_oid.bytes, node->tree_oid.len) != SOURCE_OK) {
-        return SOURCE_ERR_NOMEM;
+static int ct_finish(ct_node *node, source_buf *out, int rc) {
+    if (!rc && (source_buf_appendf(out, "%.*s%c%zu %zu\n", (int)node->name_len, node->name, '\0',
+                                  node->entry_count, node->child_count) ||
+                source_buf_append(out, node->tree_oid.bytes, node->tree_oid.len))) {
+        rc = SOURCE_ERR_NOMEM;
     }
     for (size_t i = 0; i < node->child_count; i++) {
-        int rc = ct_serialize(&node->children[i], out);
-        if (rc != SOURCE_OK) {
-            return rc;
-        }
+        rc = ct_finish(&node->children[i], out, rc);
     }
-    return SOURCE_OK;
-}
-
-static int build_cache_tree_ext(const source_index_entry *entries, size_t count, source_hash_alg alg, source_buf *ext_out) {
-    ct_node root = {0};
-    int rc = ct_build_range(&root, entries, count, 0, 0, 0, alg);
-    if (rc == SOURCE_OK) {
-        rc = ct_serialize(&root, ext_out);
-    }
-    ct_free_arrays(&root);
+    free(node->children);
     return rc;
 }
 
@@ -431,7 +404,7 @@ int source_index_write(
             goto done;
         }
         uint8_t *fixed = (uint8_t *)out.data + out.len;
-        copy_be32_10(fixed, &e->ctime_sec);
+        copy_be32_10(fixed, e);
         memcpy(fixed + 40, e->oid.bytes, rawsz);
         uint16_t flags = (uint16_t)(e->path_len < SOURCE_CE_NAMEMASK ? e->path_len : SOURCE_CE_NAMEMASK);
         flags = (uint16_t)(flags | (e->flags & (SOURCE_CE_STAGEMASK | SOURCE_CE_VALID)));
@@ -446,21 +419,22 @@ int source_index_write(
         size_t common = 0;
         if (version >= 4) {
             size_t max_c = prev_len < e->path_len ? prev_len : e->path_len;
-            while (common < max_c && prev_path[common] == e->path[common]) {
-                common++;
-            }
-            uint8_t vbuf[16];
-            size_t vlen = 0;
-            uint8_t *vp = encode_varint((uint64_t)(prev_len - common), vbuf, &vlen);
-            memcpy(fixed + flen, vp, vlen);
-            flen += vlen;
+            while (max_c - common >= 8 && !memcmp(prev_path + common, e->path + common, 8)) common += 8;
+            while (common < max_c && prev_path[common] == e->path[common]) common++;
+            uint32_t strip = (uint32_t)(prev_len - common);
+            uint64_t digits = strip & 127u;
+            while ((strip >>= 7) != 0) digits = (digits << 8) | 128u | (--strip & 127u);
+            do {
+                fixed[flen++] = (uint8_t)digits;
+                digits >>= 8;
+            } while (fixed[flen - 1] & 128u);
             prev_path = e->path;
             prev_len = e->path_len;
         }
         size_t pad = version < 4 ? (8 - ((flen + e->path_len) & 7u)) : 1u;
         size_t tail = e->path_len - common;
         memcpy(fixed + flen, e->path + common, tail);
-        memset(fixed + flen + tail, 0, pad);
+        memset(fixed + flen + tail, 0, 8);
         out.len += flen + tail + pad;
     }
     source_put_be32((uint8_t *)out.data, 0x44495243u);
@@ -470,7 +444,9 @@ int source_index_write(
         size_t start = out.len;
         int tree_rc = source_buf_append(&out, "TREE\0\0\0\0", 8);
         if (tree_rc == SOURCE_OK) {
-            tree_rc = build_cache_tree_ext(entries, count, alg, &out);
+            ct_node root = {.name = ""};
+            tree_rc = ct_build_range(&root, entries, count, 0, 0, 0, alg);
+            tree_rc = ct_finish(&root, &out, tree_rc);
         }
         if (tree_rc == SOURCE_OK && out.len - start - 8 <= UINT32_MAX) {
             source_put_be32((uint8_t *)out.data + start + 4, (uint32_t)(out.len - start - 8));

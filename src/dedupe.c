@@ -75,9 +75,8 @@ typedef struct {
     ino_t ino;
     uint64_t size;
     uint64_t alloc_bytes;
-    const source_oid *oid;
-    uint32_t wt_idx;
-    uint32_t entry_idx;
+    dedupe_wt *wt;
+    const source_index_entry *entry;
     struct timespec mtime;
     struct timespec ctime;
 #if defined(__linux__)
@@ -309,46 +308,38 @@ static SOURCE_DEDUPE_NOINLINE int open_rel_nofollow(
 ) {
     int dir_fd = root_fd;
     const char *p = rel;
-    int saved = EINVAL;
     const char *slash;
+    int saved;
     while ((slash = strchr(p, '/')) != NULL) {
         size_t slen = (size_t)(slash - p);
-        if (slen == 0 || slen > NAME_MAX) {
-            goto fail;
-        }
+        if (!slen || slen > NAME_MAX) goto invalid;
         char seg[NAME_MAX + 1];
         memcpy(seg, p, slen);
         seg[slen] = '\0';
         int next_fd = openat(dir_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        saved = errno;
+        if (next_fd < 0) goto fail;
         close_fd_pair(-1, dir_fd, root_fd);
         dir_fd = next_fd;
-        if (dir_fd < 0) {
-            goto fail;
-        }
         p = slash + 1;
     }
-    if (p[0] == '\0') {
-        saved = EINVAL;
-        goto fail;
-    }
+    if (!*p) goto invalid;
     if (leaf_out != NULL) {
         *leaf_out = p;
     }
     int res = leaf_flags < 0
         ? fstatat(dir_fd, p, lstat_out, AT_SYMLINK_NOFOLLOW)
         : openat(dir_fd, p, leaf_flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (res < 0) {
-        saved = errno;
-        goto fail;
-    }
+    if (res < 0) goto fail;
     if (parent_fd_out != NULL) {
         *parent_fd_out = dir_fd;
     } else {
         close_fd_pair(-1, dir_fd, root_fd);
     }
     return res;
+invalid:
+    errno = EINVAL;
 fail:
+    saved = errno;
     close_fd_pair(-1, dir_fd, root_fd);
     errno = saved;
     return -1;
@@ -358,20 +349,23 @@ static SOURCE_DEDUPE_COLD int cmp_u64(uint64_t a, uint64_t b) {
     return (a > b) - (a < b);
 }
 
+static SOURCE_DEDUPE_NOINLINE int cmp_group(const dedupe_file *a, const dedupe_file *b) {
+    int c = cmp_u64((uint64_t)a->dev, (uint64_t)b->dev);
+    if (!c) c = cmp_u64(a->size, b->size);
+    return c ? c : source_oid_cmp(&a->entry->oid, &b->entry->oid);
+}
+
 static SOURCE_DEDUPE_COLD int cmp_dedupe_file(const void *a, const void *b) {
-    const dedupe_file *fa = (const dedupe_file *)a;
-    const dedupe_file *fb = (const dedupe_file *)b;
-    int c;
-    if ((c = cmp_u64((uint64_t)fa->dev, (uint64_t)fb->dev)) != 0 ||
-        (c = cmp_u64(fa->size, fb->size)) != 0 ||
-        (c = source_oid_cmp(fa->oid, fb->oid)) != 0 ||
+    const dedupe_file *fa = a, *fb = b;
+    int c = cmp_group(fa, fb);
+    if (c ||
 #if defined(__linux__)
         (c = (int)fb->read_only - (int)fa->read_only) != 0 ||
 #endif
-        (c = cmp_u64(((uint64_t)fa->wt_idx << 32) | fa->entry_idx, ((uint64_t)fb->wt_idx << 32) | fb->entry_idx)) != 0) {
+        (c = (fa->wt > fb->wt) - (fa->wt < fb->wt)) != 0) {
         return c;
     }
-    return 0;
+    return (fa->entry > fb->entry) - (fa->entry < fb->entry);
 }
 
 static SOURCE_DEDUPE_COLD int cmp_span_ev(const void *a, const void *b) {
@@ -834,7 +828,6 @@ static SOURCE_DEDUPE_NOINLINE bool stat_matches_candidate(const struct stat *st,
 }
 
 static SOURCE_DEDUPE_NOINLINE int open_verified_file(
-    const dedupe_wt *wt,
     const dedupe_file *f,
     int open_flags,
     int *dirfd_out,
@@ -842,7 +835,8 @@ static SOURCE_DEDUPE_NOINLINE int open_verified_file(
     struct stat *st_out
 ) {
     int dirfd = -1;
-    int fd = open_rel_nofollow(wt->root_fd, wt->index.entries[f->entry_idx].path, open_flags,
+    const dedupe_wt *wt = f->wt;
+    int fd = open_rel_nofollow(wt->root_fd, f->entry->path, open_flags,
                                dirfd_out != NULL ? &dirfd : NULL, leaf_out, NULL);
     if (fd < 0) {
         return is_dirty_open_err(errno) ? -2 : -1;
@@ -1007,8 +1001,7 @@ static SOURCE_DEDUPE_COLD int apply_dedupe_darwin(
 }
 #endif
 
-static SOURCE_DEDUPE_COLD int process_group(
-    dedupe_wt *wts,
+static SOURCE_DEDUPE_NOINLINE int process_group(
     const dedupe_file *files,
     size_t n,
     const source_dedupe_opts *opts,
@@ -1023,7 +1016,7 @@ static SOURCE_DEDUPE_COLD int process_group(
     bool dev_unreliable = false;
 #endif
     for (size_t i = 0; i < n; i++) {
-        const dedupe_wt *w = &wts[files[i].wt_idx];
+        const dedupe_wt *w = files[i].wt;
         dev_cow_ok = dev_cow_ok || w->cow_ok;
 #if defined(__linux__)
         dev_unreliable = dev_unreliable || !w->probe_reliable;
@@ -1055,13 +1048,13 @@ static SOURCE_DEDUPE_COLD int process_group(
             continue;
         }
         const dedupe_file *donor = &files[di];
-        const dedupe_wt *dwt = &wts[donor->wt_idx];
+        const dedupe_wt *dwt = donor->wt;
         int donor_dirfd = -1;
 #if defined(__APPLE__)
         const char *donor_leaf = NULL;
-        int donor_fd = open_verified_file(dwt, donor, O_RDONLY, &donor_dirfd, &donor_leaf, NULL);
+        int donor_fd = open_verified_file(donor, O_RDONLY, &donor_dirfd, &donor_leaf, NULL);
 #else
-        int donor_fd = open_verified_file(dwt, donor, O_RDONLY, NULL, NULL, NULL);
+        int donor_fd = open_verified_file(donor, O_RDONLY, NULL, NULL, NULL);
 #endif
         state[di] |= 1u;
         if (donor_fd < 0) {
@@ -1082,9 +1075,8 @@ static SOURCE_DEDUPE_COLD int process_group(
             if (tf->ino == donor->ino) {
                 goto skip_other;
             }
-            dedupe_wt *twt = &wts[tf->wt_idx];
             struct stat tst;
-            tfd = open_verified_file(twt, tf, O_RDONLY, NULL, NULL, &tst);
+            tfd = open_verified_file(tf, O_RDONLY, NULL, NULL, &tst);
             if (tfd < 0) {
                 state[ti] |= 1u;
                 record_skip(rep, tfd == -2);
@@ -1177,14 +1169,14 @@ static SOURCE_DEDUPE_COLD int process_group(
                 for (size_t k = 0; k < mcount; k++) {
                     cluster_member *cm = &members[k];
                     const dedupe_file *tf = &files[cm->file_idx];
-                    dedupe_wt *twt = &wts[tf->wt_idx];
+                    dedupe_wt *twt = tf->wt;
                     int dst_dirfd = -1;
 #if defined(__linux__)
-                    int tfd = open_verified_file(twt, tf, O_RDWR, NULL, NULL, NULL);
+                    int tfd = open_verified_file(tf, O_RDWR, NULL, NULL, NULL);
 #else
                     const char *dst_leaf = NULL;
                     struct stat tst;
-                    int tfd = open_verified_file(twt, tf, O_RDONLY, &dst_dirfd, &dst_leaf, &tst);
+                    int tfd = open_verified_file(tf, O_RDONLY, &dst_dirfd, &dst_leaf, &tst);
 #endif
                     if (tfd < 0) {
                         record_skip(rep, tfd == -2);
@@ -1237,7 +1229,7 @@ static SOURCE_DEDUPE_COLD int process_group(
     }
     if (ret == 0) {
         for (size_t i = 0; i < n; i++) {
-            if ((state[i] & 2u) != 0 && (state[i] & 4u) == 0 && !wts[files[i].wt_idx].trust_ctime) {
+            if ((state[i] & 2u) != 0 && (state[i] & 4u) == 0 && !files[i].wt->trust_ctime) {
                 rep->skipped_dirty++;
             }
         }
@@ -1403,21 +1395,22 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
 #if defined(__linux__)
     bool any_linux_probe_pending = false;
 #endif
-    size_t rep_wt_idx = SIZE_MAX;
+    const dedupe_wt *sample = NULL;
     for (size_t i = 0; i < wt_count; i++) {
+        dedupe_wt *wt = &wts[i];
         for (size_t k = 0; k < i; k++) {
-            if (wts[k].root_dev == wts[i].root_dev && wts[k].probe_reliable) {
-                set_wt_probe(&wts[i], wts[k].cow_ok, true, wts[k].fs_type);
+            if (wts[k].root_dev == wt->root_dev && wts[k].probe_reliable) {
+                set_wt_probe(wt, wts[k].cow_ok, true, wts[k].fs_type);
                 goto wt_probed;
             }
         }
         {
-            const char *cands[3] = {wts[i].root_dir, wts[i].git_dir, repo->common_dir};
+            const char *cands[3] = {wt->root_dir, wt->git_dir, repo->common_dir};
             const char *probe_dir = cands[0];
             bool probe_writable = false;
             for (int ai = 0; ai < 3; ai++) {
                 if (access(cands[ai], W_OK) == 0 &&
-                    (ai == 0 || (stat(cands[ai], &st) == 0 && st.st_dev == wts[i].root_dev))) {
+                    (ai == 0 || (stat(cands[ai], &st) == 0 && st.st_dev == wt->root_dev))) {
                     probe_dir = cands[ai];
                     probe_writable = true;
                     break;
@@ -1427,23 +1420,23 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
 #if defined(__linux__)
             bool cow_ok = rs->probe.supported;
             bool reliable = cow_ok || strncmp(rs->probe.detail, "FICLONE unsupported", 19) == 0;
-            if (!reliable && probe_linux_cow_noalloc(wts[i].root_fd, rs->probe.fs_type, &cow_ok)) {
+            if (!reliable && probe_linux_cow_noalloc(wt->root_fd, rs->probe.fs_type, &cow_ok)) {
                 reliable = true;
             }
             (void)probe_writable;
-            set_wt_probe(&wts[i], cow_ok, reliable, rs->probe.fs_type);
+            set_wt_probe(wt, cow_ok, reliable, rs->probe.fs_type);
 #else
-            set_wt_probe(&wts[i], rs->probe.supported, rs->probe.supported || probe_writable, rs->probe.fs_type);
+            set_wt_probe(wt, rs->probe.supported, rs->probe.supported || probe_writable, rs->probe.fs_type);
 #endif
-            for (size_t k = 0; wts[i].probe_reliable && k < i; k++) {
-                if (wts[k].root_dev == wts[i].root_dev && !wts[k].probe_reliable) {
-                    set_wt_probe(&wts[k], wts[i].cow_ok, true, rs->probe.fs_type);
+            for (size_t k = 0; wt->probe_reliable && k < i; k++) {
+                if (wts[k].root_dev == wt->root_dev && !wts[k].probe_reliable) {
+                    set_wt_probe(&wts[k], wt->cow_ok, true, rs->probe.fs_type);
                 }
             }
         }
     wt_probed:
-        if (wts[i].cow_ok && (rep_wt_idx == SIZE_MAX || strcmp(wts[i].root_dir, repo->top_level) == 0)) {
-            rep_wt_idx = i;
+        if (wt->cow_ok && (!sample || strcmp(wt->root_dir, repo->top_level) == 0)) {
+            sample = wt;
         }
     }
 #if defined(__linux__)
@@ -1455,8 +1448,8 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
 #endif
     const char *fs_name;
     if (wt_count > 0) {
-        fs_name = wts[rep_wt_idx != SIZE_MAX ? rep_wt_idx : 0].fs_type;
-        report_out->cow_supported = rep_wt_idx != SIZE_MAX;
+        fs_name = (sample ? sample : wts)->fs_type;
+        report_out->cow_supported = sample != NULL;
     } else {
         (void)source_cow_probe(repo->common_dir, repo->common_dir, &rs->probe);
         fs_name = rs->probe.fs_type;
@@ -1567,9 +1560,8 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
             df->ino = st.st_ino;
             df->size = fsz;
             df->alloc_bytes = blk_bytes < fsz ? blk_bytes : fsz;
-            df->oid = &e->oid;
-            df->wt_idx = (uint32_t)w;
-            df->entry_idx = (uint32_t)i;
+            df->wt = wt;
+            df->entry = e;
             df->mtime = DEDUPE_STAT_MTIME(&st);
             df->ctime = DEDUPE_STAT_CTIME(&st);
 #if defined(__linux__)
@@ -1594,14 +1586,11 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
         }
         for (size_t i = 0; i < file_count;) {
             size_t j = i + 1;
-            while (j < file_count &&
-                   files[j].dev == files[i].dev &&
-                   files[j].size == files[i].size &&
-                   source_oid_eq(files[j].oid, files[i].oid)) {
+            while (j < file_count && !cmp_group(files + i, files + j)) {
                 j++;
             }
             if (j - i >= 2 &&
-                process_group(wts, files + i, j - i, opts, report_out->cow_supported, cmp_buf, scratch[0], report_out, &saw_unsupported) != 0) {
+                process_group(files + i, j - i, opts, report_out->cow_supported, cmp_buf, scratch[0], report_out, &saw_unsupported) != 0) {
                 free(cmp_buf);
                 goto fail_oom;
             }
