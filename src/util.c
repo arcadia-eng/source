@@ -176,6 +176,20 @@ void source_put_be64(uint8_t *p, uint64_t v) {
     source_put_be32(p + 4, (uint32_t)(v & 0xffffffffu));
 }
 
+SOURCE_COLD bool source_author_header(source_buf *out, const char *author) {
+    const char *last = strchr(author, '>');
+    long long stamp;
+    int zone;
+    if (!last || sscanf(last + 1, "%11lld %5d", &stamp, &zone) != 2 || zone < -2400 || zone > 2400)
+        return false;
+    time_t local = (time_t)stamp + (zone / 100 * 60 + zone % 100) * 60;
+    struct tm date;
+    char buf[64];
+    return gmtime_r(&local, &date) && strftime(buf, sizeof(buf), "%a %b %d %T %Y", &date) &&
+           !source_buf_appendf(out, "Author: %.*s\nDate:   %.8s%s %+05d\n", (int)(last + 1 - author),
+                               author, buf, buf + 8 + (buf[8] == '0'), zone);
+}
+
 SOURCE_COLD void source_oid_to_hex(const source_oid *oid, char *out) {
     static const char lut[] = "0123456789abcdef";
     for (size_t i = 0; i < oid->len; i++) {
@@ -812,7 +826,7 @@ static SOURCE_COLD size_t next_path_seg(const char **pp, const char **seg_out) {
     return (size_t)(p - *seg_out);
 }
 
-static SOURCE_COLD void normalize_abs_inplace(char *buf) {
+SOURCE_COLD void source_normalize_abs(char *buf) {
     char *w = buf;
     const char *r = buf;
     const char *start;
@@ -850,7 +864,7 @@ SOURCE_COLD bool source_symlink_within_root(const char *root_real, const char *r
     if (source_path_join(tmp, SOURCE_PATH_MAX, root_real, rel_path) == SOURCE_OK &&
         (link_target[0] == '/' || source_path_dirname(tmp, buf, SOURCE_PATH_MAX) == SOURCE_OK) &&
         source_path_join_rel(buf, link_target, buf, SOURCE_PATH_MAX)) {
-        normalize_abs_inplace(buf);
+        source_normalize_abs(buf);
         if (source_path_is_within(root_real, buf)) {
         const char *probe = tmp;
         for (;;) {

@@ -34,6 +34,12 @@ typedef struct {
     size_t configured_remotes_len;
 } source_config_extra;
 
+typedef struct {
+    char *next;
+    const char *section, *sub, *key, *value;
+} source_config_cursor;
+
+bool source_config_read(source_config_cursor *it);
 bool source_config_list(source_buf *list);
 char *source_config_next(const source_buf *list, size_t *pos, const char **origin, char **value, source_hash_ctx *auth);
 void source_config_init(source_config *cfg);

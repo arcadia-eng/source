@@ -40,8 +40,6 @@ static bool next_index(source_odb *odb, size_t *i, oid_index *index) {
 }
 
 int source_history_prefix(const char **s, const char *words);
-SOURCE_COLD int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width);
-bool source_history_pretty(history *h, commit **rows, size_t count, const char *format, bool separator);
 SOURCE_COLD int source_history_expand(source_odb *odb, const char *name, size_t n, source_oid *oid);
 
 SOURCE_COLD int source_history_expand(source_odb *odb, const char *name, size_t n, source_oid *oid) {
@@ -225,14 +223,14 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
     return ok;
 }
 
-SOURCE_COLD int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width) {
-    if (width >= (size_t)id->len * 2)
-        return 0;
+SOURCE_COLD bool source_history_id(history *h, const source_oid *id, size_t width) {
     short_name name;
-    if (source_odb_index(odb) || odb->alt_count || !abbreviate(odb, width, &name, 1, NULL, id))
-        return -1;
-    hex[name.width] = 0;
-    return 0;
+    if (width >= (size_t)id->len * 2) {
+        source_oid_to_hex(id, name.hex);
+        name.width = (size_t)id->len * 2;
+    } else if (source_odb_index(&h->odb) || h->odb.alt_count || !abbreviate(&h->odb, width, &name, 1, NULL, id))
+        return false;
+    return !source_buf_append(&h->out, name.hex, name.width);
 }
 
 bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
@@ -297,15 +295,24 @@ static bool message(source_buf *out, commit_text *t, bool raw) {
     return true;
 }
 
+static bool parents(history *h, commit *c, size_t width) {
+    for (size_t i = 0; i < c->count; i++)
+        if ((i && source_buf_append_ch(&h->out, ' ')) || !source_history_id(h, &c->parents[i]->oid, width))
+            return false;
+    return true;
+}
+
 static bool render(history *h, commit *c, commit_text *t, short_name *name, const char *format) {
     source_buf *out = &h->out;
-    char hex[SOURCE_OID_MAX_HEXSZ + 1];
-    size_t full = (size_t)c->oid.len * 2;
     if (!format) {
-        source_oid_to_hex(&c->oid, hex);
-        return !(out->len && source_buf_append_ch(out, h->zero ? 0 : '\n')) &&
-               !source_buf_appendf(out, "commit %s\n", hex) &&
-               !source_buf_append(out, t->data, t->body - 1) && message(out, t, true);
+        if ((out->len && source_buf_append_ch(out, h->zero ? 0 : '\n')) ||
+            source_buf_append_str(out, "commit ") || !source_history_id(h, &c->oid, SIZE_MAX) ||
+            source_buf_append_ch(out, '\n')) return false;
+        if (h->format == RAW)
+            return !source_buf_append(out, t->data, t->body - 1) && message(out, t, true);
+        if (c->count > 1 && (source_buf_append_str(out, "Merge: ") || !parents(h, c, h->abbrev) ||
+                             source_buf_append_ch(out, '\n'))) return false;
+        return source_author_header(out, t->author) && message(out, t, true);
     }
     while (*format) {
         const char *p = format;
@@ -323,9 +330,8 @@ static bool render(history *h, commit *c, commit_text *t, short_name *name, cons
                     p = name->hex;
                     n = name->width;
                 } else {
-                    source_oid_to_hex(&c->oid, hex);
-                    p = hex;
-                    n = full;
+                    if (!source_history_id(h, &c->oid, SIZE_MAX)) return false;
+                    continue;
                 }
                 break;
             case SUBJECT:
@@ -336,11 +342,7 @@ static bool render(history *h, commit *c, commit_text *t, short_name *name, cons
                 n = t->len - t->body;
                 break;
             case PARENTS:
-                for (size_t i = 0; i < c->count; i++) {
-                    source_oid_to_hex(&c->parents[i]->oid, hex);
-                    if ((i && source_buf_append_ch(out, ' ')) || source_buf_append(out, hex, full))
-                        return false;
-                }
+                if (!parents(h, c, SIZE_MAX)) return false;
                 continue;
             case AUTHOR:
             case COMMITTER: {
@@ -393,8 +395,4 @@ bool source_history_pretty(history *h, commit **rows, size_t count, const char *
             return false;
     }
     return true;
-}
-
-bool source_history_log(history *h, commit **rows, size_t count) {
-    return source_history_pretty(h, rows, count, h->format == RAW ? NULL : "%h %s", false);
 }

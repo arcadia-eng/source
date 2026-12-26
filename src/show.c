@@ -14,7 +14,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 enum { TYPE, EXISTS, SIZE, PRETTY, CHECK, BATCH, LIST, SHOW, MEDIUM, RAW, ONELINE, HASH, SUBJECT, HASH_SUBJECT };
@@ -218,18 +217,11 @@ static int commit(int mode, const char *hex, char *data) {
         if (parent && strstr(parent + 1, "\nparent "))
             return -1;
         char *author = strstr(data, "\nauthor ");
-        char *last = author ? strchr(author, '>') : NULL;
-        long long stamp;
-        int zone;
-        if (!last || sscanf(last + 1, "%11lld %5d", &stamp, &zone) != 2 || zone < -2400 || zone > 2400)
-            return -1;
-        time_t local = (time_t)stamp + (zone / 100 * 60 + zone % 100) * 60;
-        struct tm date;
-        char buf[64];
-        if (!gmtime_r(&local, &date) || !strftime(buf, sizeof(buf), "%a %b %d %T %Y", &date))
-            return -1;
-        last[1] = 0;
-        printf("commit %s\nAuthor: %s\nDate:   %.8s%s %+05d\n\n", hex, author + 8, buf, buf + 8 + (buf[8] == '0'), zone);
+        source_buf header = {0};
+        bool ok = author && source_author_header(&header, author + 8);
+        if (ok) printf("commit %s\n%.*s\n", hex, (int)header.len, header.data);
+        source_buf_free(&header);
+        if (!ok) return -1;
     } else if (mode == RAW) {
         printf("commit %s\n%s\n\n", hex, data);
     } else if (mode != SUBJECT) {

@@ -101,7 +101,8 @@ static SOURCE_WT_NOINLINE __attribute__((format(printf, 3, 4))) int write_joined
 
 static SOURCE_WT_COLD bool is_git_dir(const char *dir) {
     struct stat st;
-    return source_joined_stat(dir, "HEAD", &st, true) && S_ISREG(st.st_mode);
+    return source_joined_stat(dir, "HEAD", &st, true) && S_ISREG(st.st_mode) &&
+           (source_joined_stat(dir, "objects", NULL, true) || source_joined_stat(dir, "commondir", NULL, true));
 }
 
 SOURCE_WT_NOINLINE int source_read_dotgit_gitdir(const char *dir, char *out, size_t out_sz) {
