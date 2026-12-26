@@ -21,14 +21,15 @@
 #include <unistd.h>
 
 #define HEADS "refs/heads/"
+#define HEADS_LEN (sizeof HEADS - 1)
 #define TAGS "refs/tags/"
 #define TIMEOUT 120000
 
 typedef struct {
     const char *spec;
-    char src[512], dst[512], tracking[1024];
     source_oid old, tip;
-    bool force, sent, ok;
+    bool force, ok;
+    char src[512], dst[512], tracking[1024];
 } update;
 
 typedef struct {
@@ -43,20 +44,23 @@ typedef struct {
     uint32_t count, buckets[65536];
 } graph;
 
+enum { QUIET, FORCE, DRY, UPSTREAM, REMOVE, JSON, ATOMIC, OPTIONS };
+enum { REPORT, SIDEBAND, DELETES, TRANSACTION, CAPS };
+
 typedef struct {
-    source_repo repo;
-    source_odb odb;
+    const char *remote, *lease;
+    update *refs, *end;
+    bool opt[OPTIONS], cap[CAPS], auth, format;
     source_hash_alg alg;
-    source_net_url url;
     source_net_conn *http;
     FILE *input;
     pid_t pid;
     source_buf request, response;
-    const char *remote, *lease;
-    update *refs;
-    int count;
-    bool force, dry, quiet, json, remove, upstream, atomic, auth, sideband, deletes, format;
+    source_net_url url;
+    source_repo repo;
+    source_odb odb;
     graph objects;
+    char line[65536];
 } push;
 
 static bool starts(const char *s, const char *prefix) {
@@ -90,8 +94,9 @@ static bool config(push *p, const char *path) {
                 if (!quote) goto done;
                 *quote = 0;
             }
-            if (source_word_index_ci(s, "include\0includeif\0url\0hook\0http\0protocol\0push\0") >= 0) goto done;
-            remote = !strcasecmp(s, "remote") && !strcmp(sub, p->remote);
+            int section = source_word_index_ci(s, "remote\0include\0includeif\0url\0hook\0http\0protocol\0push\0");
+            if (section > 0) goto done;
+            remote = !section && !strcmp(sub, p->remote);
             continue;
         }
         char *val = strchr(s, '=');
@@ -100,15 +105,15 @@ static bool config(push *p, const char *path) {
             source_trim_ws_end(s);
             val += strspn(val, " \t");
         }
-        if (source_word_index_ci(s, "hookspath\0refstorage\0worktreeconfig\0"
-                "pushurl\0receivepack\0mirror\0push\0pushdefault\0pushremote\0sshcommand\0") >= 0) goto done;
-        if (!strcasecmp(s, "objectformat")) {
+        int key = source_word_index_ci(s, "objectformat\0url\0hookspath\0refstorage\0worktreeconfig\0"
+                "pushurl\0receivepack\0mirror\0push\0pushdefault\0pushremote\0sshcommand\0");
+        if (key > 1) goto done;
+        if (key == 0) {
             if (!val || strcasecmp(val, "sha256")) goto done;
             p->alg = SOURCE_HASH_SHA256;
         }
-        if (remote && !strcasecmp(s, "url")) {
-            if (!val || p->url.scheme || strpbrk(val, "\\;\"") || source_net_parse_url(val, &p->url)) goto done;
-        }
+        if (remote && key == 1 && (!val || p->url.scheme || strpbrk(val, "\\;\"") ||
+            source_net_parse_url(val, &p->url))) goto done;
     }
     valid = true;
 done:
@@ -117,23 +122,24 @@ done:
 }
 
 static bool setup(push *p) {
-    char path[SOURCE_PATH_MAX];
+    char *path = p->line;
     source_repo *r = &p->repo;
     const char *global = getenv("GIT_CONFIG_GLOBAL"), *home = getenv("HOME"), *sys = getenv("GIT_CONFIG_SYSTEM");
+    const char *nosys = getenv("GIT_CONFIG_NOSYSTEM");
     if (source_repo_env() || source_env_any("GIT_CONFIG_PARAMETERS\0GIT_CONFIG_COUNT\0GIT_SSH\0GIT_SSH_COMMAND\0"
             "GIT_OBJECT_DIRECTORY\0GIT_NAMESPACE\0") || source_repo_discover(NULL, r) ||
-        source_path_join(path, sizeof path, r->common_dir, "hooks/pre-push") || !access(path, X_OK) ||
+        source_path_join(path, SOURCE_PATH_MAX, r->common_dir, "hooks/pre-push") || !access(path, X_OK) ||
         (errno != ENOENT && errno != EACCES) ||
-        ((!getenv("GIT_CONFIG_NOSYSTEM") || !source_config_parse_bool(getenv("GIT_CONFIG_NOSYSTEM"), false)) &&
+        ((!nosys || !source_config_parse_bool(nosys, false)) &&
          !config(p, sys ? sys : "/etc/gitconfig")) ||
         (global ? !config(p, global) :
-            ((source_xdg_git_path("config", path, sizeof path) && !config(p, path)) ||
-             (home && (source_path_join(path, sizeof path, home, ".gitconfig") || !config(p, path))))) ||
-        source_path_join(path, sizeof path, r->common_dir, "config") || !config(p, path)) return false;
+            ((source_xdg_git_path("config", path, SOURCE_PATH_MAX) && !config(p, path)) ||
+             (home && (source_path_join(path, SOURCE_PATH_MAX, home, ".gitconfig") || !config(p, path))))) ||
+        source_path_join(path, SOURCE_PATH_MAX, r->common_dir, "config") || !config(p, path)) return false;
     if (p->url.scheme) return source_refs_is_valid_branch_name(p->remote);
     if (!strpbrk(p->remote, ":/") || source_net_parse_url(p->remote, &p->url)) return false;
     p->remote = NULL;
-    return !p->upstream;
+    return !p->opt[UPSTREAM];
 }
 
 static int resolve(push *p, const char *name, source_oid *oid) {
@@ -142,11 +148,11 @@ static int resolve(push *p, const char *name, source_oid *oid) {
 
 static bool refspec(push *p, update *u) {
     const char *arg = u->spec;
-    u->force = p->force || *arg == '+';
+    u->force = p->opt[FORCE] || *arg == '+';
     arg += *arg == '+';
     size_t len = strcspn(arg, ":");
     const char *dst = arg[len] ? arg + len + 1 : NULL;
-    if (p->remove) {
+    if (p->opt[REMOVE]) {
         if (dst) return false;
         dst = arg;
         len = 0;
@@ -154,8 +160,8 @@ static bool refspec(push *p, update *u) {
     u->old.len = u->tip.len = (uint8_t)source_oid_rawsz(p->alg);
     const char *prefix = HEADS;
     if (len) {
-        char name[sizeof u->src];
-        if (len >= sizeof name) return false;
+        char *name = p->line;
+        if (len >= sizeof u->src) return false;
         memcpy(name, arg, len);
         name[len] = 0;
         if (!strcmp(name, "HEAD")) {
@@ -188,10 +194,10 @@ static bool refspec(push *p, update *u) {
         strcpy(u->dst, dst);
     } else if (source_path_join(u->dst, sizeof u->dst, prefix, dst)) return false;
     if (starts(u->dst, HEADS) && p->remote) {
-        int n = snprintf(u->tracking, sizeof u->tracking, "refs/remotes/%s/%s", p->remote, u->dst + 11);
-        if (n < 0 || (size_t)n >= sizeof u->tracking || !strcmp(u->dst + 11, "HEAD")) return false;
+        int n = snprintf(u->tracking, sizeof u->tracking, "refs/remotes/%s/%s", p->remote, u->dst + HEADS_LEN);
+        if ((size_t)n >= sizeof u->tracking || !strcmp(u->dst + HEADS_LEN, "HEAD")) return false;
     }
-    if (p->upstream && (!starts(u->src, HEADS) || !*u->tracking || strpbrk(u->src, "\"") ||
+    if (p->opt[UPSTREAM] && (!starts(u->src, HEADS) || !*u->tracking || strpbrk(u->src, "\"") ||
         strpbrk(p->remote, "\"#;"))) return false;
     return true;
 }
@@ -257,7 +263,7 @@ static bool walk(push *p, graph *g, uint32_t start, bool remote, const source_oi
 static const char *check(push *p, update *u) {
     if (p->lease) {
         size_t n = strcspn(p->lease, ":");
-        const char *name = starts(u->dst, HEADS) ? u->dst + 11 : u->dst;
+        const char *name = starts(u->dst, HEADS) ? u->dst + HEADS_LEN : u->dst;
         if (!n || (strlen(name) == n && !memcmp(name, p->lease, n)) ||
             (strlen(u->dst) == n && !memcmp(u->dst, p->lease, n))) {
             source_oid expect = {.len = u->old.len};
@@ -299,20 +305,22 @@ static bool entry(source_buf *b, source_obj_type type, const uint8_t *data, size
     header[n++] = 0x78;
     header[n++] = 1;
     if (source_buf_append(b, header, n)) return false;
-    uint32_t a = 1, sum = 0;
+    uint32_t a = 1;
+    uint64_t sum = 0;
     do {
         size_t k = len > 65535 ? 65535 : len;
         uint8_t lo = (uint8_t)k, hi = (uint8_t)(k >> 8);
         uint8_t block[] = {k == len, lo, hi, (uint8_t)~lo, (uint8_t)~hi};
         if (source_buf_append(b, block, sizeof block) || source_buf_append(b, data, k)) return false;
         for (size_t i = 0; i < k; i++) {
-            a = (a + data[i]) % 65521;
-            sum = (sum + a) % 65521;
+            a += *data++;
+            sum += a;
         }
+        a %= 65521;
+        sum %= 65521;
         len -= k;
-        data += k;
     } while (len);
-    source_put_be32(header, sum << 16 | a);
+    source_put_be32(header, (uint32_t)sum << 16 | a);
     return !source_buf_append(b, header, 4);
 }
 
@@ -351,46 +359,44 @@ static bool pack(push *p, uint32_t first) {
 }
 
 static bool authorize(push *p) {
+    source_buf *b = &p->response, answer = {0};
     const char *args[] = {"credential", "fill", NULL};
-    source_buf query = {0}, answer = {0}, token = {0};
-    bool ok = false;
-    if (source_buf_appendf(&query, "url=%s\n\n", p->url.base_url) ||
-        source_run_git(NULL, args, &answer, NULL, query.data, query.len) || !answer.len) goto done;
-    char *user = NULL, *pass = NULL, *save;
-    for (char *s = strtok_r(answer.data, "\n", &save); s; s = strtok_r(NULL, "\n", &save)) {
-        if (starts(s, "username=")) user = s + 9;
-        if (starts(s, "password=")) pass = s + 9;
+    source_buf_reset(b);
+    bool ok = !source_buf_appendf(b, "url=%s\n\n", p->url.base_url) &&
+              !source_run_git(NULL, args, &answer, NULL, b->data, b->len) && answer.len;
+    if (ok) {
+        char *user = NULL, *pass = NULL, *save;
+        for (char *s = strtok_r(answer.data, "\n", &save); s; s = strtok_r(NULL, "\n", &save)) {
+            if (starts(s, "username=")) user = s + 9;
+            if (starts(s, "password=")) pass = s + 9;
+        }
+        source_buf_reset(b);
+        ok = user && pass && !source_buf_appendf(b, "%s:%s", user, pass);
     }
-    if (!user || !pass || source_buf_appendf(&token, "%s:%s", user, pass)) goto done;
-    source_buf_reset(&query);
-    if (source_buf_append_str(&query, "Basic ")) goto done;
-    const char *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for (size_t i = 0; i < token.len; i += 3) {
-        const uint8_t *s = (const uint8_t *)token.data + i;
-        size_t n = token.len - i;
-        unsigned v = ((unsigned)s[0] << 16) | (n > 1 ? (unsigned)s[1] << 8 : 0) | (n > 2 ? s[2] : 0);
-        char block[] = {alphabet[v >> 18], alphabet[(v >> 12) & 63],
-                        n > 1 ? alphabet[(v >> 6) & 63] : '=', n > 2 ? alphabet[v & 63] : '='};
-        if (source_buf_append(&query, block, sizeof block)) goto done;
-    }
-    ok = !source_net_set_auth(p->http, query.data);
-done:
-    source_buf_free(&query);
     source_buf_free(&answer);
-    source_buf_free(&token);
-    return ok;
+    if (!ok) return false;
+    size_t len = b->len;
+    if (source_buf_append(b, "\0\0Basic ", 8)) return false;
+    const char *alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for (size_t i = 0; i < len; i += 3) {
+        unsigned v = source_get_be32((const uint8_t *)b->data + i);
+        for (unsigned j = 0; j < 4; j++, v <<= 6)
+            if (source_buf_append_ch(b, j > len - i ? '=' : alphabet[v >> 26])) return false;
+    }
+    return !source_net_set_auth(p->http, b->data + len + 2);
 }
 
 static int collect(void *ctx, const uint8_t *data, size_t n) {
     return source_buf_append(ctx, data, n);
 }
 
+static bool read_buffer(push *p, source_buf *b) {
+    p->input = b->len ? fmemopen(b->data, b->len, "r") : NULL;
+    return p->input != NULL;
+}
+
 static bool exchange(push *p, bool post) {
     source_buf *b = &p->response;
-    if (p->input) {
-        fclose(p->input);
-        p->input = NULL;
-    }
     for (;;) {
         int status = 0;
         source_buf_reset(b);
@@ -403,8 +409,7 @@ static bool exchange(push *p, bool post) {
         if (status != 401 || p->auth || !authorize(p)) return false;
         p->auth = true;
     }
-    if (b->len) p->input = fmemopen(b->data, b->len, "r");
-    return p->input != NULL;
+    return read_buffer(p, b);
 }
 
 static bool connect_remote(push *p) {
@@ -421,9 +426,9 @@ static bool connect_remote(push *p) {
         if (u->scheme == SOURCE_NET_LOCAL) {
             execl("/usr/bin/git-receive-pack", "git-receive-pack", u->path, (char *)NULL);
         } else {
-            char host[384], cmd[SOURCE_PATH_MAX + 32];
+            char host[384], *cmd = p->line;
             snprintf(host, sizeof host, "%s%s%s", u->user, *u->user ? "@" : "", u->host);
-            snprintf(cmd, sizeof cmd, "git-receive-pack '%s'", u->path);
+            snprintf(cmd, sizeof p->line, "git-receive-pack '%s'", u->path);
             char *args[12] = {"ssh", "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes", "-oControlMaster=auto"};
             int i = 5;
             if (*u->port) {
@@ -455,28 +460,54 @@ static int packet(FILE *input, char *line) {
     return n;
 }
 
-static bool advertise(push *p) {
-    char line[65536];
-    if (p->http && (packet(p->input, line) <= 0 || strcmp(line, "# service=git-receive-pack\n") || packet(p->input, line)))
-        return false;
+static update *lookup(push *p, const char *name) {
+    for (update *u = p->refs; u < p->end; u++)
+        if (!strcmp(u->dst, name)) return u;
+    return NULL;
+}
+
+static bool receive(push *p, bool status) {
+    char *line = p->line;
+    if (status && p->cap[SIDEBAND]) {
+        source_buf *b = &p->request;
+        source_buf_reset(b);
+        int n;
+        while ((n = packet(p->input, line)) > 0) {
+            if (*line == 2) {
+                if (!p->opt[QUIET] && !p->opt[JSON]) fputs(line + 1, stderr);
+            } else if (*line != 1 || source_buf_append(b, line + 1, (size_t)n - 1)) return false;
+        }
+        fclose(p->input);
+        if (!read_buffer(p, b) || n) return false;
+    }
+    if (status || p->http) {
+        if (packet(p->input, line) <= 0 || strcmp(line, status ? "unpack ok\n" : "# service=git-receive-pack\n"))
+            return false;
+        if (!status && packet(p->input, line)) return false;
+    }
     size_t hex = source_oid_hexsz(p->alg);
-    bool report = false;
-    for (;;) {
-        int n = packet(p->input, line);
-        if (!n) return report;
-        if (n < 0) return false;
+    int n;
+    while ((n = packet(p->input, line)) > 0) {
+        if (status) {
+            source_trim_ws_end(line);
+            if (starts(line, "ng ")) {
+                if (!p->opt[JSON]) fprintf(stderr, "%s\n", line + 3);
+            } else if (starts(line, "ok ")) {
+                update *u = lookup(p, line + 3);
+                if (u) u->ok = true;
+            } else return false;
+            continue;
+        }
         if (!strcmp(line, "version 1\n")) continue;
         source_oid oid;
         if ((size_t)n <= hex + 1 || line[hex] != ' ' || source_oid_from_hex(line, hex, p->alg, &oid)) return false;
-        char *name = line + hex + 1, *caps = line + strlen(line);
+        char *name = line + hex + 1, *caps = name + strlen(name);
         if (caps < line + n) {
             char *save;
             for (char *s = strtok_r(caps + 1, " \n", &save); s; s = strtok_r(NULL, " \n", &save)) {
-                if (!strcmp(s, "report-status")) report = true;
-                if (!strcmp(s, "side-band-64k")) p->sideband = true;
-                if (!strcmp(s, "delete-refs")) p->deletes = true;
-                if (!strcmp(s, "atomic")) p->atomic = true;
-                if (starts(s, "object-format=")) {
+                int k = source_word_index(s, "report-status\0side-band-64k\0delete-refs\0atomic\0");
+                if (k >= 0) p->cap[k] = true;
+                else if (starts(s, "object-format=")) {
                     if (strcmp(s + 14, source_hash_name(p->alg))) return false;
                     p->format = true;
                 }
@@ -484,39 +515,10 @@ static bool advertise(push *p) {
         }
         source_trim_ws_end(name);
         if (!source_oid_is_zero(&oid) && !enqueue(&p->objects, &oid, false)) return false;
-        for (int i = 0; i < p->count; i++)
-            if (!strcmp(p->refs[i].dst, name)) p->refs[i].old = oid;
+        update *u = lookup(p, name);
+        if (u) u->old = oid;
     }
-}
-
-static bool report(push *p) {
-    char line[65536];
-    if (p->sideband) {
-        source_buf *b = &p->request;
-        source_buf_reset(b);
-        int n;
-        while ((n = packet(p->input, line)) > 0) {
-            if (*line == 2) {
-                if (!p->quiet && !p->json) fputs(line + 1, stderr);
-            } else if (*line != 1 || source_buf_append(b, line + 1, (size_t)n - 1)) return false;
-        }
-        if (n || !b->len) return false;
-        fclose(p->input);
-        p->input = fmemopen(b->data, b->len, "r");
-        if (!p->input) return false;
-    }
-    if (packet(p->input, line) <= 0 || strcmp(line, "unpack ok\n")) return false;
-    int n;
-    while ((n = packet(p->input, line)) > 0) {
-        source_trim_ws_end(line);
-        if (starts(line, "ng ")) {
-            if (!p->json) fprintf(stderr, "%s\n", line + 3);
-        } else if (starts(line, "ok ")) {
-            for (int i = 0; i < p->count; i++)
-                if (!strcmp(p->refs[i].dst, line + 3)) p->refs[i].ok = true;
-        } else return false;
-    }
-    return n == 0;
+    return !n && p->cap[REPORT];
 }
 
 static bool rewrite(push *p, const update *u, bool upstream) {
@@ -535,8 +537,8 @@ static bool rewrite(push *p, const update *u, bool upstream) {
             if (*key == '[') {
                 char *name = strchr(key, '"');
                 branch = !strncasecmp(key, "[branch", 7) && (key[7] == ' ' || key[7] == '\t') &&
-                         name && starts(name + 1, u->src + 11) &&
-                         name[1 + strlen(u->src + 11)] == '"';
+                         name && starts(name + 1, u->src + HEADS_LEN) &&
+                         name[1 + strlen(u->src + HEADS_LEN)] == '"';
             }
             size_t n = strcspn(key, " \t=");
             if (branch && (source_str_eq_ci_n(key, n, "remote") || source_str_eq_ci_n(key, n, "merge"))) continue;
@@ -551,7 +553,7 @@ static bool rewrite(push *p, const update *u, bool upstream) {
     free(s);
     if (ok) ok = feof(in) && !ferror(in);
     if (ok && upstream)
-        ok = fprintf(out, "\n[branch \"%s\"]\n\tremote = %s\n\tmerge = \"%s\"\n", u->src + 11, p->remote, u->dst) > 0;
+        ok = fprintf(out, "\n[branch \"%s\"]\n\tremote = %s\n\tmerge = \"%s\"\n", u->src + HEADS_LEN, p->remote, u->dst) > 0;
     if (in) fclose(in);
     if (ok && (fflush(out) || fsync(fileno(out)))) ok = false;
     if (out && fclose(out)) ok = false;
@@ -562,11 +564,10 @@ static bool publish(push *p, const update *u) {
     if (!*u->tracking) return true;
     const char *dir = p->repo.common_dir;
     if (!source_oid_is_zero(&u->tip))
-        return !source_refs_write_branch(dir, u->tracking, &u->tip, true) && (!p->upstream || rewrite(p, u, true));
+        return !source_refs_write_branch(dir, u->tracking, &u->tip, true) && (!p->opt[UPSTREAM] || rewrite(p, u, true));
     source_ref_lock lock = {0};
     if (source_refs_has_df_conflict(dir, u->tracking) || source_refs_stage(&lock, dir, u->tracking, NULL, 0)) return false;
-    source_oid old;
-    int rc = source_scan_packed_refs(dir, u->tracking, 0, (int)p->alg, &old);
+    int rc = source_scan_packed_refs(dir, u->tracking, 0, (int)p->alg, NULL);
     bool ok = (rc == SOURCE_ERR_NOTFOUND || (!rc && rewrite(p, u, false))) &&
               (!unlink(lock.path) || errno == ENOENT);
     source_refs_finish(&lock, false);
@@ -574,103 +575,94 @@ static bool publish(push *p, const update *u) {
 }
 
 static int execute(push *p, bool atomic) {
-    if (!connect_remote(p) || !advertise(p)) return source_error(p->json, "Cannot read receive-pack advertisement", 1);
-    if (atomic && !p->atomic) return SOURCE_ERR_FALLBACK;
+    if (!connect_remote(p) || !receive(p, false)) return source_error(p->opt[JSON], "Cannot read receive-pack advertisement", 1);
+    if (p->http) {
+        fclose(p->input);
+        p->input = NULL;
+    }
+    if (atomic && !p->cap[TRANSACTION]) return SOURCE_ERR_FALLBACK;
     bool need_pack = false;
     source_buf *b = &p->request;
-    for (int i = 0; i < p->count; i++) {
-        update *u = &p->refs[i];
+    for (update *u = p->refs; u < p->end; u++) {
         const char *error = check(p, u);
         if (error) {
             if (!p->http) (void)source_write_all(fileno(p->input), "0000", 4);
-            return source_error(p->json, error, 1);
+            return source_error(p->opt[JSON], error, 1);
         }
         if (source_oid_eq(&u->old, &u->tip)) {
             u->ok = true;
             continue;
         }
         if (source_oid_is_zero(&u->tip)) {
-            if (!p->deletes) return SOURCE_ERR_FALLBACK;
+            if (!p->cap[DELETES]) return SOURCE_ERR_FALLBACK;
         } else need_pack = true;
         char old[65], tip[65];
         source_oid_to_hex(&u->old, old);
         source_oid_to_hex(&u->tip, tip);
         size_t pos = b->len;
         if (source_buf_appendf(b, "0000%s %s %s", old, tip, u->dst) ||
-            (!pos && source_buf_appendf(b, "%creport-status%s%s", 0, p->sideband ? " side-band-64k" : "", atomic ? " atomic" : "")) ||
-            (!pos && p->format && source_buf_appendf(b, " object-format=%s", source_hash_name(p->alg))) ||
+            (!pos && source_buf_appendf(b, "%creport-status%s%s%s%s", 0,
+                p->cap[SIDEBAND] ? " side-band-64k" : "", atomic ? " atomic" : "",
+                p->format ? " object-format=" : "", p->format ? source_hash_name(p->alg) : "")) ||
             source_buf_append_ch(b, '\n')) return 1;
         char hdr[5];
         snprintf(hdr, sizeof hdr, "%04x", (unsigned)(b->len - pos) & 65535u);
         memcpy(b->data + pos, hdr, 4);
-        u->sent = true;
     }
     graph *g = &p->objects;
     if (need_pack && !walk(p, g, 0, true, NULL)) return SOURCE_ERR_FALLBACK;
     uint32_t first = g->count;
-    for (int i = 0; i < p->count; i++) {
-        update *u = &p->refs[i];
-        if (u->sent && !source_oid_is_zero(&u->tip) && !enqueue(g, &u->tip, false)) return 1;
+    for (update *u = p->refs; u < p->end; u++) {
+        if (!u->ok && !source_oid_is_zero(&u->tip) && !enqueue(g, &u->tip, false)) return 1;
     }
-    if (!walk(p, g, first, false, NULL)) return source_error(p->json, "Cannot read local objects", 1);
-    if (!b->len || p->dry) {
+    if (!walk(p, g, first, false, NULL)) return source_error(p->opt[JSON], "Cannot read local objects", 1);
+    if (!b->len || p->opt[DRY]) {
         if (!p->http && source_write_all(fileno(p->input), "0000", 4)) return 1;
     } else if (source_buf_append_str(b, "0000") || (need_pack && !pack(p, first)) ||
-               !send_buffer(p) || (p->http && !exchange(p, true)) || !report(p)) {
-        return source_error(p->json, "Receive-pack failed", 1);
+               !send_buffer(p) || (p->http && !exchange(p, true)) || !receive(p, true)) {
+        return source_error(p->opt[JSON], "Receive-pack failed", 1);
     }
     bool rejected = false, failed = false;
-    for (int i = 0; i < p->count; i++) {
-        update *u = &p->refs[i];
-        if (!p->dry && !u->ok) rejected = true;
-        else if (!p->dry && !publish(p, u)) failed = true;
-        else if (!p->json && !p->quiet) fprintf(stderr, "%s%s\n", p->dry ? "Dry run: " : "", u->dst);
+    for (update *u = p->refs; u < p->end; u++) {
+        if (!p->opt[DRY] && !u->ok) rejected = true;
+        else if (!p->opt[DRY] && !publish(p, u)) failed = true;
+        else if (!p->opt[JSON] && !p->opt[QUIET]) fprintf(stderr, "%s%s\n", p->opt[DRY] ? "Dry run: " : "", u->dst);
     }
-    if (failed) return source_error(p->json, "Remote accepted push, but local tracking update failed", 1);
-    if (rejected) return source_error(p->json, "Remote rejected push", 1);
-    if (p->json) printf("{\"ok\":true,\"dryRun\":%s,\"objects\":%u}\n", p->dry ? "true" : "false", g->count - first);
+    if (failed) return source_error(p->opt[JSON], "Remote accepted push, but local tracking update failed", 1);
+    if (rejected) return source_error(p->opt[JSON], "Remote rejected push", 1);
+    if (p->opt[JSON]) printf("{\"ok\":true,\"dryRun\":%s,\"objects\":%u}\n", p->opt[DRY] ? "true" : "false", g->count - first);
     return 0;
 }
 
 static int command(push *p, int argc, char **argv) {
-    bool atomic = false;
     p->refs = calloc((size_t)argc + 1, sizeof *p->refs);
     if (!p->refs) return 1;
+    update *next = p->refs;
     for (int i = 1; i < argc; i++) {
         char *arg = argv[i];
-        switch (source_word_index(arg, "-q\0--quiet\0-f\0--force\0-n\0--dry-run\0-u\0--set-upstream\0--delete\0--json\0--atomic\0")) {
-        case 0: case 1: p->quiet = true; break;
-        case 2: case 3: p->force = true; break;
-        case 4: case 5: p->dry = true; break;
-        case 6: case 7: p->upstream = true; break;
-        case 8: p->remove = true; break;
-        case 9: p->json = true; break;
-        case 10: atomic = true; break;
-        default:
-            if (*arg != '-') {
-                if (!p->remote) p->remote = arg;
-                else p->refs[p->count++].spec = arg;
-            } else if (!p->lease && (!strcmp(arg, "--force-with-lease") || starts(arg, "--force-with-lease="))) {
-                p->lease = arg + 18;
-                if (*p->lease) ++p->lease;
-                if (*p->lease == ':') return SOURCE_ERR_FALLBACK;
-            } else return SOURCE_ERR_FALLBACK;
+        int k = source_word_index(arg, "--quiet\0--force\0--dry-run\0--set-upstream\0--delete\0--json\0--atomic\0-q\0-f\0-n\0-u\0");
+        if (k >= 0) p->opt[k % OPTIONS] = true;
+        else if (*arg != '-') {
+            if (!p->remote) p->remote = arg;
+            else next++->spec = arg;
+        } else {
+            if (p->lease || !starts(arg, "--force-with-lease")) return SOURCE_ERR_FALLBACK;
+            arg += sizeof "--force-with-lease" - 1;
+            if (*arg && (*arg++ != '=' || *arg == ':')) return SOURCE_ERR_FALLBACK;
+            p->lease = arg;
         }
     }
     if (!p->remote) p->remote = "origin";
-    if (!p->count) {
-        if (p->remove) return SOURCE_ERR_FALLBACK;
-        p->refs[p->count++].spec = "HEAD";
+    if (next == p->refs) {
+        if (p->opt[REMOVE]) return SOURCE_ERR_FALLBACK;
+        next++->spec = "HEAD";
     }
     if (!setup(p)) return SOURCE_ERR_FALLBACK;
-    for (int i = 0; i < p->count; i++) {
-        if (!refspec(p, &p->refs[i])) return SOURCE_ERR_FALLBACK;
-        for (int j = 0; j < i; j++)
-            if (!strcmp(p->refs[i].dst, p->refs[j].dst)) return SOURCE_ERR_FALLBACK;
-    }
+    for (p->end = p->refs; p->end < next; p->end++)
+        if (!refspec(p, p->end) || lookup(p, p->end->dst)) return SOURCE_ERR_FALLBACK;
     if (source_odb_prepare(&p->odb, p->repo.common_dir, p->alg)) return SOURCE_ERR_FALLBACK;
     void (*prev)(int) = signal(SIGPIPE, SIG_IGN);
-    int rc = execute(p, atomic);
+    int rc = execute(p, p->opt[ATOMIC]);
     if (prev != SIG_ERR) signal(SIGPIPE, prev);
     source_odb_close(&p->odb);
     return rc;
@@ -682,10 +674,7 @@ int source_cmd_push(int argc, char **argv) {
     p->alg = SOURCE_HASH_SHA1;
     int rc = command(p, argc, argv);
     if (p->input) fclose(p->input);
-    if (p->pid > 0) {
-        int status;
-        while (waitpid(p->pid, &status, 0) < 0 && errno == EINTR) {}
-    }
+    if (p->pid > 0) while (waitpid(p->pid, NULL, 0) < 0 && errno == EINTR) {}
     source_net_close(p->http);
     source_buf_free(&p->request);
     source_buf_free(&p->response);
