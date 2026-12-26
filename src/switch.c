@@ -55,33 +55,6 @@ typedef struct {
     char cwd[SOURCE_PATH_MAX];
 } switch_state;
 
-__attribute__((noinline)) static int path_byte(unsigned char c) {
-    if (!c) return 0;
-    if (c == '/') return 1;
-    return (c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c) + 1;
-}
-
-static int path_order(const void *a, const void *b, bool overlap) {
-    const char *x = *(const char *const *)a, *y = *(const char *const *)b;
-    for (;;) {
-        while (*x && *x == *y) {
-            x++;
-            y++;
-        }
-        int l = path_byte((unsigned char)*x++), r = path_byte((unsigned char)*y++);
-        if (overlap && l + r <= 1) return 0;
-        if (l != r || !l) return l - r;
-    }
-}
-
-static int compare_paths(const void *a, const void *b) {
-    return path_order(a, b, false);
-}
-
-static int compare_targets(const void *a, const void *b) {
-    return path_order(a, b, true);
-}
-
 static bool distinct_targets(const source_diff *diff, const source_index *idx) {
     if (!diff->count) return true;
     const char **paths = calloc(diff->count, sizeof(*paths));
@@ -91,20 +64,7 @@ static bool distinct_targets(const source_diff *diff, const source_index *idx) {
         const source_change *c = &diff->items[i];
         paths[c->kind == SOURCE_DELETE ? --end : n++] = c->after.path;
     }
-    size_t deleted = diff->count - n;
-    qsort(paths, n, sizeof(*paths), compare_paths);
-    qsort(paths + n, deleted, sizeof(*paths), compare_paths);
-    bool ok = true;
-    for (size_t i = 1; ok && i < n; i++)
-        ok = compare_targets(paths + i - 1, paths + i) != 0;
-    for (size_t i = 0, j = 0; ok && i < idx->count; i++) {
-        const char *path = idx->entries[i].path;
-        int order = 1;
-        while (j < diff->count && (order = strcmp(diff->items[j].after.path, path)) < 0) j++;
-        if (!order) continue;
-        ok = !bsearch(&path, paths, n, sizeof(*paths), compare_targets) &&
-             (!deleted || !bsearch(&path, paths + n, deleted, sizeof(*paths), compare_targets));
-    }
+    bool ok = source_paths_disjoint(idx, paths, n, diff);
     free(paths);
     return ok;
 }
@@ -482,24 +442,6 @@ static SWITCH_SETUP int update_index(const switch_state *state, const source_ind
     return rc;
 }
 
-static bool committer_ident(const source_config_extra *cfg, source_buf *ident) {
-    const char *name = getenv("GIT_COMMITTER_NAME");
-    const char *email = getenv("GIT_COMMITTER_EMAIL");
-    if (!name) name = cfg->user_name;
-    if (!email) email = cfg->user_email[0] ? cfg->user_email : getenv("EMAIL");
-    time_t now;
-    struct tm local;
-    if (!cfg->needs_git_ident && !getenv("GIT_COMMITTER_DATE") && *name && email && *email &&
-        !strpbrk(name, "<>\r\n") && !strpbrk(email, "<>\r\n") &&
-        (now = time(NULL)) != (time_t)-1 && localtime_r(&now, &local)) {
-        long minutes = labs(local.tm_gmtoff) / 60;
-        return !source_buf_appendf(ident, "%s <%s> %lld %c%02ld%02ld", name, email, (long long)now,
-                                   local.tm_gmtoff < 0 ? '-' : '+', minutes / 60, minutes % 60);
-    }
-    const char *args[] = {"var", "GIT_COMMITTER_IDENT", NULL};
-    return source_run_git_trimmed(NULL, args, false, ident);
-}
-
 typedef struct {
     const source_index *index;
     source_hash_alg alg;
@@ -718,7 +660,7 @@ static int checkout(source_odb *odb, const source_index *idx, source_diff *diff,
         if (rc) goto done;
         rc = SOURCE_ERR_FALLBACK;
     }
-    if (!committer_ident(&state->extra, &ident)) goto done;
+    if (!source_committer_ident(&state->extra, &ident)) goto done;
     if (dprintf(state->head_fd, state->mode == DETACH ? "%s\n" : "ref: %s\n",
                 state->mode == DETACH ? update.target : state->ref) < 0) goto done;
     if (diff->count) {

@@ -3,7 +3,14 @@
 
 #include "source.h"
 #include "odb.h"
+#include "worktree.h"
 
+bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
+                             bool (*visit)(void *, const char *, const source_oid *), void *ctx);
+bool source_visit_refs(const source_repo *r, source_hash_alg format, const char *prefix,
+                       bool (*visit)(void *, const char *, const source_oid *), void *ctx);
+
+bool source_refs_per_worktree(const char *ref);
 int source_refs_read_head(const char *git_dir, const char *common_dir, source_hash_alg alg, source_oid *oid_out, char *symref_out, size_t symref_sz);
 int source_refs_resolve_ref(const char *git_dir, const char *common_dir, source_hash_alg alg, const char *refname, source_oid *oid_out);
 int source_refs_resolve_commitish(

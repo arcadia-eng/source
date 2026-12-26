@@ -24,7 +24,7 @@ PRIVATE_MARKERS = re.compile(
     re.IGNORECASE,
 )
 SKIP_DIRS = {".git", "dist", "__pycache__"}
-SKIP_FILES = {"bin/src", "bin/src-sync", "bin/src-net", "bin/src-edit", "tests/test_unit"}
+SKIP_FILES = {"bin/src", "bin/src-sync", "bin/src-net", "bin/src-edit", "bin/src-batch", "tests/test_unit"}
 MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HTML_HREF_RE = re.compile(r'<a\s+[^>]*href="([^"]+)"')
 HARDCODED_GIT_RE = re.compile(r'''^GIT\s*=\s*['"]/usr/bin/git['"]|PATH\s*=\s*['"]/usr/bin:|"/usr/bin:/bin"''', re.MULTILINE)

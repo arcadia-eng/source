@@ -7,11 +7,13 @@
 #include "config.h"
 #include "util.h"
 
+#include <pwd.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -23,6 +25,7 @@ typedef struct {
     char (*scratch)[SOURCE_PATH_MAX];
     bool in_worktree_cfg;
     bool invalid;
+    source_config_visit *visit;
 } cfg_parse_ctx;
 
 SOURCE_COLD __attribute__((noinline)) void source_config_init(source_config *cfg) {
@@ -38,7 +41,7 @@ SOURCE_COLD __attribute__((noinline)) void source_config_init(source_config *cfg
 
 static SOURCE_COLD void reset_cfg_state(source_config *cfg, source_config_extra *extra) {
     source_config_init(cfg);
-    if (extra) memset(extra, 0, sizeof(*extra));
+    if (extra) *extra = (source_config_extra){.clean_require_force = true};
 }
 
 static SOURCE_COLD bool parse_cfg_bool(const char *v, bool fallback, source_config_extra *extra) {
@@ -155,6 +158,7 @@ static SOURCE_COLD void include_config_path(const char *base_file, const char *v
 }
 
 #define CFG_KEYS(X) \
+    X(15, "requireforce", "", offsetof(source_config_extra, clean_require_force), 0x82) \
     X(4, "worktree", "", offsetof(source_config_extra, has_worktree), 0x85) \
     X(4, "bare", "", offsetof(source_config, is_bare), 2) \
     X(4, "quotepath", "", offsetof(source_config, quote_path), 2) \
@@ -165,6 +169,7 @@ static SOURCE_COLD void include_config_path(const char *base_file, const char *v
     X(4, "sparsecheckout", "", offsetof(source_config, sparse_checkout), 2) \
     X(4, "sparsecheckoutcone", "", offsetof(source_config, sparse_checkout_cone), 2) \
     X(4, "fsmonitor", "", offsetof(source_config, has_fsmonitor), 1) \
+    X(4, "splitindex", "", offsetof(source_config_extra, split_index), 0x80) \
     X(4, "ignorestat", "", offsetof(source_config_extra, ignore_stat), 0x80) \
     X(5, "worktreeconfig", "", offsetof(source_config, worktree_config), 0) \
     X(6, "userelativepaths", "", offsetof(source_config, relative_worktrees), 0) \
@@ -175,6 +180,8 @@ static SOURCE_COLD void include_config_path(const char *base_file, const char *v
     X(4, "excludesfile", "", offsetof(source_config, excludes_file), 3) \
     X(4, "autocrlf", "input", offsetof(source_config, autocrlf), 11) \
     X(4, "eol", "crlf", offsetof(source_config, eol_crlf), 4) \
+    X(4, "repositoryformatversion", "", offsetof(source_config_extra, repository_version), 0x8c) \
+    X(4, "fsync", "", offsetof(source_config_extra, fsync_refs), 0x85) \
     X(4, "logallrefupdates", "always", offsetof(source_config_extra, log_all_ref_updates), 0xc1) \
     X(4, "sharedrepository", "umask", offsetof(source_config_extra, shared_repository), 0xa1) \
     X(5, "partialclone", "", offsetof(source_config, has_promisor), 5) \
@@ -216,9 +223,13 @@ static SOURCE_COLD void apply_config_kv(
 ) {
     source_config *cfg = ctx->cfg;
     source_config_extra *extra = ctx->extra;
+    if (ctx->visit) {
+        if (!ctx->visit(section, subsection, key, val)) ctx->invalid = true;
+        if (!cfg) return;
+    }
     int sec = source_word_index_ci(section,
         "include\0includeif\0hook\0remote\0core\0extensions\0worktree\0index\0"
-        "source\0branch\0checkout\0attr\0user\0committer\0filter\0");
+        "source\0branch\0checkout\0attr\0user\0committer\0filter\0clean\0");
     if (sec == 14) {
         if (val && *val && source_word_index_ci(key, "clean\0smudge\0process\0") >= 0)
             cfg->has_content_filter = true;
@@ -275,6 +286,7 @@ static SOURCE_COLD void apply_config_kv(
         name += e->stride;
     }
     if (!*name) {
+        if (extra && sec == 5) extra->unsupported_ref_config = true;
         return;
     }
     const char *lit = name + e->key_len;
@@ -290,6 +302,7 @@ static SOURCE_COLD void apply_config_kv(
         bool no_err = (e->kind & 0x20u) != 0u;
         if ((e->kind & 0x40u) != 0u) {
             extra->log_all_ref_updates_explicit = true;
+            extra->log_always = match;
         }
         *bd = match ? !no_err
             : parse_cfg_bool(val, kind == 2 ? *bd : (kind != 0), no_err ? NULL : extra);
@@ -538,14 +551,14 @@ static SOURCE_COLD __attribute__((noinline)) const char *config_env(char *buf, c
     return getenv(buf);
 }
 
-SOURCE_COLD int source_config_load_target(
+static SOURCE_COLD int load_config(
     const char *config_git_dir,
     const char *match_git_dir,
     const char *common_dir,
     const char *worktree_dir,
     const char *target_branch,
     source_config *cfg,
-    source_config_extra *extra
+    source_config_extra *extra, source_config_visit *visit
 ) {
     reset_cfg_state(cfg, extra);
     bool custom_target = config_git_dir != NULL && match_git_dir != NULL && strcmp(config_git_dir, match_git_dir) != 0;
@@ -567,7 +580,7 @@ SOURCE_COLD int source_config_load_target(
             snprintf(logical_git_dir, SOURCE_PATH_MAX, "%s%s", pwd, match_git_dir + strlen(worktree_dir)) >= SOURCE_PATH_MAX)
             logical_git_dir[0] = 0;
     }
-    cfg_parse_ctx ctx = {cfg, extra, match_git_dir, logical_git_dir, target_branch, pbuf + 2, false, false};
+    cfg_parse_ctx ctx = {cfg, extra, match_git_dir, logical_git_dir, target_branch, pbuf + 2, false, false, visit};
 
     const char *nosystem = source_getenv_nonempty("GIT_CONFIG_NOSYSTEM");
     if (nosystem == NULL || !source_config_parse_bool(nosystem, false)) {
@@ -630,6 +643,26 @@ SOURCE_COLD int source_config_load_target(
     return SOURCE_OK;
 }
 
+SOURCE_COLD int source_config_load_target(
+    const char *config_git_dir,
+    const char *match_git_dir,
+    const char *common_dir,
+    const char *worktree_dir,
+    const char *target_branch,
+    source_config *cfg,
+    source_config_extra *extra
+) {
+    return load_config(config_git_dir, match_git_dir, common_dir, worktree_dir, target_branch, cfg, extra, NULL);
+}
+
+int source_config_scan(const char *git_dir, const char *common_dir, source_config *cfg, source_config_extra *extra,
+                       const char *branch, const char *only, source_config_visit *visit) {
+    if (!only) return load_config(git_dir, git_dir, common_dir, NULL, branch, cfg, extra, visit);
+    cfg_parse_ctx ctx = {.visit = visit};
+    parse_config_file(only, &ctx, 0);
+    return ctx.invalid ? SOURCE_ERR_FORMAT : SOURCE_OK;
+}
+
 SOURCE_COLD int source_config_load(
     const char *git_dir,
     const char *common_dir,
@@ -639,4 +672,90 @@ SOURCE_COLD int source_config_load(
     source_config_extra *extra
 ) {
     return source_config_load_target(git_dir, git_dir, common_dir, worktree_dir, target_branch, cfg, extra);
+}
+
+bool source_ident_date(source_buf *out, const char *date, time_t now) {
+    struct tm tm = {0};
+    time_t t = now;
+    long offset;
+    const char *zone = "";
+    bool calendar = false;
+    if (date && *date && strcmp(date, "now")) {
+        const char *p = date + (*date == '@');
+        size_t digits = strspn(p, "0123456789");
+        if (digits && (digits >= 9 || *date == '@') && (!p[digits] || p[digits] == ' ')) {
+            if (digits > 11) return false;
+            t = (time_t)strtoll(p, NULL, 10);
+            zone = p + digits;
+        } else {
+            if (strlen(date) == 10 && localtime_r(&now, &tm)) zone = strptime(date, "%Y-%m-%d", &tm);
+            else {
+                zone = strptime(date, "%Y-%m-%dT%H:%M:%S", &tm);
+                if (!zone) zone = strptime(date, "%Y-%m-%d %H:%M:%S", &tm);
+                if (!zone) zone = strptime(date, "%Y-%m-%dT%H:%M", &tm);
+                if (!zone) zone = strptime(date, "%Y-%m-%d %H:%M", &tm);
+            }
+            if (!zone) zone = strptime(date, "%a, %d %b %Y %H:%M:%S", &tm);
+            if (!zone) return false;
+            calendar = true;
+            tm.tm_isdst = -1;
+        }
+        while (*zone == ' ') zone++;
+    }
+    if (*zone) {
+        offset = 0;
+        if (strcmp(zone, "Z") && strcmp(zone, "UTC") && strcmp(zone, "GMT")) {
+            if (*zone != '+' && *zone != '-') return false;
+            const char *h = zone + 1;
+            if (strspn(h, "0123456789") < 2) return false;
+            const char *m = h + 2 + (h[2] == ':');
+            if (strspn(m, "0123456789") != 2 || m[2]) return false;
+            long hours = (h[0] - '0') * 10 + h[1] - '0', minutes = strtol(m, NULL, 10);
+            if (hours > 23 || minutes > 59) return false;
+            offset = (hours * 60 + minutes) * (*zone == '-' ? -1 : 1);
+        }
+        if (calendar) t = timegm(&tm) - offset * 60;
+    } else {
+        if (calendar) t = mktime(&tm);
+        if (!localtime_r(&t, &tm)) return false;
+        offset = tm.tm_gmtoff / 60;
+    }
+    return t >= 0 && !source_buf_appendf(out, "%lld %c%02ld%02ld", (long long)t, offset < 0 ? '-' : '+',
+                                         labs(offset) / 60, labs(offset) % 60);
+}
+
+bool source_reflog_ident(const source_config_extra *cfg, source_buf *b) {
+    const char *name = getenv("GIT_COMMITTER_NAME"), *email = getenv("GIT_COMMITTER_EMAIL");
+    if (!name) name = cfg->user_name;
+    if (!email) email = cfg->user_email[0] ? cfg->user_email : getenv("EMAIL");
+    char generated[512];
+    if (!*name || !email || !*email) {
+        struct passwd *pw = getpwuid(getuid());
+        char host[256];
+        if (!pw || gethostname(host, sizeof(host))) return false;
+        if (!*name) name = *pw->pw_gecos ? pw->pw_gecos : pw->pw_name;
+        if (!email || !*email) {
+            snprintf(generated, sizeof(generated), "%s@%s%s", pw->pw_name, host, strchr(host, '.') ? "" : ".(none)");
+            email = generated;
+        }
+    }
+    if (strpbrk(name, "<>\r\n") || strpbrk(email, "<>\r\n")) return false;
+    return !source_buf_appendf(b, "%s <%s> ", name, email) &&
+           source_ident_date(b, getenv("GIT_COMMITTER_DATE"), time(NULL));
+}
+
+bool source_committer_ident(const source_config_extra *cfg, source_buf *ident) {
+    const char *name = getenv("GIT_COMMITTER_NAME");
+    const char *email = getenv("GIT_COMMITTER_EMAIL");
+    if (!name) name = cfg->user_name;
+    if (!email) email = cfg->user_email[0] ? cfg->user_email : getenv("EMAIL");
+    time_t now;
+    struct tm local;
+    char zone[8];
+    if (!cfg->needs_git_ident && !getenv("GIT_COMMITTER_DATE") && *name && email && *email &&
+        !strpbrk(name, "<>\r\n") && !strpbrk(email, "<>\r\n") &&
+        (now = time(NULL)) != (time_t)-1 && localtime_r(&now, &local) && strftime(zone, sizeof(zone), "%z", &local))
+        return !source_buf_appendf(ident, "%s <%s> %lld %s", name, email, (long long)now, zone);
+    const char *args[] = {"var", "GIT_COMMITTER_IDENT", NULL};
+    return source_run_git_trimmed(NULL, args, false, ident);
 }

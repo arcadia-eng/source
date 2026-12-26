@@ -48,6 +48,7 @@ typedef struct {
     bool indexed;
     bool lazy;
     bool has_promisor_pack;
+    bool fixed_packs;
     source_hash_alg hash_alg;
     char **alt_dirs;
     size_t alt_count;
@@ -82,6 +83,7 @@ int source_odb_prepare(source_odb *odb, const char *common_dir, source_hash_alg 
 int source_odb_index(source_odb *odb);
 int source_odb_open(source_odb *odb, const char *common_dir, source_hash_alg alg);
 void source_odb_close(source_odb *odb);
+bool source_odb_has(const source_odb *odb, const source_oid *oid);
 int source_odb_read(source_odb *odb, const source_oid *oid, source_obj_type *type_out, uint8_t **data_out, size_t *len_out);
 int source_odb_read_commit(source_odb *odb, const source_oid *oid, uint8_t **data, size_t *len);
 int source_odb_read_header(source_odb *odb, const source_oid *oid, source_obj_type *type_out);

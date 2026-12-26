@@ -107,14 +107,8 @@ static int plan_push(source_plan *plan, const char *path, size_t path_len, uint3
     return SOURCE_OK;
 }
 
-typedef struct {
-    uint32_t mode;
-    const char *name;
-    size_t name_len;
-    source_oid oid;
-} raw_tree_item;
-
-static int raw_tree_item_cmp(const raw_tree_item *a, const raw_tree_item *b) {
+int source_tree_item_cmp(const void *va, const void *vb) {
+    const source_tree_item *a = va, *b = vb;
     size_t minl = a->name_len < b->name_len ? a->name_len : b->name_len;
     int c = memcmp(a->name, b->name, minl);
     if (c != 0) {
@@ -125,28 +119,16 @@ static int raw_tree_item_cmp(const raw_tree_item *a, const raw_tree_item *b) {
     return ca - cb;
 }
 
-typedef struct {
-    uint8_t *buf;
-    raw_tree_item *items;
-    size_t count;
-} raw_tree;
-
-static void free_tree(raw_tree *tree) {
+void source_tree_free(source_tree *tree) {
     free(tree->items);
     free(tree->buf);
 }
 
-static int load_tree_items(source_odb *odb, const source_oid *oid, raw_tree *tree) {
-    source_obj_type type;
-    uint8_t *buf;
-    size_t len;
-    int rc = source_odb_read(odb, oid, &type, &buf, &len);
-    if (rc) return rc;
-    size_t rawsz = source_oid_rawsz(odb->hash_alg);
+static int parse_tree_items(uint8_t *buf, size_t len, size_t rawsz, source_obj_type type, source_tree *tree) {
     size_t cap = 0;
     size_t cnt = 0;
-    raw_tree_item *items = NULL;
-    rc = SOURCE_ERR_FORMAT;
+    source_tree_item *items = NULL;
+    int rc = SOURCE_ERR_FORMAT;
     if (type != SOURCE_OBJ_TREE) goto fail;
     size_t pos = 0;
     while (pos < len) {
@@ -178,45 +160,139 @@ static int load_tree_items(source_odb *odb, const source_oid *oid, raw_tree *tre
             rc = SOURCE_ERR_NOMEM;
             goto fail;
         }
-        items[cnt] = (raw_tree_item){mode, name, nlen, {.len = (uint8_t)rawsz}};
-        if (cnt > 0 && raw_tree_item_cmp(&items[cnt - 1], &items[cnt]) >= 0) {
+        items[cnt] = (source_tree_item){mode, name, nlen, {.len = (uint8_t)rawsz}};
+        if (cnt > 0 && source_tree_item_cmp(&items[cnt - 1], &items[cnt]) >= 0) {
             goto fail;
         }
         memcpy(items[cnt].oid.bytes, buf + pos, rawsz);
         cnt++;
         pos += rawsz;
     }
-    *tree = (raw_tree){buf, items, cnt};
+    *tree = (source_tree){buf, items, cnt};
     return SOURCE_OK;
 fail:
     free(items);
-    free(buf);
     return rc;
+}
+
+bool source_tree_valid(uint8_t *data, size_t len, source_hash_alg alg) {
+    source_tree tree;
+    if (parse_tree_items(data, len, source_oid_rawsz(alg), SOURCE_OBJ_TREE, &tree)) return false;
+    free(tree.items);
+    return true;
+}
+
+int source_tree_read(source_odb *odb, const source_oid *oid, source_tree *tree) {
+    source_obj_type type;
+    uint8_t *buf;
+    size_t len;
+    int rc = source_odb_read(odb, oid, &type, &buf, &len);
+    if (rc) return rc;
+    rc = parse_tree_items(buf, len, source_oid_rawsz(odb->hash_alg), type, tree);
+    if (rc) free(buf);
+    return rc;
+}
+
+static bool visit_tree(source_odb *odb, const source_oid *oid, char *path, size_t base, unsigned depth,
+                       const char *prefix, bool recursive, source_tree_visitor visit, void *ctx) {
+    source_tree tree;
+    if (depth >= 256 || source_tree_read(odb, oid, &tree)) return false;
+    bool ok = true;
+    for (size_t i = 0; ok && i < tree.count; i++) {
+        source_tree_item *e = tree.items + i;
+        size_t len = base + e->name_len;
+        if (len + 1 >= SOURCE_PATH_MAX) {
+            ok = false;
+            break;
+        }
+        memcpy(path + base, e->name, e->name_len + 1);
+        if (recursive && e->mode == 040000) {
+            path[len] = '/';
+            path[len + 1] = 0;
+            if (!strncmp(prefix, path, len + 1) || !strncmp(path, prefix, strlen(prefix)))
+                ok = visit_tree(odb, &e->oid, path, len + 1, depth + 1, prefix, true, visit, ctx);
+        } else if (!strncmp(path, prefix, strlen(prefix))) {
+            ok = visit(ctx, path, e->mode, &e->oid);
+        }
+    }
+    source_tree_free(&tree);
+    return ok;
+}
+
+bool source_tree_visit(source_odb *odb, const source_oid *tree, const char *prefix, bool recursive,
+                       source_tree_visitor visit, void *ctx) {
+    char path[SOURCE_PATH_MAX];
+    return visit_tree(odb, tree, path, 0, 0, prefix, recursive, visit, ctx);
 }
 
 bool source_tree_lookup(source_odb *odb, source_oid id, const char *path, source_tree_key *key) {
     *key = (source_tree_key){0};
     uint32_t mode = 040000;
     do {
-        raw_tree tree;
-        if (load_tree_items(odb, &id, &tree)) return false;
+        source_tree tree;
+        if (source_tree_read(odb, &id, &tree)) return false;
         size_t len = strcspn(path, "/");
         bool found = !len && tree.count;
         for (size_t i = 0; !found && i < tree.count; i++) {
-            raw_tree_item *item = tree.items + i;
+            source_tree_item *item = tree.items + i;
             if (item->name_len != len || memcmp(item->name, path, len)) continue;
             mode = item->mode;
             id = item->oid;
             found = !path[len] || mode == 040000;
             break;
         }
-        free_tree(&tree);
+        source_tree_free(&tree);
         if (!found) return true;
         path += len + (path[len] == '/');
     } while (*path);
     key->mode = mode;
     memcpy(key->bytes, id.bytes, id.len);
     return true;
+}
+
+__attribute__((noinline)) static int path_byte(unsigned char c) {
+    if (!c) return 0;
+    if (c == '/') return 1;
+    return (c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c) + 1;
+}
+
+static int path_order(const void *a, const void *b, bool overlap) {
+    const char *x = *(const char *const *)a, *y = *(const char *const *)b;
+    for (;;) {
+        while (*x && *x == *y) {
+            x++;
+            y++;
+        }
+        int l = path_byte((unsigned char)*x++), r = path_byte((unsigned char)*y++);
+        if (overlap && l + r <= 1) return 0;
+        if (l != r || !l) return l - r;
+    }
+}
+
+static int compare_paths(const void *a, const void *b) {
+    return path_order(a, b, false);
+}
+
+static int compare_targets(const void *a, const void *b) {
+    return path_order(a, b, true);
+}
+
+bool source_paths_disjoint(const source_index *idx, const char **paths, size_t n, const source_diff *diff) {
+    size_t deleted = diff ? diff->count - n : 0;
+    qsort(paths, n, sizeof(*paths), compare_paths);
+    qsort(paths + n, deleted, sizeof(*paths), compare_paths);
+    bool ok = true;
+    for (size_t i = 1; ok && i < n; i++)
+        ok = compare_targets(paths + i - 1, paths + i) != 0;
+    for (size_t i = 0, j = 0; ok && i < idx->count; i++) {
+        const char *path = idx->entries[i].path;
+        int order = 1;
+        while (diff && j < diff->count && (order = strcmp(diff->items[j].after.path, path)) < 0) j++;
+        if (!order) continue;
+        ok = !bsearch(&path, paths, n, sizeof(*paths), compare_targets) &&
+             (!deleted || !bsearch(&path, paths + n, deleted, sizeof(*paths), compare_targets));
+    }
+    return ok;
 }
 
 size_t source_index_lower_bound(const source_index *idx, const char *prefix, size_t plen) {
@@ -278,16 +354,16 @@ static int walk_tree_diff(
         return copy_subtree_from_index(plan, src_idx, path_buf, prefix_len);
     }
 
-    raw_tree dst, src = {0};
-    int rc = load_tree_items(odb, dst_tree_oid, &dst);
+    source_tree dst, src = {0};
+    int rc = source_tree_read(odb, dst_tree_oid, &dst);
     if (rc) return rc;
-    if (src_tree_oid) (void)load_tree_items(odb, src_tree_oid, &src);
+    if (src_tree_oid) (void)source_tree_read(odb, src_tree_oid, &src);
     size_t si = 0;
     size_t off = prefix_len > 0 ? prefix_len + 1 : 0;
     for (size_t di = 0; di < dst.count; di++) {
-        const raw_tree_item *d = &dst.items[di];
+        const source_tree_item *d = &dst.items[di];
         int scmp = 1;
-        while (si < src.count && (scmp = raw_tree_item_cmp(&src.items[si], d)) < 0) {
+        while (si < src.count && (scmp = source_tree_item_cmp(&src.items[si], d)) < 0) {
             si++;
         }
         const source_oid *matched_src_sub = (si < src.count && scmp == 0 && src.items[si].mode == 040000u)
@@ -313,8 +389,8 @@ static int walk_tree_diff(
         }
     }
 
-    free_tree(&src);
-    free_tree(&dst);
+    source_tree_free(&src);
+    source_tree_free(&dst);
     return rc;
 }
 
@@ -438,14 +514,17 @@ static SOURCE_TREE_COLD bool build_cone_ruleset(const source_pattern_rule *rules
     return true;
 }
 
-static SOURCE_TREE_COLD int sparse_last_match_exact(const char *path, bool is_dir, const source_pattern_rule *rules, size_t nrules) {
-    for (size_t i = nrules; i > 0; i--) {
-        const source_pattern_rule *r = &rules[i - 1];
-        if (source_gitignore_match_path(r->pat, path, r->anchored, is_dir, r->dir_only)) {
-            return r->negated ? -1 : 1;
-        }
+SOURCE_TREE_COLD const source_pattern_rule *source_pattern_last_rule(const char *path, bool is_dir, const source_pattern_rule *rules, size_t nrules) {
+    while (nrules) {
+        const source_pattern_rule *r = &rules[--nrules];
+        if (source_gitignore_match_path(r->pat, path, r->anchored, is_dir, r->dir_only)) return r;
     }
-    return 0;
+    return NULL;
+}
+
+SOURCE_TREE_COLD int source_pattern_last_match(const char *path, bool is_dir, const source_pattern_rule *rules, size_t nrules) {
+    const source_pattern_rule *r = source_pattern_last_rule(path, is_dir, rules, nrules);
+    return !r ? 0 : r->negated ? -1 : 1;
 }
 
 static SOURCE_TREE_COLD bool sparse_match_path(
@@ -489,7 +568,7 @@ static SOURCE_TREE_COLD bool sparse_match_path(
     }
     int decision = 0;
     for (size_t pos = plen;;) {
-        decision = sparse_last_match_exact(buf, pos < plen, rules, nrules);
+        decision = source_pattern_last_match(buf, pos < plen, rules, nrules);
         if (decision != 0) {
             break;
         }
@@ -1217,16 +1296,16 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
                      char *path, size_t prefix, size_t depth, source_diff *diff) {
     if (depth >= 256) return SOURCE_ERR_FORMAT;
     if (from && to && source_oid_eq(from, to)) return SOURCE_OK;
-    raw_tree left = {0}, right = {0};
-    int rc = from ? load_tree_items(odb, from, &left) : SOURCE_OK;
-    if (!rc && to) rc = load_tree_items(odb, to, &right);
+    source_tree left = {0}, right = {0};
+    int rc = from ? source_tree_read(odb, from, &left) : SOURCE_OK;
+    if (!rc && to) rc = source_tree_read(odb, to, &right);
     for (size_t i = 0, j = 0; !rc && (i < left.count || j < right.count);) {
-        int cmp = i == left.count ? 1 : j == right.count ? -1 : raw_tree_item_cmp(left.items + i, right.items + j);
-        raw_tree_item *a = cmp <= 0 ? &left.items[i++] : NULL;
-        raw_tree_item *b = cmp >= 0 ? &right.items[j++] : NULL;
+        int cmp = i == left.count ? 1 : j == right.count ? -1 : source_tree_item_cmp(left.items + i, right.items + j);
+        source_tree_item *a = cmp <= 0 ? &left.items[i++] : NULL;
+        source_tree_item *b = cmp >= 0 ? &right.items[j++] : NULL;
         bool same_oid = !cmp && source_oid_eq(&a->oid, &b->oid);
         if (same_oid && a->mode == b->mode) continue;
-        raw_tree_item *item = b ? b : a;
+        source_tree_item *item = b ? b : a;
         size_t len = prefix + item->name_len;
         if (len + 1 >= SOURCE_PATH_MAX) {
             rc = SOURCE_ERR_FORMAT;
@@ -1259,8 +1338,8 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
             change->after.oid = b->oid;
         }
     }
-    free_tree(&left);
-    free_tree(&right);
+    source_tree_free(&left);
+    source_tree_free(&right);
     return rc;
 }
 

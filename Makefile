@@ -73,23 +73,27 @@ SYNC_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
 SYNC_OBJS := src/graph.o src/history.o src/log.o src/sync.o src/switch.o src/status.o src/ls_files.o src/diff.o src/monitor_$(DIST_OS).o
 
 NET_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
-NET_OBJS := src/net_main.o src/net.o src/pack_index.o src/fetch_refs.o src/clone.o src/push.o src/lane.o src/refs_list.o
+NET_OBJS := src/net_main.o src/net.o src/pack_index.o src/fetch_refs.o src/clone.o src/push.o src/deflate.o src/lane.o src/refs_list.o
 
 EDIT_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
-EDIT_OBJS := src/edit_main.o
+EDIT_OBJS := src/edit_main.o src/edit_ref.o src/edit_stage.o src/edit_commit.o src/edit_reset.o src/edit_worktree_ops.o src/deflate.o
+
+BATCH_CORE_OBJS := $(EDIT_CORE_OBJS)
+BATCH_OBJS := src/batch_main.o src/edit_batch.o src/edit_plumbing.o src/deflate.o
 
 TARGET := bin/src
 SYNC_TARGET := bin/src-sync
 NET_TARGET := bin/src-net
 EDIT_TARGET := bin/src-edit
-BINARIES := $(TARGET) $(SYNC_TARGET) $(NET_TARGET) $(EDIT_TARGET)
+BATCH_TARGET := bin/src-batch
+BINARIES := $(TARGET) $(SYNC_TARGET) $(NET_TARGET) $(EDIT_TARGET) $(BATCH_TARGET)
 UNIT_BIN := tests/test_unit
 
 OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
 GC_LDFLAGS :=
 ifeq ($(OPT_FLAGS),-O2)
-  $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(EDIT_OBJS) $(BINARIES): OBJ_OPT_FLAGS = $(if $(filter $(HOT_TARGETS),$@),-Os,$(COLD_OPT_FLAGS))
+  $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(EDIT_OBJS) $(BATCH_OBJS) $(BINARIES): OBJ_OPT_FLAGS = $(if $(filter $(HOT_TARGETS),$@),-Os,$(COLD_OPT_FLAGS))
   GC_CFLAGS := $(REL_GC_CFLAGS)
   GC_LDFLAGS := $(REL_GC_LDFLAGS)
 endif
@@ -109,7 +113,8 @@ src/status.o src/sync.o: CFLAGS += -Dsource_fetch_main=source_switch_main
 $(SYNC_TARGET): $(SYNC_OBJS) $(SYNC_CORE_OBJS) | bin
 $(NET_TARGET): $(NET_OBJS) $(NET_CORE_OBJS) | bin
 $(EDIT_TARGET): $(EDIT_OBJS) $(EDIT_CORE_OBJS) | bin
-$(TARGET): $(OBJS) | $(SYNC_TARGET) $(NET_TARGET) $(EDIT_TARGET) bin
+$(BATCH_TARGET): $(BATCH_OBJS) $(BATCH_CORE_OBJS) | bin
+$(TARGET): $(OBJS) | $(SYNC_TARGET) $(NET_TARGET) $(EDIT_TARGET) $(BATCH_TARGET) bin
 
 $(BINARIES):
 	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(if $(GC_LDFLAGS),$(HELPER_LDFLAGS)) $(LDFLAGS) -o $@ $^ $(LDLIBS)
@@ -167,8 +172,7 @@ install: $(TARGET)
 	ln -sf src.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-src.fish"
 
 uninstall:
-	rm -f "$(DESTDIR)$(PREFIX)/bin/src-sync" "$(DESTDIR)$(PREFIX)/bin/src-net" "$(DESTDIR)$(PREFIX)/bin/src-edit"
-	rm -f "$(DESTDIR)$(PREFIX)/bin/src" "$(DESTDIR)$(PREFIX)/bin/git-src"
+	rm -f $(addprefix "$(DESTDIR)$(PREFIX)/",$(BINARIES)) "$(DESTDIR)$(PREFIX)/bin/git-src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/src" "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/src.fish" "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-src.fish"
@@ -187,5 +191,5 @@ dist:
 	printf 'Created dist/%s and dist/SHA256SUMS\n' "$$archive"
 
 clean:
-	rm -f $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(EDIT_OBJS) $(BINARIES) $(UNIT_BIN)
+	rm -f $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(EDIT_OBJS) $(BATCH_OBJS) $(BINARIES) $(UNIT_BIN)
 	rm -rf bin/*.dSYM src/*.dSYM tests/test_unit.dSYM dist/
