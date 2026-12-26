@@ -14,6 +14,8 @@
 #include <string.h>
 #include <unistd.h>
 
+int source_graph_count(history *h, commit **tips, size_t count);
+
 typedef struct {
     commit *node;
     size_t order;
@@ -21,8 +23,8 @@ typedef struct {
 
 typedef struct {
     item *items;
-    size_t len, cap, serial, active, positive;
-    bool display, merge;
+    size_t len, cap, serial, active, positive, negative;
+    bool display, merge, symmetric;
 } queue;
 
 typedef struct {
@@ -32,7 +34,7 @@ typedef struct {
 
 typedef struct {
     list tips, excluded;
-    bool first, reverse, ancestor;
+    bool first, reverse, ancestor, symmetric, split, left, right;
     uint64_t limit, after, before;
 } query;
 
@@ -60,6 +62,8 @@ static bool earlier(queue *q, item a, item b) {
 }
 
 static bool active(queue *q, commit *c) {
+    if (q->symmetric)
+        return c->marks == NEGATIVE || c->marks == POSITIVE;
     return q->merge ? !(c->marks & STALE) : c->marks == POSITIVE;
 }
 
@@ -70,7 +74,9 @@ static bool push(queue *q, commit *c, unsigned marks) {
         q->active--;
     if (!q->display) {
         q->positive -= c->marks == POSITIVE;
+        q->negative -= c->marks == NEGATIVE;
         c->marks |= marks;
+        q->negative += c->marks == NEGATIVE;
         q->positive += c->marks == POSITIVE;
     }
     if (active(q, c))
@@ -124,6 +130,8 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
     for (size_t i = 0; i < r->excluded.len; i++)
         if (!push(q, r->excluded.items[i], NEGATIVE))
             return false;
+    unsigned both = POSITIVE | NEGATIVE;
+    unsigned excluded = q->symmetric ? both : NEGATIVE;
     uint64_t min_pos_date = UINT64_MAX;
     int slop = 5;
     while (q->len) {
@@ -142,9 +150,9 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
         }
         commit *c = pop(q);
         unsigned marks = c->marks;
-        if (!q->merge && marks == POSITIVE && c->date < min_pos_date)
+        if (!q->merge && active(q, c) && c->date < min_pos_date)
             min_pos_date = c->date;
-        if (q->merge && marks == (POSITIVE | NEGATIVE)) {
+        if (q->merge && marks == both) {
             bool tip = c == r->tips.items[0] || c == r->excluded.items[0];
             if (tip)
                 bases->len = 0;
@@ -154,8 +162,8 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
                 return true;
             marks = STALE;
         }
-        if (!q->merge && marks == (POSITIVE | NEGATIVE))
-            marks = NEGATIVE;
+        if (!q->merge && marks == both)
+            marks = excluded;
         if (!source_graph_load(h, c))
             return false;
         for (size_t i = 0; i < c->count; i++) {
@@ -164,9 +172,11 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
             commit *p = c->parents[i];
             if ((p->marks & marks) == marks)
                 continue;
-            if (!q->merge && marks == NEGATIVE && p->marks == POSITIVE)
+            if (!q->merge && marks == excluded && p->marks && active(q, p))
                 slop = 5;
             if (!p->record && !source_graph_load(h, p))
+                return false;
+            if (h->format == COUNT && p->date > c->date && (marks == excluded || (q->symmetric && !p->record)))
                 return false;
             if (!push(q, p, marks))
                 return false;
@@ -251,15 +261,18 @@ static int emit_id(history *h, commit *c) {
 }
 
 static int execute(history *h, query *r, list *rows) {
+    if (r->ancestor) {
+        if (!reachable(h, &r->excluded, &r->tips, false, UINT64_MAX))
+            return -1;
+        return !(r->tips.items[0]->marks & PUSHED);
+    }
     if (r->excluded.len) {
-        queue q = {.merge = h->format == BASE};
+        queue q = {.merge = h->format == BASE, .symmetric = r->symmetric};
         bool ok = paint(h, r, &q, rows);
         clear(&q);
         if (!ok)
             return -1;
         if (q.merge) {
-            if (r->ancestor)
-                return !(r->tips.items[0]->marks & NEGATIVE);
             commit *best = NULL;
             bool tied = false;
             for (size_t i = 0; i < rows->len; i++) {
@@ -272,10 +285,18 @@ static int execute(history *h, query *r, list *rows) {
             return tied ? -1 : best ? emit_id(h, best) : 1;
         }
         if (h->format == COUNT) {
-            size_t count = q.positive < r->limit ? q.positive : (size_t)r->limit;
+            size_t left = r->symmetric && !r->right ? q.negative : 0;
+            size_t right = r->left ? 0 : q.positive;
+            if (r->split)
+                return source_buf_appendf(&h->out, "%zu\t%zu\n", left, right);
+            size_t count = left + right;
+            if (count > r->limit)
+                count = (size_t)r->limit;
             return source_buf_appendf(&h->out, "%zu\n", count);
         }
     }
+    if (h->format == COUNT && !r->first && r->limit == UINT64_MAX)
+        return source_graph_count(h, r->tips.items, r->tips.len);
     if (h->format == COUNT)
         return reachable(h, &r->tips, NULL, r->first, r->limit) ? 0 : -1;
     queue q = {.display = true};
@@ -409,7 +430,8 @@ static bool parse(history *h, query *r, char **args) {
     for (size_t i = 1; args[i]; i++) {
         const char *s = args[i];
         static const char options[] = "--\0--first-parent\0--reverse\0--not\0--count\0-z\0"
-                                      "--oneline\0--format=raw\0--format=%H%x00%s%x00%an%x00%at\0";
+                                      "--oneline\0--format=raw\0--format=%H%x00%s%x00%an%x00%at\0"
+                                      "--left-right\0--left-only\0--right-only\0";
         int opt = *s == '-' ? source_word_index(s, options) : -1;
         switch (opt) {
         case 0:
@@ -432,6 +454,9 @@ static bool parse(history *h, query *r, char **args) {
             if (!log || h->format != IDS) return false;
             h->format = opt == 6 ? ONELINE : opt == 7 ? RAW : REVIEW;
             continue;
+        case 9: r->split = true; continue;
+        case 10: r->left = true; continue;
+        case 11: r->right = true; continue;
         }
         if (log && !strncmp(s, "--upstream=", 11)) {
             if (h->upstream || !(h->upstream = resolve(h, s + 11)))
@@ -450,16 +475,23 @@ static bool parse(history *h, query *r, char **args) {
             const char *dots = strstr(s, "..");
             if (dots) {
                 char left[SOURCE_PATH_MAX];
-                if (dots == s || (size_t)(dots - s) >= sizeof(left) || dots[2] == '.')
+                if (dots == s || (size_t)(dots - s) >= sizeof(left))
                     return false;
+                bool symmetric = dots[2] == '.';
+                if (symmetric && negative)
+                    return false;
+                r->symmetric |= symmetric;
                 memcpy(left, s, (size_t)(dots - s));
                 left[dots - s] = 0;
-                if (!tip(h, r, left, !negative) || !tip(h, r, dots + 2, negative))
+                if (!tip(h, r, left, !negative) || !tip(h, r, dots + 2 + symmetric, negative))
                     return false;
             } else if (!tip(h, r, *s == '^' ? s + 1 : s, negative != (*s == '^')))
                 return false;
         }
     }
+    if (r->symmetric || r->split || r->left || r->right)
+        return h->format == COUNT && r->tips.len == 1 && r->excluded.len == 1 &&
+               !(r->right && r->left) && !r->first && r->limit == UINT64_MAX;
     if (h->upstream && h->format != REVIEW)
         return false;
     if (!r->tips.len && !r->excluded.len && (!log || !tip(h, r, "HEAD", false)))

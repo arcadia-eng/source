@@ -15,12 +15,12 @@ ENV.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
 
 def run(*args, data=b"", **env):
     p = subprocess.run(args, input=data, capture_output=True, env=ENV | env)
-    return p.returncode, p.stdout
+    return p.returncode, p.stdout, p.stderr
 
 
 def git(*args, **kwargs):
-    code, out = run("git", *args, **kwargs)
-    assert not code, args
+    code, out, err = run("git", *args, **kwargs)
+    assert not code, (args, err)
     return out
 
 
@@ -29,8 +29,8 @@ def native(*args):
     assert want == got, (args, want, got)
 
 
-def fallback(*args, want=None):
-    want = want or run("git", *args)
+def fallback(*args):
+    want = run("git", *args)
     assert run(SRC, *args, PATH="")[0] == 127, (args, "answered without Git")
     got = run(SRC, *args)
     assert want == got, (args, want, got)
@@ -43,7 +43,7 @@ def review(upstream):
     for i in range(0, len(fields), 4):
         want += [*fields[i:i + 4], b"%d" % (fields[i] in pushed)]
     got = run(SRC, *REVIEW, "--upstream=" + upstream, "HEAD", "--", PATH="")
-    assert got == (0, b"\0".join([*want, b""])), got
+    assert got == (0, b"\0".join([*want, b""]), b""), got
 
 
 def commit(name, when, *parents):
@@ -56,13 +56,26 @@ def commit(name, when, *parents):
     return Path(".git/objects") / oid[:2] / oid[2:]
 
 
-def answers():
+def ranges():
+    for a, b in (("topic", "HEAD"), ("HEAD", "topic"), ("HEAD", "HEAD"),
+                 ("x", "y"), ("right", "x"), ("x", "island")):
+        native("merge-base", "--is-ancestor", a, b)
+        native("rev-list", "--left-right", "--count", f"{a}...{b}")
+    native("rev-list", "--count", "HEAD")
     native("rev-list", "--count", "left..HEAD")
+    native("rev-list", "--count", "x..y")
+    native("rev-list", "--count", "x..left")
+    for flags in ([], ["--left-only"], ["--right-only"], ["--left-right", "--right-only"]):
+        native("rev-list", "--count", *flags, "left...HEAD")
+
+
+def answers():
+    ranges()
+    native("rev-list", "--count", "--first-parent", "HEAD")
     native("rev-list", "HEAD", "--not", "right")
     native("rev-list", "--first-parent", "-3", "HEAD")
     for a, b in (("x", "y"), ("HEAD", "left"), ("HEAD", "island")):
         native("merge-base", a, b)
-        native("merge-base", "--is-ancestor", b, a)
     native("log", "-n", "20", "--oneline")
     native("log", "-n", "20", "--format=raw")
     review("refs/heads/x")
@@ -71,6 +84,7 @@ def answers():
 def exercise(alg):
     global TREE
     git("init", "-q", "-b", "main", "--object-format=" + alg)
+    fallback("merge-base", "--is-ancestor", "HEAD", "HEAD")
     TREE = git("mktree").strip().decode()
     commit("root", 1)
     commit("left", 4, "root")
@@ -80,9 +94,13 @@ def exercise(alg):
     commit("y", 7, "right", "left")
     commit("topic", 5, "root")
     commit("main", 8, "x", "y", "topic")
+    fallback("merge-base", "--is-ancestor", "HEAD", "missing")
+    fallback("rev-list", "--left-right", "--count", "missing...HEAD")
+    ranges()
     git("commit-graph", "write", "--reachable", "--split=no-merge")
     commit("above", 2, "main")
     commit("main", 9, "above", "right")
+    fallback("rev-list", "--count", "HEAD..topic")
     if alg == "sha1":
         answers()
         git("commit-graph", "write", "--reachable", "--split=no-merge")
@@ -95,19 +113,20 @@ def exercise(alg):
 
 def refuse():
     count = ("rev-list", "--count", "HEAD")
-    want = run("git", *count)
     graph = Path(".git/objects/info/commit-graph")
     data = graph.read_bytes()
     graph.chmod(0o644)
     for bad in (data[:len(data) // 2], data[:-1], data[:8] + b"\xff" * 24 + data[32:]):
         graph.write_bytes(bad)
-        fallback(*count, want=want)
+        fallback(*count)
     graph.write_bytes(data)
     native(*count)
 
     for path in (".git/shallow", ".git/info/grafts"):
         Path(path).write_bytes(git("rev-parse", "x"))
         fallback(*count)
+        fallback("merge-base", "--is-ancestor", "root", "x")
+        fallback("rev-list", "--left-right", "--count", "x...y")
         Path(path).unlink()
 
     commit("deep", 4, "topic")
