@@ -42,7 +42,16 @@ struct object {
     object *next, *chain;
     source_oid oid;
     unsigned flags;
+    uint32_t path;
 };
+
+typedef struct {
+    object *obj;
+    size_t pos;
+    unsigned depth;
+} delta_base;
+
+enum { SLOTS = 8192, DELTA_MAX = 1 << 24 };
 
 typedef struct {
     object *first, **tail;
@@ -50,10 +59,11 @@ typedef struct {
     bool full_history;
     source_arena arena;
     object *buckets[BUCKETS];
+    delta_base bases[SLOTS];
 } graph;
 
 enum { QUIET, FORCE, DRY, UPSTREAM, REMOVE, ATOMIC, OPTIONS };
-enum { REPORT, DELETES, TRANSACTION, OFFSET, CAPS };
+enum { REPORT, DELETES, TRANSACTION, OFFSET, THIN, NO_THIN, CAPS };
 
 typedef struct {
     const char *lease;
@@ -163,7 +173,7 @@ static object *find_object(const graph *g, const source_oid *oid) {
     return NULL;
 }
 
-static bool enqueue(graph *g, const source_oid *oid, unsigned flags) {
+static bool enqueue(graph *g, const source_oid *oid, unsigned flags, uint32_t path) {
     object *found = find_object(g, oid);
     if (found) {
         if (flags == TREE && (found->flags & REMOTE)) found->flags |= SKIP;
@@ -176,6 +186,7 @@ static bool enqueue(graph *g, const source_oid *oid, unsigned flags) {
     o->chain = *head;
     o->oid = *oid;
     o->flags = flags;
+    o->path = path;
     *head = o;
     *g->tail = o;
     g->tail = &o->next;
@@ -183,16 +194,17 @@ static bool enqueue(graph *g, const source_oid *oid, unsigned flags) {
     return true;
 }
 
-static bool children(push *p, graph *g, source_obj_type type, const uint8_t *s, size_t n, unsigned remote) {
+static bool children(push *p, graph *g, source_obj_type type, const uint8_t *s, size_t n, const object *parent) {
+    unsigned remote = parent->flags & REMOTE;
     source_oid oid;
     if (type == SOURCE_OBJ_COMMIT) {
-        if (!source_refs_take_oid(&p->odb, &s, &n, "tree ", &oid) || !enqueue(g, &oid, remote | TREE)) return false;
+        if (!source_refs_take_oid(&p->odb, &s, &n, "tree ", &oid) || !enqueue(g, &oid, remote | TREE, 1)) return false;
         while (source_refs_take_oid(&p->odb, &s, &n, "parent ", &oid))
-            if (!enqueue(g, &oid, remote && !g->full_history ? REMOTE | SKIP : remote)) return false;
+            if (!enqueue(g, &oid, remote && !g->full_history ? REMOTE | SKIP : remote, 0)) return false;
         return true;
     }
     if (type == SOURCE_OBJ_TAG)
-        return source_refs_take_oid(&p->odb, &s, &n, "object ", &oid) && enqueue(g, &oid, remote);
+        return source_refs_take_oid(&p->odb, &s, &n, "object ", &oid) && enqueue(g, &oid, remote, 0);
     if (type != SOURCE_OBJ_TREE) return type == SOURCE_OBJ_BLOB;
     size_t raw = source_oid_rawsz(p->target.alg);
     oid.len = (uint8_t)raw;
@@ -202,7 +214,11 @@ static bool children(push *p, graph *g, source_obj_type type, const uint8_t *s, 
         size_t used = (size_t)(end - s) + 1 + raw;
         if (memcmp(s, "160000 ", 7)) {
             memcpy(oid.bytes, end + 1, raw);
-            if (!enqueue(g, &oid, remote | (*s == '4' || *s == '0' ? TREE : SKIP))) return false;
+            uint32_t path = parent->path;
+            const uint8_t *name = memchr(s, ' ', (size_t)(end - s));
+            if (!name) return false;
+            for (name++; name <= end; name++) path = (path ^ *name) * 16777619u;
+            if (!enqueue(g, &oid, remote | (*s == '4' || *s == '0' ? TREE : SKIP), path)) return false;
         }
         s += used;
         n -= used;
@@ -212,7 +228,7 @@ static bool children(push *p, graph *g, source_obj_type type, const uint8_t *s, 
 
 typedef struct {
     source_hash_ctx hash;
-    size_t pos;
+    size_t pos, sent;
 } pack_writer;
 
 static bool send_buffer(push *p) {
@@ -236,6 +252,79 @@ typedef struct {
 static inline __attribute__((always_inline)) void emit(bit_writer *w, unsigned value, unsigned width) {
     w->bits |= (uint64_t)value << w->used;
     w->used += width;
+}
+
+static uint8_t *put_bits(bit_writer *w, uint8_t *out, unsigned code, unsigned width) {
+    emit(w, reverse_code(code, width), width);
+    while (w->used >= 8) {
+        *out++ = (uint8_t)w->bits;
+        w->bits >>= 8;
+        w->used -= 8;
+    }
+    return out;
+}
+
+static size_t literal_block(uint8_t *dst, const uint8_t *data, size_t n, size_t best) {
+    unsigned weight[514] = {0}, parent[514] = {0};
+    for (size_t i = 0; i < n; i++) weight[data[i]]++;
+    weight[256] = 1;
+    weight[513] = UINT32_MAX;
+    unsigned nodes = 257;
+    for (;;) {
+        unsigned a = 513, b = 513;
+        for (unsigned i = 0; i < nodes; i++) {
+            if (!weight[i] || weight[i] >= weight[b]) continue;
+            if (weight[i] < weight[a]) {
+                b = a;
+                a = i;
+            } else b = i;
+        }
+        if (b == 513) break;
+        parent[a] = parent[b] = nodes;
+        weight[nodes++] = weight[a] + weight[b];
+        weight[a] = weight[b] = 0;
+    }
+    unsigned width[514] = {0}, codes[14] = {0};
+    while (nodes--) {
+        if (!parent[nodes]) continue;
+        unsigned bits = width[nodes] = width[parent[nodes]] + 1;
+        if (bits > 13) return best;
+        if (nodes < 257) codes[bits]++;
+    }
+    unsigned next = 0;
+    for (unsigned i = 1; i <= 13; i++) {
+        unsigned count = codes[i];
+        codes[i] = next;
+        next = (next + count) << 1;
+    }
+    uint8_t tmp[2048], *out = tmp;
+    bit_writer w = {.bits = 5 | (14 << 13), .used = 17};
+    for (unsigned i = 0; i < 18; i++) out = put_bits(&w, out, i && i != 16 ? 1 : 0, 3);
+    for (unsigned i = 0; i < 257;) {
+        unsigned bits = width[i];
+        if (bits) parent[i] = codes[bits]++;
+        unsigned run = 1;
+        if (!bits) while (run < 138 && !width[i + run]) run++;
+        if (run >= 3) {
+            bool large = run >= 11;
+            out = put_bits(&w, out, large ? 15 : 14, 4);
+            emit(&w, run - (large ? 11u : 3u), large ? 7 : 3);
+            i += run;
+        } else {
+            out = put_bits(&w, out, bits, 4);
+            i++;
+        }
+    }
+    out = put_bits(&w, out, 0, 4);
+    for (size_t i = 0; i <= n; i++) {
+        unsigned symbol = i < n ? data[i] : 256;
+        out = put_bits(&w, out, parent[symbol], width[symbol]);
+    }
+    if (w.used) *out++ = (uint8_t)w.bits;
+    size_t size = (size_t)(out - tmp);
+    if (size >= (best ? best : n + 5)) return best;
+    memcpy(dst, tmp, size);
+    return size;
 }
 
 static size_t fixed_block(uint8_t *dst, const uint8_t *data, size_t n, bool last) {
@@ -291,9 +380,10 @@ static size_t fixed_block(uint8_t *dst, const uint8_t *data, size_t n, bool last
     return written;
 }
 
-static bool entry(push *p, pack_writer *out, source_obj_type type, const uint8_t *data, size_t len) {
+static bool entry(push *p, pack_writer *out, source_obj_type type, const uint8_t *data, size_t len,
+                  const delta_base *from, size_t pos) {
     source_buf *b = &p->request;
-    uint8_t header[12];
+    uint8_t header[44];
     size_t n = 0;
     uint8_t byte = (uint8_t)(((unsigned)type << 4) | (len & 15));
     for (size_t size = len >> 4; size; size >>= 7) {
@@ -301,6 +391,21 @@ static bool entry(push *p, pack_writer *out, source_obj_type type, const uint8_t
         byte = (uint8_t)(size & 127);
     }
     header[n++] = byte;
+    if (type == SOURCE_OBJ_REF_DELTA) {
+        size_t raw = from->obj->oid.len;
+        memcpy(header + n, from->obj->oid.bytes, raw);
+        n += raw;
+    } else if (type == SOURCE_OBJ_OFS_DELTA) {
+        size_t distance = pos - from->pos;
+        uint8_t buf[10], *end = buf + sizeof buf, *start = end;
+        *--start = (uint8_t)(distance & 127);
+        while ((distance >>= 7)) {
+            distance--;
+            *--start = (uint8_t)(distance | 128);
+        }
+        memcpy(header + n, start, (size_t)(end - start));
+        n += (size_t)(end - start);
+    }
     header[n++] = 0x78;
     header[n++] = 1;
     if (source_buf_append(b, header, n)) return false;
@@ -311,6 +416,8 @@ static bool entry(push *p, pack_writer *out, source_obj_type type, const uint8_t
         if (source_buf_reserve(b, k + 5)) return false;
         uint8_t *dst = (uint8_t *)b->data + b->len;
         size_t size = k >= 128 ? fixed_block(dst, data, k, k == len) : 0;
+        if (len >= 128 && len <= 1024 && type >= SOURCE_OBJ_OFS_DELTA)
+            size = literal_block(dst, data, k, size);
         if (size) b->len += size;
         else {
             dst[0] = k == len;
@@ -323,6 +430,7 @@ static bool entry(push *p, pack_writer *out, source_obj_type type, const uint8_t
         }
         if (out && !p->http && b->len >= 65536) {
             source_hash_update(&out->hash, b->data + out->pos, b->len - out->pos);
+            out->sent += b->len - out->pos;
             if (!send_buffer(p)) return false;
             out->pos = 0;
         }
@@ -382,10 +490,11 @@ static bool walk(push *p, graph *g) {
             if (remote) continue;
             return false;
         }
-        bool ok = children(p, g, type, data, len, remote);
-        if (ok && !remote && !p->opt[DRY] &&
+        bool ok = children(p, g, type, data, len, o);
+        if (len > DELTA_MAX) o->path = 0;
+        if (ok && !remote && !p->opt[DRY] && (!o->path || len < 512) &&
             (p->http || (len <= 65536 && p->request.len < 65536))) {
-            ok = entry(p, NULL, type, data, len);
+            ok = entry(p, NULL, type, data, len, NULL, 0);
             o->flags |= PACKED;
         }
         free(data);
@@ -466,6 +575,89 @@ static const source_pack *complete_pack(push *p) {
     return pack;
 }
 
+static unsigned chunk(const uint8_t *p) {
+    uint64_t a, b;
+    memcpy(&a, p, 8);
+    memcpy(&b, p + 8, 8);
+    return (unsigned)(((a ^ b) * UINT64_C(11400714819323198485)) >> 48);
+}
+
+static uint8_t *delta_size(uint8_t *dst, size_t n) {
+    while (n >= 128) {
+        *dst++ = (uint8_t)(n | 128);
+        n >>= 7;
+    }
+    *dst++ = (uint8_t)n;
+    return dst;
+}
+
+typedef struct {
+    uint32_t table[65536];
+    uint8_t bytes[];
+} delta_buffer;
+
+static size_t encode_delta(delta_buffer *buf, const uint8_t *src, size_t size, const uint8_t *data, size_t len) {
+    uint8_t *dst = buf->bytes, *end = dst + len * 3 / 4;
+    uint8_t *out = delta_size(delta_size(dst, size), len);
+    for (size_t i = size / 16; i; i--) {
+        size_t off = (i - 1) * 16;
+        buf->table[chunk(src + off)] = (uint32_t)off;
+    }
+    size_t i = 0, start = 0;
+    for (;;) {
+        size_t off = 0;
+        while (i + 16 <= len) {
+            off = buf->table[chunk(data + i)];
+            if (!memcmp(src + off, data + i, 16)) break;
+            i++;
+        }
+        if (i + 16 > len) i = len;
+        else while (i > start && off && data[i - 1] == src[off - 1]) {
+            i--;
+            off--;
+        }
+        while (start < i) {
+            size_t n = i - start > 127 ? 127 : i - start;
+            if ((size_t)(end - out) <= n) return 0;
+            *out++ = (uint8_t)n;
+            memcpy(out, data + start, n);
+            out += n;
+            start += n;
+        }
+        if (i == len) return (size_t)(out - dst);
+        size_t n = 16;
+        while (i + n < len && off + n < size && data[i + n] == src[off + n]) n++;
+        if (n == DELTA_MAX) n--;
+        i += n;
+        start = i;
+        uint8_t *op = out++;
+        *op = 128;
+        uint64_t fields = off | ((uint64_t)(n == 65536 ? 0 : n) << 32);
+        for (unsigned bit = 1; fields; fields >>= 8, bit <<= 1) {
+            if (!(fields & 255)) continue;
+            *op |= (uint8_t)bit;
+            *out++ = (uint8_t)fields;
+        }
+        if (out > end) return 0;
+    }
+}
+
+static size_t try_delta(push *p, const object *from, source_obj_type type, const uint8_t *data,
+                        size_t len, delta_buffer **delta) {
+    uint64_t size;
+    if (type == SOURCE_OBJ_BLOB && (source_odb_blob_size(&p->odb, &from->oid, &size) || size > DELTA_MAX)) return 0;
+    uint8_t *src;
+    size_t n, used = 0;
+    source_obj_type kind;
+    if (source_odb_read(&p->odb, &from->oid, &kind, &src, &n)) return 0;
+    if (kind == type && n >= 512 && n <= DELTA_MAX) {
+        *delta = calloc(1, sizeof **delta + len * 3 / 4 + 8);
+        if (*delta) used = encode_delta(*delta, src, n, data, len);
+    }
+    free(src);
+    return used;
+}
+
 static bool pack(push *p) {
     source_buf *b = &p->request;
     pack_writer out = {.pos = b->len};
@@ -479,12 +671,26 @@ static bool pack(push *p) {
     source_put_be32((uint8_t *)b->data + out.pos + 8, p->objects.pending);
     source_hash_init(&out.hash, p->target.alg, false);
     for (object *o = p->objects.first; o; o = o->next) {
-        if (o->flags & (REMOTE | PACKED)) continue;
+        delta_base *slot = &p->objects.bases[o->path % SLOTS];
+        if (o->flags & REMOTE) {
+            if (o->path && !slot->obj && !p->cap[NO_THIN] && (p->cap[OFFSET] || p->cap[THIN])) slot->obj = o;
+            continue;
+        }
+        if (o->flags & PACKED) continue;
         uint8_t *data;
         size_t len;
         source_obj_type type;
         if (!read_object(p, &o->oid, &type, &data, &len)) return false;
-        bool ok = entry(p, &out, type, data, len);
+        size_t pos = out.sent + b->len - out.pos;
+        delta_buffer *delta = NULL;
+        size_t used = 0;
+        bool eligible = o->path && len >= 512 && len <= DELTA_MAX;
+        if (eligible && slot->obj && slot->obj->path == o->path && slot->depth < 16)
+            used = try_delta(p, slot->obj, type, data, len, &delta);
+        if (used) type = slot->pos ? SOURCE_OBJ_OFS_DELTA : SOURCE_OBJ_REF_DELTA;
+        bool ok = entry(p, &out, type, used ? delta->bytes : data, used ? used : len, slot, pos);
+        if (eligible && p->cap[OFFSET]) *slot = (delta_base){o, pos, used ? slot->depth + 1 : 0};
+        free(delta);
         free(data);
         if (!ok) return false;
     }
@@ -618,7 +824,7 @@ static bool receive(push *p, bool status) {
         if (caps < line + n) {
             ++caps;
             for (char *s; (s = strsep(&caps, " \n"));) {
-                int k = source_word_index(s, "report-status\0delete-refs\0atomic\0ofs-delta\0");
+                int k = source_word_index(s, "report-status\0delete-refs\0atomic\0ofs-delta\0thin-pack\0no-thin\0");
                 if (k >= 0) p->cap[k] = true;
                 else if (starts(s, "object-format=")) {
                     if (strcmp(s + 14, source_hash_name(p->target.alg))) return false;
@@ -627,7 +833,7 @@ static bool receive(push *p, bool status) {
             }
         }
         source_trim_ws_end(name);
-        if (!source_oid_is_zero(&oid) && !enqueue(&p->objects, &oid, REMOTE)) return false;
+        if (!source_oid_is_zero(&oid) && !enqueue(&p->objects, &oid, REMOTE, 0)) return false;
         if (p->opt[REMOVE]) {
             const char *short_name = starts(name, HEADS) ? name + HEADS_LEN :
                                      starts(name, TAGS) ? name + sizeof TAGS - 1 : NULL;
@@ -823,7 +1029,7 @@ static int execute(push *p, bool atomic) {
             } else if (!walk(p, g)) return SOURCE_ERR_FALLBACK;
         }
         for (update *u = p->refs; u < p->end; u++)
-            if (!u->ok && !source_oid_is_zero(&u->tip) && !enqueue(g, &u->tip, LOCAL)) return 1;
+            if (!u->ok && !source_oid_is_zero(&u->tip) && !enqueue(g, &u->tip, LOCAL, 0)) return 1;
         if (p->opt[DRY] && !walk(p, g)) return source_error(p->json, "Cannot read local objects", 1);
     }
     if (!b->len || p->opt[DRY]) {

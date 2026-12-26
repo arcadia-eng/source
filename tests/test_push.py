@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import zlib
 
 
 def git(repo, *args):
@@ -32,6 +33,18 @@ class Receive(http.server.BaseHTTPRequestHandler):
         self.server.clients.append(self.client_address)
         self.server.requests.append((route, post, auth))
         data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if route == "/delta":
+            env = dict(os.environ, GIT_PROJECT_ROOT=str(self.server.repo.parent), GIT_HTTP_EXPORT_ALL="1",
+                       REQUEST_METHOD=self.command, PATH_INFO=self.path.split("?")[0],
+                       QUERY_STRING=self.path.partition("?")[2], CONTENT_LENGTH=str(len(data)),
+                       CONTENT_TYPE=self.headers.get("Content-Type", ""))
+            if post:
+                self.server.post = data
+            response = subprocess.check_output(["git", "http-backend"], input=data, env=env)
+            headers, body = response.split(b"\r\n\r\n", 1)
+            kind = headers.split(b"Content-Type: ")[1].split(b"\r\n")[0].decode()
+            self.reply(200, "Content-Type", kind, body)
+            return
         if route in ("/private", "/move") and auth != basic("right"):
             self.reply(401, "WWW-Authenticate", 'Basic realm="push"')
             return
@@ -112,8 +125,68 @@ def act_push(src, repo, remote, server, base, new):
     shim.unlink()
 
 
+def check_deltas(post, raw, count):
+    pack = post[post.index(b"PACK"):]
+    entries = pack[12:]
+    depths = {}
+    for _ in range(int.from_bytes(pack[8:12], "big")):
+        start = len(pack) - len(entries)
+        kind = entries[0] >> 4 & 7
+        pos = 0
+        while entries[pos] & 128:
+            pos += 1
+        pos += 1
+        if kind == 7:
+            depths[start] = 1
+            pos += raw
+        elif kind == 6:
+            distance = entries[pos] & 127
+            while entries[pos] & 128:
+                pos += 1
+                distance = (distance + 1) * 128 + (entries[pos] & 127)
+            pos += 1
+            depths[start] = depths[start - distance] + 1
+        stream = zlib.decompressobj()
+        stream.decompress(entries[pos:])
+        entries = stream.unused_data
+    assert len(entries) == raw
+    assert sorted(depths.values()) == sorted(list(range(1, count + 1)) * 2), depths
+
+
+def delta_push(src, root, fmt, url, server):
+    repo, remote, checkout = root / "edits", root / "delta", root / "checkout"
+    checkout.mkdir()
+    git(root, "init", "-q", "-b", "main", "--object-format=" + fmt, repo)
+    git(root, "init", "-q", "-b", "main", "--object-format=" + fmt, "--bare", remote)
+    git(remote, "config", "http.receivepack", "true")
+    git(repo, "remote", "add", "origin", url + "/delta" if url else remote)
+    folder = repo / "nested"
+    folder.mkdir()
+    for i in range(20):
+        (folder / str(i)).touch()
+    data = bytearray(random.Random(3316).randbytes(256 * 1024))
+    edit = random.Random(7).randbytes(128).hex().encode()
+    for count in (0, 1, 3):
+        for i in range(max(count, 1)):
+            if count:
+                pos = (i + count) * 32767
+                data[pos:pos + 5] = edit
+            (folder / "data").write_bytes(data)
+            git(repo, "add", "nested")
+            git(repo, "commit", "-qm", "edit")
+        subprocess.run([src, "-C", repo, "push", "--quiet", "origin", "main"], check=True,
+                       env=dict(os.environ, PATH=""), timeout=30)
+        git(remote, "fsck", "--full", "--strict")
+        git(remote, "--work-tree=" + str(checkout), "checkout", "-f", "main", "--", "nested/data")
+        assert (checkout / "nested/data").read_bytes() == data
+        if count and server:
+            assert len(server.post) < len(data) // 20, len(server.post)
+            check_deltas(server.post, len(git(repo, "rev-parse", "HEAD")) // 2, count)
+
+
 def exercise(src, root, fmt, server=None, other=None):
     url = start(server, root / "remote") if server else None
+    delta_push(src, root, fmt, url, server)
     repo, remote = root / "client", root / "remote"
     for directory, extra in ((repo, []), (remote, ["--bare"])):
         git(root, "init", "-q", "-b", "main", "--object-format=" + fmt, *extra, directory)
