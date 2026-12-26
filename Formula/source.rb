@@ -1,8 +1,8 @@
 class Source < Formula
   desc "Create Git worktrees with copy-on-write files"
   homepage "https://source.arcadia.is"
-  url "https://github.com/arcadia-eng/source/releases/download/v0.3.0/source-0.3.0.tar.gz"
-  sha256 "2935a5e13df5f758359189f7f401ba0943757e570a116afa2f2f9154edb9be56"
+  url "https://github.com/arcadia-eng/source/releases/download/v0.4.0/source-0.4.0.tar.gz"
+  sha256 "fbd898b0df2b8745a3b7ff40f458b309f293de997112cdbb6e68037ecfb6d0ee"
   license "MIT"
   head "https://github.com/arcadia-eng/source.git", branch: "main"
 
