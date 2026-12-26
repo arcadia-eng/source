@@ -670,7 +670,8 @@ static bool listed(const advertised *ref, bool store_tag) {
 
 static bool list_refs(source_clone *c) {
     command("ls-refs");
-    if (c) {
+    bool single = c && c->single && c->branch;
+    if (c && !single) {
         emit("symrefs", "");
         emit("unborn", "");
         emit("ref-prefix ", "HEAD");
@@ -739,6 +740,15 @@ static bool list_refs(source_clone *c) {
     }
     for (advertised *ref = heads; ref; ref = ref->next)
         if ((!spec || eq(spec, ref->name)) && !listed(ref, false)) return false;
+    if (single && !count) {
+        for (advertised **p = &tags; *p; p = &(*p)->next) {
+            advertised *tag = *p;
+            if (!eq(tag->name + 10, c->branch)) continue;
+            *p = tag->next;
+            return listed(tag, true);
+        }
+        return false;
+    }
     return true;
 }
 

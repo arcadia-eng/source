@@ -84,7 +84,7 @@ void source_pack_writer_abort(source_pack_writer *w) {
 static int create_temp(temp_file *f, const char *dir, const char *name) {
     if (source_path_join(f->path, sizeof(f->path), dir, name)) return SOURCE_ERR_IO;
     f->fd = mkostemp(f->path, O_CLOEXEC);
-    return f->fd < 0 || fchmod(f->fd, 0644) ? SOURCE_ERR_IO : SOURCE_OK;
+    return f->fd < 0 ? SOURCE_ERR_IO : SOURCE_OK;
 }
 
 int source_pack_writer_begin(source_pack_writer **out, const char *objects_dir, source_hash_alg alg) {
