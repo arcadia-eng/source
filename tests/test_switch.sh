@@ -222,3 +222,77 @@ if [ -e A ]; then
     "$bin" switch -q main 2>/dev/null || test "$(git symbolic-ref HEAD)" = refs/heads/both
     test "$(cat a)" = keep
 fi
+
+native_switch() {
+    PATH="" "$bin" switch -q "$@"
+}
+
+for format in sha1 sha256; do
+    git init -qb main --object-format="$format" "$tmp/$format"
+    cd "$tmp/$format"
+    echo base >file
+    echo keep >keep
+    git add .
+    git commit -qm base
+    base=$(git rev-parse HEAD)
+    git branch old
+    echo next >file
+    git commit -qam next
+    tip=$(git rev-parse HEAD)
+    git update-ref refs/remotes/origin/old "$base"
+    git pack-refs --all
+    echo staged >keep
+    git add keep
+    echo local >keep
+    cp .git/index ../before
+    native_switch -c nested/new
+    test "$(git symbolic-ref HEAD)" = refs/heads/nested/new
+    test "$(git reflog -1 --format=%gs nested/new)" = 'branch: Created from HEAD'
+    native_switch --detach
+    test "$(cat .git/HEAD)" = "$tip"
+    test "$(git reflog -1 --format=%gs)" = 'checkout: moving from nested/new to HEAD'
+    native_switch -
+    test "$(git symbolic-ref HEAD)" = refs/heads/nested/new
+    cmp ../before .git/index
+    git worktree add -q "../linked-$format" main
+    echo dirty >file
+    cp .git/logs/HEAD ../before-log
+    for args in '-c old' '-C main old' '--create lost old' '-C nested/new old' '-d old'; do
+        rc=0
+        native_switch $args 2>/dev/null || rc=$?
+        case "$args" in
+            '-c old'|'-C main old') test "$rc" = 128 ;;
+            *) test "$rc" = 1 ;;
+        esac
+    done
+    test "$(git symbolic-ref HEAD)" = refs/heads/nested/new
+    test "$(git rev-parse main)" = "$tip"
+    test "$(git rev-parse old)" = "$base"
+    test ! -f .git/refs/heads/lost
+    test "$(cat file)" = dirty
+    cmp ../before-log .git/logs/HEAD
+    cmp ../before .git/index
+    echo next >file
+    if [ "$(uname -s)" = Darwin ]; then
+        chflags uchg .git/refs/heads/nested/new
+        rc=0
+        native_switch -C nested/new old 2>/dev/null || rc=$?
+        chflags nouchg .git/refs/heads/nested/new
+        test "$rc" = 1
+        test "$(git rev-parse HEAD)" = "$tip"
+        test "$(cat file)" = next
+        cmp ../before-log .git/logs/HEAD
+        cmp ../before .git/index
+    fi
+    native_switch -C nested/new origin/old
+    test "$(cat file)" = base
+    test "$(git reflog -1 --format=%gs nested/new)" = 'branch: Reset to origin/old'
+    native_switch -d "$tip"
+    test "$(cat .git/HEAD)" = "$tip"
+    native_switch --force-create old main
+    test "$(git rev-parse old)" = "$tip"
+    native_switch --create other nested/new
+    test "$(git rev-parse HEAD)" = "$base"
+    test "$(cat keep)" = local
+    test "$(git show :keep)" = staged
+done

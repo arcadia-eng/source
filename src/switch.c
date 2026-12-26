@@ -40,14 +40,17 @@ struct directory {
     bool created, prune;
 };
 
-enum { INDEX, INDEX_LOCK, HEAD_LOCK, HEAD_FILE, HEAD_LOG, SWITCH_PATHS };
+enum { INDEX, INDEX_LOCK, HEAD_FILE, HEAD_LOCK, HEAD_LOG, SWITCH_PATHS };
 
 typedef struct {
     const source_repo *repo;
-    const char *ref;
+    const char *branch, *start;
+    enum { SWITCH, CREATE, RESET, DETACH } mode;
+    char ref[SOURCE_PATH_MAX];
+    bool current;
     char cwd[SOURCE_PATH_MAX];
     char path[SWITCH_PATHS][SOURCE_PATH_MAX];
-    int index_fd;
+    int index_fd, head_fd;
     source_config_extra extra;
     source_oid head, target;
     directory *dirs;
@@ -518,36 +521,28 @@ static void *verify_index(void *arg) {
 
 static int preflight(switch_state *state, source_odb *odb, const source_oid *from, const source_oid *to,
                      const source_index *idx, source_diff *diff) {
-    if (idx->has_split_or_sparse || idx->has_unmerged) return SOURCE_ERR_FALLBACK;
-    index_check check = {.index = idx, .alg = odb->hash_alg};
-    pthread_t verifier;
-    bool parallel = idx->mmap_len >= 262144 && !pthread_create(&verifier, NULL, verify_index, &check);
-    if (!parallel) verify_index(&check);
-    int rc = SOURCE_ERR_FALLBACK;
-    if (source_tree_diff(odb, from, to, idx, diff)) goto done;
+    if (source_tree_diff(odb, from, to, idx, diff)) return SOURCE_ERR_FALLBACK;
     for (size_t i = 0; i < idx->count; i++) {
         const source_index_entry *e = &idx->entries[i];
-        if (!indexable(e) || (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) goto done;
+        if (!indexable(e) || (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) return SOURCE_ERR_FALLBACK;
     }
     if (state->ignore_case && !distinct_targets(diff, idx)) {
         fprintf(stderr, "case-insensitive path conflict during switch\n");
-        rc = SOURCE_ERR_EXISTS;
-        goto done;
+        return SOURCE_ERR_EXISTS;
     }
-    if (!attributes_safe(".gitattributes", idx)) goto done;
+    if (!attributes_safe(".gitattributes", idx)) return SOURCE_ERR_FALLBACK;
     for (size_t i = 0; i < diff->count; i++) {
         const source_change *c = &diff->items[i];
         if (!supported(c->kind == SOURCE_DELETE ? &c->before : &c->after) ||
-            (i && strcmp(diff->items[i - 1].after.path, c->after.path) >= 0)) goto done;
+            (i && strcmp(diff->items[i - 1].after.path, c->after.path) >= 0)) return SOURCE_ERR_FALLBACK;
     }
-    rc = SOURCE_OK;
-done:
-    if (parallel) pthread_join(verifier, NULL);
-    return check.valid ? rc : SOURCE_ERR_FORMAT;
+    return SOURCE_OK;
 }
 
 static int check_branch(const switch_state *state) {
-    int rc = source_refs_check_worktrees(state->repo->common_dir, state->ref, !state->extra.common_bare, NULL, NULL, NULL);
+    if (state->mode == DETACH) return 0;
+    int rc = source_refs_check_worktrees(state->repo->common_dir, state->ref,
+        !state->extra.common_bare && !state->current, NULL, NULL, NULL);
     if (rc == SOURCE_ERR_EXISTS) {
         fprintf(stderr, "fatal: '%s' is already checked out in another worktree\n", state->ref + 11);
         return 128;
@@ -559,59 +554,160 @@ static int check_branch(const switch_state *state) {
     return SOURCE_OK;
 }
 
-static bool resolve_target(const switch_state *state, source_hash_alg alg, source_oid *oid) {
+static bool resolve_start(switch_state *state, source_odb *odb, const char *name) {
+    source_oid *oid = &state->target;
+    if (!source_oid_from_hex(name, strlen(name), odb->hash_alg, oid)) return !source_refs_peel_tip(odb, oid);
+    if (!source_refs_is_valid_branch_name(name)) return false;
     const source_repo *repo = state->repo;
-    return !source_read_symref_joined(repo->common_dir, state->ref, NULL, 0) &&
-        !source_refs_resolve_ref(repo->git_dir, repo->common_dir, alg, state->ref, oid);
+    bool found = false;
+    const char *prefixes = !strncmp(name, "refs/", 5) ? "\0" :
+        "refs/\0refs/tags/\0refs/heads/\0refs/remotes/\0";
+    const char *p = prefixes;
+    do {
+        char ref[SOURCE_PATH_MAX];
+        if (snprintf(ref, sizeof(ref), "%s%s", p, name) >= SOURCE_PATH_MAX) return false;
+        p += strlen(p) + 1;
+        int rc = source_refs_resolve_ref(repo->git_dir, repo->common_dir, odb->hash_alg, ref, oid);
+        if (rc == SOURCE_ERR_NOTFOUND) continue;
+        if (rc || found) return false;
+        found = true;
+    } while (*p);
+    return found && !source_refs_peel_tip(odb, oid);
+}
+
+static bool previous_branch(switch_state *state) {
+    char *log = source_read_joined_trimmed_alloc(state->repo->git_dir, "logs/HEAD");
+    if (!log) return false;
+    char *from = NULL, *line = log, *entry;
+    while ((entry = strsep(&line, "\n"))) {
+        char *msg = strchr(entry, '\t');
+        if (msg && !strncmp(msg, "\tcheckout: moving from ", 23)) from = msg + 23;
+    }
+    char *to = from ? strstr(from, " to ") : NULL;
+    if (to) *to = 0;
+    bool ok = to && source_refs_is_valid_branch_name(from) &&
+              !source_path_join(state->ref, sizeof(state->ref), "refs/heads", from);
+    free(log);
+    state->branch = state->ref + 11;
+    return ok;
+}
+
+static bool ref_path(char *path, const char *dir, const char *prefix, const char *ref) {
+    if (snprintf(path, SOURCE_PATH_MAX, "%s/%s%s", dir, prefix, ref) >= SOURCE_PATH_MAX) return false;
+    for (char *p = path + strlen(dir) + 1; (p = strchr(p, '/')); p++) {
+        *p = 0;
+        struct stat st;
+        if (lstat(path, &st) ? errno != ENOENT || mkdirat(AT_FDCWD, path, 0777) : !S_ISDIR(st.st_mode)) return false;
+        *p = '/';
+    }
+    return true;
+}
+
+static bool regular_file(int fd) {
+    struct stat st;
+    return !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1;
+}
+
+static int open_log(const switch_state *state, const char *path) {
+    bool create = state->extra.log_all_ref_updates_explicit ? state->extra.log_all_ref_updates : !state->extra.common_bare;
+    int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (create ? O_CREAT : 0), 0666);
+    if (fd < 0) return !create && errno == ENOENT ? -1 : -2;
+    if (regular_file(fd)) return fd;
+    close(fd);
+    return -2;
 }
 
 static int create_lock(const char *path) {
     return open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0666);
 }
 
-static int exchange_index(const switch_state *state) {
-    return move_file(AT_FDCWD, state->path[INDEX_LOCK], AT_FDCWD, state->path[INDEX], true);
+static int exchange(switch_state *state, int file) {
+    return move_file(AT_FDCWD, state->path[file + 1], AT_FDCWD, state->path[file], true);
 }
 
-static int checkout(source_odb *odb, const source_index *idx, source_diff *diff,
-                    switch_state *state, const char *sym) {
+static SWITCH_SETUP int plan_switch(switch_state *state, source_odb *odb, const source_index *idx,
+                                     source_diff *diff, char *sym) {
+    const source_repo *repo = state->repo;
+    source_hash_alg alg = odb->hash_alg;
+    if (source_refs_read_head(repo->git_dir, repo->common_dir, alg, &state->head, sym, SOURCE_PATH_MAX))
+        return SOURCE_ERR_FALLBACK;
+    bool previous = state->mode == SWITCH && !strcmp(state->branch, "-");
+    if (state->branch) {
+        if (previous) {
+            if (!previous_branch(state)) return SOURCE_ERR_FALLBACK;
+        } else if (!source_refs_is_valid_branch_name(state->branch) ||
+            source_path_join(state->ref, sizeof(state->ref), "refs/heads", state->branch)) return SOURCE_ERR_FALLBACK;
+        state->current = !strcmp(sym, state->ref);
+        if (state->current && (state->mode == SWITCH || strcmp(repo->git_dir, repo->common_dir))) return SOURCE_ERR_FALLBACK;
+    }
+    const char *start = previous ? state->branch : state->mode == SWITCH ? state->ref : state->start;
+    if (!strcmp(start, "HEAD")) state->target = state->head;
+    else if (!resolve_start(state, odb, start)) return SOURCE_ERR_FALLBACK;
+    int rc = check_branch(state);
+    if (rc) return rc;
+    source_oid from, to;
+    if (source_refs_commit_tree(odb, &state->head, &from, NULL, NULL)) return SOURCE_ERR_FALLBACK;
+    if (source_oid_eq(&state->head, &state->target)) return 0;
+    if (source_refs_commit_tree(odb, &state->target, &to, NULL, NULL)) return SOURCE_ERR_FALLBACK;
+    return preflight(state, odb, &from, &to, idx, diff);
+}
+
+static int checkout(source_odb *odb, const source_index *idx, source_diff *diff, switch_state *state) {
     switch_work work = {.state = state, .odb = odb, .index = idx, .diff = diff};
     int rc = SOURCE_ERR_FALLBACK;
     const source_repo *repo = state->repo;
-    const char *head = state->path[HEAD_FILE], *log = state->path[HEAD_LOG];
-    char target_lock[SOURCE_PATH_MAX];
-    int log_fd = -1, guard = -1;
+    const char *log = state->path[HEAD_LOG];
+    char target_lock[SOURCE_PATH_MAX], branch_path[SOURCE_PATH_MAX], branch_log[SOURCE_PATH_MAX];
+    int log_fd = -1, branch_fd = -1, guard = -1;
     bool locked_target = false;
     source_buf ident = {0};
-    source_buf line = {0};
     char stage[] = ".source-XXXXXX";
     bool staged = false;
-    if (snprintf(target_lock, sizeof(target_lock), "%s/%s.lock", repo->common_dir, state->ref) >= SOURCE_PATH_MAX)
-        goto done;
-    log_fd = open(log, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (log_fd < 0 && errno != ENOENT) goto done;
-    if (log_fd >= 0) {
-        char old[65], target[65];
-        struct stat st;
-        source_oid_to_hex(&state->head, old);
-        source_oid_to_hex(&state->target, target);
-        if (fstat(log_fd, &st) || !S_ISREG(st.st_mode) ||
-            !committer_ident(&state->extra, &ident) ||
-            source_buf_appendf(&line, "%s %s %s\tcheckout: moving from %s to %s\n", old, target, ident.data,
-                !strncmp(sym, "refs/heads/", 11) ? sym + 11 : old, state->ref + 11)) goto done;
-    }
-    int fd = create_lock(target_lock);
-    if (fd < 0) {
-        if (errno == EEXIST) {
+    char old[65], target[65], prior[65];
+    index_check check = {.index = idx, .alg = odb->hash_alg};
+    pthread_t verifier;
+    bool parallel = idx->mmap_len >= 262144 && !pthread_create(&verifier, NULL, verify_index, &check);
+    if (!parallel) verify_index(&check);
+    char sym[SOURCE_PATH_MAX];
+    rc = plan_switch(state, odb, idx, diff, sym);
+    if (rc || (!*sym && state->mode == DETACH && source_oid_eq(&state->head, &state->target))) goto done;
+    rc = SOURCE_ERR_FALLBACK;
+    source_oid_to_hex(&state->head, old);
+    source_oid_to_hex(&state->target, target);
+    bool create = state->mode == CREATE || state->mode == RESET;
+    const char *action = NULL;
+    if (state->mode != DETACH) {
+        if (!ref_path(branch_path, repo->common_dir, "", state->ref) ||
+            snprintf(target_lock, sizeof(target_lock), "%s.lock", branch_path) >= SOURCE_PATH_MAX) goto done;
+        int fd = create_lock(target_lock);
+        if (fd < 0) {
             perror(target_lock);
             rc = 1;
+            goto done;
         }
-        goto done;
+        locked_target = true;
+        bool ready = !create || dprintf(fd, "%s\n", target) > 0;
+        if (close(fd) || !ready || source_read_symref_joined(repo->common_dir, state->ref, NULL, 0)) goto done;
+        source_oid current;
+        int found = source_refs_resolve_ref(repo->git_dir, repo->common_dir, odb->hash_alg, state->ref, &current);
+        if (!create) {
+            if (found || !source_oid_eq(&current, &state->target)) goto done;
+        } else {
+            if (!found && state->mode == CREATE) {
+                fprintf(stderr, "fatal: a branch named '%s' already exists\n", state->branch);
+                rc = 128;
+                goto done;
+            }
+            if (found && (found != SOURCE_ERR_NOTFOUND || !access(branch_path, F_OK) || errno != ENOENT ||
+                !source_scan_packed_refs(repo->common_dir, state->ref, 1, 0, NULL))) goto done;
+            if (found) source_oid_zero_hex(odb->hash_alg, prior);
+            else source_oid_to_hex(&current, prior);
+            action = found ? "Created from" : "Reset to";
+        }
     }
-    locked_target = true;
-    close(fd);
-    source_oid current;
-    if (!resolve_target(state, odb->hash_alg, &current) || !source_oid_eq(&current, &state->target)) goto done;
+    if (!committer_ident(&state->extra, &ident)) goto done;
+    if (dprintf(state->head_fd, state->mode == DETACH ? "%s\n" : "ref: %s\n",
+                state->mode == DETACH ? target : state->ref) < 0) goto done;
     if (diff->count) {
         work.files = calloc(diff->count, sizeof(*work.files));
         if (!work.files || !mkdtemp(stage)) goto done;
@@ -623,20 +719,28 @@ static int checkout(source_odb *odb, const source_index *idx, source_diff *diff,
         rc = run_phase(&work, STAGE);
         if (rc) goto done;
     }
+    if (parallel) pthread_join(verifier, NULL);
+    parallel = false;
     rc = 1;
+    if (!check.valid) goto done;
     char registration[SOURCE_PATH_MAX];
     if (cancelled || source_path_join(registration, sizeof(registration), repo->common_dir, "source-worktree.lock"))
         goto done;
     guard = open(registration, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0666);
-    struct stat lock_stat;
-    if (guard < 0 || fstat(guard, &lock_stat) || !S_ISREG(lock_stat.st_mode) || lock_stat.st_nlink != 1 ||
-        flock(guard, LOCK_EX)) {
+    if (guard < 0 || !regular_file(guard) || flock(guard, LOCK_EX)) {
         fprintf(stderr, "cannot lock worktree registration at %s\n", registration);
         goto done;
     }
     rc = check_branch(state);
     if (rc) goto done;
     rc = 1;
+    log_fd = open_log(state, log);
+    if (log_fd == -2) goto done;
+    if (create && strcmp(prior, target)) {
+        if (!ref_path(branch_log, repo->common_dir, "logs/", state->ref)) goto done;
+        branch_fd = open_log(state, branch_log);
+        if (branch_fd == -2) goto done;
+    }
     if ((diff->count && run_phase(&work, INSTALL)) || cancelled) goto done;
     if (diff->count && update_index(state, idx, diff, odb->hash_alg)) {
         fprintf(stderr, "cannot write index\n");
@@ -644,23 +748,33 @@ static int checkout(source_odb *odb, const source_index *idx, source_diff *diff,
     }
     int closed = close(state->index_fd);
     state->index_fd = -1;
-    if (cancelled) goto done;
-    if (closed || (diff->count && exchange_index(state))) {
-        perror(state->path[INDEX]);
-        goto done;
-    }
-    if (cancelled || rename(state->path[HEAD_LOCK], head)) {
-        if (!cancelled) perror(head);
-        if (diff->count && exchange_index(state)) {
-            fprintf(stderr, "cannot restore index, original at %s\n", state->path[INDEX_LOCK]);
-            state->path[INDEX_LOCK][0] = 0;
+    if (closed) goto done;
+    int first = diff->count ? INDEX : HEAD_FILE;
+    int slot = first;
+    while (slot <= HEAD_FILE && !cancelled && !exchange(state, slot)) slot += 2;
+    if (slot <= HEAD_FILE || (create && (cancelled || rename(target_lock, branch_path)))) {
+        if (!cancelled) perror(slot <= HEAD_FILE ? state->path[slot] : branch_path);
+        while ((slot -= 2) >= first) {
+            if (exchange(state, slot)) {
+                fprintf(stderr, "cannot restore %s, original at %s\n", state->path[slot], state->path[slot + 1]);
+                state->path[slot + 1][0] = 0;
+            }
         }
         goto done;
     }
-    state->path[HEAD_LOCK][0] = 0;
+    if (create) locked_target = false;
     rc = SOURCE_OK;
-    if (log_fd >= 0 && source_write_all(log_fd, line.data, line.len)) perror(log);
+    for (int i = 0; i < 2; i++) {
+        int fd = i ? log_fd : branch_fd;
+        if (fd >= 0 && (!i || state->current) &&
+            dprintf(fd, "%s %s %s\tbranch: %s %s\n", prior, target, ident.data, action, state->start) < 0)
+            perror(i ? log : branch_log);
+    }
+    if (log_fd >= 0 && dprintf(log_fd, "%s %s %s\tcheckout: moving from %s to %s\n",
+            state->current ? target : old, target, ident.data, !strncmp(sym, "refs/heads/", 11) ? sym + 11 : old,
+            state->branch ? state->branch : state->start) < 0) perror(log);
 done:
+    if (parallel) pthread_join(verifier, NULL);
     if (guard >= 0) close(guard);
     if (staged && !rc) run_phase(&work, CLEAN);
     if (staged && rc) {
@@ -679,7 +793,7 @@ done:
     free(work.files);
     if (locked_target) unlink(target_lock);
     if (log_fd >= 0) close(log_fd);
-    source_buf_free(&line);
+    if (branch_fd >= 0) close(branch_fd);
     source_buf_free(&ident);
     return rc;
 }
@@ -710,75 +824,56 @@ static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, s
 }
 
 static SWITCH_SETUP int switch_locked(switch_state *state, source_odb *odb) {
-    const source_repo *repo = state->repo;
-    const char *ref = state->ref;
-    source_oid from, to;
-    char sym[SOURCE_PATH_MAX];
-    source_hash_alg alg = odb->hash_alg;
-    if (source_refs_read_head(repo->git_dir, repo->common_dir, alg, &state->head, sym, sizeof(sym)) ||
-        !strcmp(sym, ref) || !resolve_target(state, alg, &state->target) ||
-        source_refs_commit_tree(odb, &state->head, &from, NULL, NULL) ||
-        source_refs_commit_tree(odb, &state->target, &to, NULL, NULL)) return SOURCE_ERR_FALLBACK;
-    int rc = check_branch(state);
-    if (rc) return rc;
     source_index idx;
-    if (source_index_read(state->path[INDEX], alg, &idx)) return SOURCE_ERR_FALLBACK;
+    if (source_index_read(state->path[INDEX], odb->hash_alg, &idx)) return SOURCE_ERR_FALLBACK;
     source_diff diff = {0};
-    rc = preflight(state, odb, &from, &to, &idx, &diff);
-    if (cancelled) rc = 1;
-    if (!rc) rc = checkout(odb, &idx, &diff, state, sym);
+    int rc = idx.has_unmerged || idx.has_split_or_sparse ? SOURCE_ERR_FALLBACK : checkout(odb, &idx, &diff, state);
     close_parents(state, !rc);
     source_diff_free(&diff);
     source_index_free(&idx);
     return rc;
 }
 
-static int native_switch(const char *branch) {
+static int native_switch(switch_state *state) {
     source_repo repo;
     source_config cfg;
-    char ref[SOURCE_PATH_MAX];
-    switch_state state = {.repo = &repo, .ref = ref};
+    state->repo = &repo;
     if (source_repo_env() || source_env_any("GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0GIT_ATTR_SOURCE\0") ||
-        !source_refs_is_valid_branch_name(branch) || source_path_join(ref, sizeof(ref), "refs/heads", branch) ||
-        source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, &state) ||
-        !getcwd(state.cwd, sizeof(state.cwd))) return SOURCE_ERR_FALLBACK;
+        source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, state) ||
+        !getcwd(state->cwd, sizeof(state->cwd))) return SOURCE_ERR_FALLBACK;
     static const char *const paths[SWITCH_PATHS] = {
         [INDEX] = "index", [INDEX_LOCK] = "index.lock", [HEAD_LOCK] = "HEAD.lock",
         [HEAD_FILE] = "HEAD", [HEAD_LOG] = "logs/HEAD"
     };
     for (size_t i = 0; i < SWITCH_PATHS; i++)
-        if (source_path_join(state.path[i], sizeof(state.path[i]), repo.git_dir, paths[i]))
+        if (source_path_join(state->path[i], sizeof(state->path[i]), repo.git_dir, paths[i]))
             return SOURCE_ERR_FALLBACK;
     if (chdir(repo.top_level)) return SOURCE_ERR_FALLBACK;
-    int fd = create_lock(state.path[INDEX_LOCK]);
+    int fd = create_lock(state->path[INDEX_LOCK]);
     if (fd < 0) return SOURCE_ERR_FALLBACK;
-    state.index_fd = fd;
-    fd = create_lock(state.path[HEAD_LOCK]);
+    state->index_fd = fd;
+    fd = create_lock(state->path[HEAD_LOCK]);
     int rc = 1;
     if (fd < 0) {
-        perror(state.path[HEAD_LOCK]);
+        perror(state->path[HEAD_LOCK]);
         goto unlock_index;
     }
-    bool ready = dprintf(fd, "ref: %s\n", ref) > 0;
-    if (close(fd) || !ready) {
-        perror(state.path[HEAD_LOCK]);
-        goto unlock_head;
-    }
+    state->head_fd = fd;
     source_odb odb;
     rc = SOURCE_ERR_FALLBACK;
     if (!source_odb_open(&odb, repo.common_dir, cfg.hash_alg)) {
-        rc = switch_locked(&state, &odb);
+        rc = switch_locked(state, &odb);
         source_odb_close(&odb);
     }
-unlock_head:
-    if (state.path[HEAD_LOCK][0]) unlink(state.path[HEAD_LOCK]);
+    close(state->head_fd);
+    if (state->path[HEAD_LOCK][0]) unlink(state->path[HEAD_LOCK]);
 unlock_index:
-    if (state.index_fd >= 0) close(state.index_fd);
-    if (state.path[INDEX_LOCK][0]) unlink(state.path[INDEX_LOCK]);
+    if (state->index_fd >= 0) close(state->index_fd);
+    if (state->path[INDEX_LOCK][0]) unlink(state->path[INDEX_LOCK]);
     return rc;
 }
 
-static int interruptible_switch(const char *branch) {
+static int interruptible_switch(switch_state *state) {
     struct sigaction action = {0}, old_int, old_term;
     action.sa_handler = cancel_switch;
     sigemptyset(&action.sa_mask);
@@ -786,7 +881,7 @@ static int interruptible_switch(const char *branch) {
     if (sigaction(SIGINT, &action, &old_int)) return 1;
     int rc = 1;
     if (!sigaction(SIGTERM, &action, &old_term)) {
-        rc = native_switch(branch);
+        rc = native_switch(state);
         sigaction(SIGTERM, &old_term, NULL);
     }
     sigaction(SIGINT, &old_int, NULL);
@@ -795,24 +890,32 @@ static int interruptible_switch(const char *branch) {
 
 int source_cmd_switch(int argc, char **argv) {
     bool quiet = false, json = false, delegate = false;
-    const char *branch = NULL;
+    switch_state state = {0};
     int out = 1;
     for (int i = 1; i < argc; i++) {
         char *arg = argv[i];
-        if (!strcmp(arg, "--json")) {
+        int opt = source_word_index(arg, "--json\0-q\0--quiet\0-c\0--create\0-C\0--force-create\0-d\0--detach\0");
+        if (!opt) {
             json = true;
             continue;
         }
         argv[out++] = arg;
-        if (!strcmp(arg, "-q") || !strcmp(arg, "--quiet")) quiet = true;
-        else if (*arg == '-' || branch) delegate = true;
-        else branch = arg;
+        if (opt > 2) {
+            if (state.mode || state.branch) delegate = true;
+            state.mode = opt < 5 ? CREATE : opt < 7 ? RESET : DETACH;
+        } else if (opt > 0) quiet = true;
+        else if (*arg == '-' && strcmp(arg, "-")) delegate = true;
+        else if (!state.branch && state.mode != DETACH) state.branch = arg;
+        else if (state.mode && !state.start) state.start = arg;
+        else delegate = true;
     }
     argv[out] = NULL;
-    if (!delegate && branch) {
+    if (!state.start) state.start = "HEAD";
+    if (!delegate && (state.branch || state.mode == DETACH)) {
         int cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (cwd >= 0) {
-            int rc = interruptible_switch(branch);
+            int rc = interruptible_switch(&state);
+            const char *branch = state.branch ? state.branch : state.start;
             if (rc == SOURCE_ERR_FALLBACK && fchdir(cwd)) rc = 1;
             close(cwd);
             if (rc != SOURCE_ERR_FALLBACK) {
@@ -821,7 +924,7 @@ int source_cmd_switch(int argc, char **argv) {
                     source_json_append_escaped(&buf, branch);
                     printf("{\"branch\":%s}\n", buf.data);
                     source_buf_free(&buf);
-                } else if (!rc && !quiet) fprintf(stderr, "Switched to branch '%s'\n", branch);
+                } else if (!rc && !quiet) fprintf(stderr, state.mode == DETACH ? "HEAD is now at %s\n" : "Switched to branch '%s'\n", branch);
                 return rc < 0 ? 1 : rc;
             }
         }
