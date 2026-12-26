@@ -33,17 +33,12 @@
 #include <sys/clonefile.h>
 #endif
 
-#if defined(__clang__)
-#define SOURCE_DEDUPE_COLD __attribute__((cold, minsize))
-#define SOURCE_DEDUPE_NOINLINE __attribute__((cold, minsize, noinline))
-#else
-#define SOURCE_DEDUPE_COLD __attribute__((cold))
-#define SOURCE_DEDUPE_NOINLINE __attribute__((cold, noinline))
-#endif
+#define DEDUPE_NOINLINE SOURCE_COLD __attribute__((noinline))
 
 #define DEDUPE_CMP_BUFSZ 65536u
 #define EXT_FLAG_SHARED 1u
 #define EXT_FLAG_ENCODED 2u
+#define EXT_FLAG_PEER 4u
 #if defined(__linux__)
 #define DEDUPE_CHUNK_MAX (16ULL * 1024ULL * 1024ULL)
 #endif
@@ -68,6 +63,7 @@ typedef struct {
     bool probe_reliable;
     bool index_dirty;
     source_index index;
+    char segment[NAME_MAX + 1];
 } dedupe_wt;
 
 typedef struct {
@@ -85,7 +81,7 @@ typedef struct {
 } dedupe_file;
 
 typedef struct {
-    size_t file_idx;
+    const dedupe_file *file;
     uint64_t unshared_bytes;
 #if defined(__linux__)
     uint64_t gained;
@@ -119,14 +115,13 @@ typedef struct {
 } span_vec;
 
 typedef struct {
-    uint64_t pos;
-    int tag;
-} span_ev;
-
-typedef struct {
     union {
         struct {
+            bool apply;
+            bool saw_unsupported;
             bool large_odb_open;
+            uint8_t *cmp_buf;
+            span_vec spans;
             dedupe_wt *wts;
             size_t wt_count;
             size_t wt_cap;
@@ -134,6 +129,8 @@ typedef struct {
             size_t file_count;
             size_t file_cap;
             source_buf ob;
+            const char *paths[3];
+            const char *args[8];
             source_cow_probe_result probe;
             source_config base_cfg;
             source_repo repo;
@@ -147,7 +144,7 @@ typedef struct {
 
 _Static_assert(offsetof(dedupe_run_state, index_override) == 7 * SOURCE_PATH_MAX, "dedupe_run_state path slots not 4K aligned");
 
-static SOURCE_DEDUPE_NOINLINE void close_fd_pair(int fd, int dirfd, int root_fd) {
+static DEDUPE_NOINLINE void close_fd_pair(int fd, int dirfd, int root_fd) {
     if (fd >= 0) {
         close(fd);
     }
@@ -156,7 +153,7 @@ static SOURCE_DEDUPE_NOINLINE void close_fd_pair(int fd, int dirfd, int root_fd)
     }
 }
 
-static SOURCE_DEDUPE_NOINLINE void free_dedupe_wt(dedupe_wt *w) {
+static DEDUPE_NOINLINE void free_dedupe_wt(dedupe_wt *w) {
     source_index_free(&w->index);
     close(w->root_fd);
     free(w->root_dir);
@@ -164,11 +161,11 @@ static SOURCE_DEDUPE_NOINLINE void free_dedupe_wt(dedupe_wt *w) {
     free(w->index_path);
 }
 
-static SOURCE_DEDUPE_COLD bool is_dirty_open_err(int err) {
+static SOURCE_COLD bool is_dirty_open_err(int err) {
     return err == ENOENT || err == ENOTDIR || err == ELOOP;
 }
 
-static SOURCE_DEDUPE_NOINLINE void record_skip(source_dedupe_report *rep, bool dirty) {
+static DEDUPE_NOINLINE void record_skip(source_dedupe_report *rep, bool dirty) {
     if (dirty) {
         rep->skipped_dirty++;
     } else {
@@ -176,13 +173,7 @@ static SOURCE_DEDUPE_NOINLINE void record_skip(source_dedupe_report *rep, bool d
     }
 }
 
-static SOURCE_DEDUPE_NOINLINE void set_wt_probe(dedupe_wt *w, bool cow_ok, bool reliable, const char *fs_type) {
-    w->cow_ok = cow_ok;
-    w->probe_reliable = reliable;
-    source_copy_cstr(w->fs_type, sizeof(w->fs_type), fs_type);
-}
-
-static SOURCE_DEDUPE_NOINLINE bool resolve_path_from(const char *base_dir, const char *p, bool require_real, char out[SOURCE_PATH_MAX]) {
+static DEDUPE_NOINLINE bool resolve_path_from(const char *base_dir, const char *p, bool require_real, char out[SOURCE_PATH_MAX]) {
     if (p == NULL || p[0] == '\0' ||
         !source_path_join_rel((base_dir != NULL && base_dir[0] != '\0') ? base_dir : ".", p, out, SOURCE_PATH_MAX)) {
         out[0] = '\0';
@@ -204,7 +195,7 @@ static SOURCE_DEDUPE_NOINLINE bool resolve_path_from(const char *base_dir, const
     return ok;
 }
 
-static SOURCE_DEDUPE_NOINLINE int git_lines(
+static DEDUPE_NOINLINE int git_lines(
     dedupe_run_state *rs, const char *cwd, const char *const *argv, const char **lines, size_t count
 ) {
     source_buf *buf = &rs->ob;
@@ -222,7 +213,7 @@ static SOURCE_DEDUPE_NOINLINE int git_lines(
     return 0;
 }
 
-static SOURCE_DEDUPE_NOINLINE bool run_git_resolve_one(
+static DEDUPE_NOINLINE bool run_git_resolve_one(
     dedupe_run_state *rs,
     const char *cwd,
     const char *const *argv,
@@ -235,7 +226,7 @@ static SOURCE_DEDUPE_NOINLINE bool run_git_resolve_one(
     return resolve_path_from(cwd, val, require_real, out);
 }
 
-static SOURCE_DEDUPE_NOINLINE int add_wt_unique(
+static DEDUPE_NOINLINE int add_wt_unique(
     dedupe_run_state *rs,
     const char *root_dir,
     const char *git_dir,
@@ -283,19 +274,17 @@ done:
     return rc;
 }
 
-static SOURCE_DEDUPE_COLD int cmp_wt_root(const void *a, const void *b) {
+static SOURCE_COLD int cmp_wt_root(const void *a, const void *b) {
     return strcmp(((const dedupe_wt *)a)->root_dir, ((const dedupe_wt *)b)->root_dir);
 }
 
-static SOURCE_DEDUPE_NOINLINE bool stat_matches_candidate(const struct stat *st, const dedupe_file *f) {
+static DEDUPE_NOINLINE bool stat_matches_candidate(const struct stat *st, const dedupe_file *f) {
     const struct timespec *mt = &DEDUPE_STAT_MTIME(st);
     const struct timespec *ct = &DEDUPE_STAT_CTIME(st);
     return S_ISREG(st->st_mode) && st->st_nlink == 1 && st->st_blocks != 0 &&
-           (((uint64_t)st->st_dev ^ (uint64_t)f->dev) |
-            ((uint64_t)st->st_ino ^ (uint64_t)f->ino) |
-            ((uint64_t)st->st_size ^ f->size) |
-            (uint64_t)(mt->tv_sec ^ f->mtime.tv_sec) | (uint64_t)(mt->tv_nsec ^ f->mtime.tv_nsec) |
-            (uint64_t)(ct->tv_sec ^ f->ctime.tv_sec) | (uint64_t)(ct->tv_nsec ^ f->ctime.tv_nsec)) == 0;
+           st->st_dev == f->dev && st->st_ino == f->ino && (uint64_t)st->st_size == f->size &&
+           mt->tv_sec == f->mtime.tv_sec && mt->tv_nsec == f->mtime.tv_nsec &&
+           ct->tv_sec == f->ctime.tv_sec && ct->tv_nsec == f->ctime.tv_nsec;
 }
 
 typedef struct {
@@ -303,7 +292,7 @@ typedef struct {
     const char *leaf;
 } parent_dir;
 
-static SOURCE_DEDUPE_NOINLINE int open_candidate(
+static DEDUPE_NOINLINE int open_candidate(
     const dedupe_file *file, int flags, parent_dir *parent, struct stat *st, source_dedupe_report *rep
 ) {
     int root_fd = file->wt->root_fd;
@@ -315,17 +304,18 @@ static SOURCE_DEDUPE_NOINLINE int open_candidate(
     while ((slash = strchr(p, '/')) != NULL) {
         size_t slen = (size_t)(slash - p);
         if (slen > NAME_MAX) goto skip;
-        char seg[NAME_MAX + 1];
+        char *seg = file->wt->segment;
         memcpy(seg, p, slen);
         seg[slen] = '\0';
         int next_fd = openat(dir_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (next_fd < 0) goto fail;
-        close_fd_pair(-1, dir_fd, root_fd);
+        if (dir_fd != root_fd) close(dir_fd);
         dir_fd = next_fd;
         p = slash + 1;
     }
     if (flags < 0) {
         if (fstatat(dir_fd, p, st, AT_SYMLINK_NOFOLLOW)) goto fail;
+        fd = 0;
     } else {
         fd = openat(dir_fd, p, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) goto fail;
@@ -335,8 +325,8 @@ static SOURCE_DEDUPE_NOINLINE int open_candidate(
         }
     }
     if (parent) *parent = (parent_dir){dir_fd, p};
-    else close_fd_pair(-1, dir_fd, root_fd);
-    return flags < 0 ? 0 : fd;
+    else if (dir_fd != root_fd) close(dir_fd);
+    return fd;
 fail:
     dirty = is_dirty_open_err(errno);
 skip:
@@ -345,17 +335,17 @@ skip:
     return -1;
 }
 
-static SOURCE_DEDUPE_COLD int cmp_u64(uint64_t a, uint64_t b) {
+static SOURCE_COLD int cmp_u64(uint64_t a, uint64_t b) {
     return (a > b) - (a < b);
 }
 
-static SOURCE_DEDUPE_NOINLINE int cmp_group(const dedupe_file *a, const dedupe_file *b) {
+static DEDUPE_NOINLINE int cmp_group(const dedupe_file *a, const dedupe_file *b) {
     int c = cmp_u64((uint64_t)a->dev, (uint64_t)b->dev);
     if (!c) c = cmp_u64(a->size, b->size);
     return c ? c : source_oid_cmp(&a->entry->oid, &b->entry->oid);
 }
 
-static SOURCE_DEDUPE_COLD int cmp_dedupe_file(const void *a, const void *b) {
+static SOURCE_COLD int cmp_dedupe_file(const void *a, const void *b) {
     const dedupe_file *fa = a, *fb = b;
     int c = cmp_group(fa, fb);
     if (c ||
@@ -368,20 +358,11 @@ static SOURCE_DEDUPE_COLD int cmp_dedupe_file(const void *a, const void *b) {
     return (fa->entry > fb->entry) - (fa->entry < fb->entry);
 }
 
-static SOURCE_DEDUPE_COLD int cmp_span_ev(const void *a, const void *b) {
-    return cmp_u64(((const span_ev *)a)->pos, ((const span_ev *)b)->pos);
+static SOURCE_COLD int cmp_span_phys(const void *a, const void *b) {
+    return cmp_u64(((const extent_span *)a)->phys, ((const extent_span *)b)->phys);
 }
 
-#if defined(__linux__)
-static SOURCE_DEDUPE_COLD int cmp_span_phys(const void *a, const void *b) {
-    const extent_span *sa = *(const extent_span *const *)a;
-    const extent_span *sb = *(const extent_span *const *)b;
-    int c = cmp_u64(sa->phys, sb->phys);
-    return c != 0 ? c : cmp_u64(sa->len, sb->len);
-}
-#endif
-
-static SOURCE_DEDUPE_COLD int query_extent_range(int fd, uint64_t off, uint64_t rem, extent_info *out) {
+static SOURCE_COLD int query_extent_range(int fd, uint64_t off, uint64_t rem, extent_info *out) {
     memset(out, 0, sizeof(*out));
     if (fd < 0) {
         out->is_hole = true;
@@ -454,7 +435,7 @@ static SOURCE_DEDUPE_COLD int query_extent_range(int fd, uint64_t off, uint64_t 
 #endif
 }
 
-static SOURCE_DEDUPE_COLD bool push_span(span_vec *sv, extent_span span) {
+static SOURCE_COLD bool push_span(span_vec *sv, extent_span span) {
     if (!source_vec_grow((void **)&sv->items, &sv->cap, sv->count + 1, sizeof(extent_span), 16)) {
         return false;
     }
@@ -462,16 +443,15 @@ static SOURCE_DEDUPE_COLD bool push_span(span_vec *sv, extent_span span) {
     return true;
 }
 
-static SOURCE_DEDUPE_NOINLINE int inspect_extent_diff(
+static DEDUPE_NOINLINE int inspect_extent_diff(
     int fd_a,
     int fd_b,
-    uint64_t size,
-    uint64_t alloc_cap,
+    const dedupe_file *file,
     uint32_t owner,
     span_vec *sv,
-    bool *mapped_out,
-    uint64_t *unshared_out
+    cluster_member *member
 ) {
+    uint64_t size = file->size;
     uint64_t off = 0;
     uint64_t unshared = 0;
     bool all_mapped = true;
@@ -484,9 +464,8 @@ static SOURCE_DEDUPE_NOINLINE int inspect_extent_diff(
         extent_info ea;
         extent_info eb;
         int ra = query_extent_range(fd_a, off, rem, &ea);
-#if defined(__linux__)
         int rb = ra < 0 ? 0 : query_extent_range(fd_b, off, rem, &eb);
-        if (fd_a < 0 && (rb <= 0 || eb.len == 0)) {
+        if (fd_a < 0 && rb <= 0) {
             break;
         }
         if (ra < 0 || rb < 0) {
@@ -495,13 +474,7 @@ static SOURCE_DEDUPE_NOINLINE int inspect_extent_diff(
             }
             return ra < 0 ? -3 : -1;
         }
-#else
-        int rb = query_extent_range(fd_b, off, rem, &eb);
-        if (fd_a < 0 && (rb <= 0 || eb.len == 0)) {
-            break;
-        }
-#endif
-        if (ra == 0 || rb == 0 || ea.len == 0 || eb.len == 0) {
+        if (!ra || !rb) {
             all_mapped = false;
             unshared += rem;
             break;
@@ -546,25 +519,49 @@ static SOURCE_DEDUPE_NOINLINE int inspect_extent_diff(
     if (!all_mapped && sv != NULL) {
         sv->count = saved_count;
     }
-    if (unshared > alloc_cap) {
-        unshared = alloc_cap;
+    if (unshared > file->alloc_bytes) unshared = file->alloc_bytes;
+    if (member) {
+        member->file = file;
+        member->mapped = all_mapped;
+        member->unshared_bytes = unshared;
+        member->ok = false;
     }
-    if (mapped_out != NULL) {
-        *mapped_out = all_mapped;
-    }
-    if (unshared_out != NULL) {
-        *unshared_out = unshared;
-    }
-    return unshared == 0 && size > 0 ? 1 : 0;
+    return unshared == 0;
 }
 
-static SOURCE_DEDUPE_NOINLINE bool compute_cluster_bytes(
+static bool span_held(const extent_span *s, const cluster_member *applied) {
+    return s->owner == UINT32_MAX || (applied && !applied[s->owner].ok);
+}
+
+#if defined(__linux__)
+static void mark_peer_spans(const span_vec *sv, const cluster_member *applied) {
+    for (unsigned reverse = 0; reverse < 2; reverse++) {
+        uint64_t first = 0, second = 0;
+        uint32_t owner = UINT32_MAX;
+        for (size_t i = 0; i < sv->count; i++) {
+            extent_span *s = &sv->items[reverse ? sv->count - 1 - i : i];
+            if (!reverse) s->flags &= (uint8_t)~EXT_FLAG_PEER;
+            if ((s->flags & EXT_FLAG_ENCODED) || span_held(s, applied) || !s->len || s->phys > UINT64_MAX - s->len) continue;
+            uint64_t start = reverse ? UINT64_MAX - (s->phys + s->len) : s->phys;
+            uint64_t end = start + s->len;
+            if ((s->owner == owner ? second : first) > start) s->flags |= EXT_FLAG_PEER;
+            if (end > first) {
+                if (owner != s->owner) second = first;
+                first = end;
+                owner = s->owner;
+            } else if (s->owner != owner && end > second) {
+                second = end;
+            }
+        }
+    }
+}
+#endif
+
+static DEDUPE_NOINLINE uint64_t cluster_bytes(
     const span_vec *sv,
     const cluster_member *members,
-    const dedupe_file *files,
     size_t mcount,
-    bool apply_mode,
-    uint64_t *bytes_out
+    bool apply_mode
 ) {
     uint64_t unmapped_total = 0;
     uint64_t mapped_alloc_cap = 0;
@@ -579,253 +576,116 @@ static SOURCE_DEDUPE_NOINLINE bool compute_cluster_bytes(
             unmapped_total += members[k].unshared_bytes;
 #endif
         } else {
-            mapped_alloc_cap += files[members[k].file_idx].alloc_bytes;
+            mapped_alloc_cap += members[k].file->alloc_bytes;
         }
     }
-    uint64_t mapped_total = 0;
-    if (sv->count > 0) {
-        span_ev *evs = malloc(sv->count * 2u * sizeof(span_ev));
-        if (evs == NULL) {
-            return false;
-        }
-        size_t ec = 0;
+    if (!sv->count) return unmapped_total;
+    qsort(sv->items, sv->count, sizeof(*sv->items), cmp_span_phys);
+    const cluster_member *applied = apply_mode ? members : NULL;
 #if defined(__linux__)
-        size_t enc_n = 0;
+    mark_peer_spans(sv, applied);
+    uint64_t shared_end = 0;
 #endif
+    uint64_t mapped_total = 0, covered_end = 0, held_end = 0;
+    for (size_t i = 0; i < sv->count;) {
+        uint64_t pos = sv->items[i].phys;
 #if defined(__linux__)
-        uint8_t *peer_ov = NULL;
-        const extent_span **ord = NULL;
-        size_t ord_n = 0;
-        bool has_shared = false;
-        for (size_t i = 0; i < sv->count; i++) {
-            const extent_span *s = &sv->items[i];
-            if ((s->flags & EXT_FLAG_ENCODED) == 0 && s->owner != UINT32_MAX &&
-                !(apply_mode && !members[s->owner].ok) && s->len > 0 && s->phys <= UINT64_MAX - s->len) {
-                ord_n++;
-                if ((s->flags & EXT_FLAG_SHARED) != 0) {
-                    has_shared = true;
-                }
-            }
-        }
-        if (has_shared && ord_n > 1) {
-            peer_ov = calloc(sv->count, sizeof(uint8_t));
-            ord = malloc(ord_n * sizeof(const extent_span *));
-            if (peer_ov == NULL || ord == NULL) {
-                free(peer_ov);
-                free(ord);
-                free(evs);
-                return false;
-            }
-            size_t oi = 0;
-            for (size_t i = 0; i < sv->count; i++) {
-                const extent_span *s = &sv->items[i];
-                if ((s->flags & EXT_FLAG_ENCODED) == 0 && s->owner != UINT32_MAX &&
-                    !(apply_mode && !members[s->owner].ok) && s->len > 0 && s->phys <= UINT64_MAX - s->len) {
-                    ord[oi++] = s;
-                }
-            }
-            qsort(ord, ord_n, sizeof(const extent_span *), cmp_span_phys);
-            uint64_t b1_end = 0;
-            uint64_t b2_end = 0;
-            uint32_t b1_own = UINT32_MAX;
-            for (size_t i = 0; i < ord_n; i++) {
-                const extent_span *s = ord[i];
-                uint64_t lim = b1_own != s->owner ? b1_end : b2_end;
-                if (lim > s->phys) {
-                    peer_ov[(size_t)(s - sv->items)] = 1;
-                }
-                uint64_t e = s->phys + s->len;
-                if (s->owner == b1_own) {
-                    if (e > b1_end) {
-                        b1_end = e;
-                    }
-                } else if (e > b1_end) {
-                    b2_end = b1_end;
-                    b1_end = e;
-                    b1_own = s->owner;
-                } else if (e > b2_end) {
-                    b2_end = e;
-                }
-            }
-            uint64_t m1_st = UINT64_MAX;
-            uint64_t m2_st = UINT64_MAX;
-            uint32_t m1_own = UINT32_MAX;
-            for (size_t i = ord_n; i-- > 0;) {
-                const extent_span *s = ord[i];
-                uint64_t lim = m1_own != s->owner ? m1_st : m2_st;
-                if (lim < s->phys + s->len) {
-                    peer_ov[(size_t)(s - sv->items)] = 1;
-                }
-                if (s->owner == m1_own) {
-                    if (s->phys < m1_st) {
-                        m1_st = s->phys;
-                    }
-                } else if (s->phys < m1_st) {
-                    m2_st = m1_st;
-                    m1_st = s->phys;
-                    m1_own = s->owner;
-                } else if (s->phys < m2_st) {
-                    m2_st = s->phys;
-                }
-            }
-            free(ord);
-        }
+        size_t encoded = 0;
+        bool held_encoded = false, private_encoded = false;
+        uint64_t longest = 0;
 #endif
-        for (size_t i = 0; i < sv->count; i++) {
-            const extent_span *s = &sv->items[i];
+        do {
+            const extent_span *s = &sv->items[i++];
+            bool held = span_held(s, applied);
 #if defined(__linux__)
-            if ((s->flags & EXT_FLAG_ENCODED) != 0) {
-                enc_n++;
+            if (s->flags & EXT_FLAG_ENCODED) {
+                held_encoded |= held;
+                private_encoded |= !(s->flags & EXT_FLAG_SHARED);
+                encoded++;
+                if (s->len > longest) longest = s->len;
                 continue;
             }
 #endif
-            if (s->len == 0 || s->phys > UINT64_MAX - s->len) {
-                continue;
-            }
-            bool held = s->owner == UINT32_MAX || (apply_mode && !members[s->owner].ok);
+            uint64_t end = pos + s->len;
+            if (end <= pos) continue;
 #if defined(__linux__)
-            bool ext_sh = (s->flags & EXT_FLAG_SHARED) != 0 && (peer_ov == NULL || peer_ov[i] == 0);
-            int tag = held ? 2 : (ext_sh ? 3 : 1);
-#else
-            int tag = held ? 2 : 1;
-#endif
-            evs[ec++] = (span_ev){s->phys, tag};
-            evs[ec++] = (span_ev){s->phys + s->len, -tag};
-        }
-#if defined(__linux__)
-        free(peer_ov);
-#endif
-        qsort(evs, ec, sizeof(span_ev), cmp_span_ev);
-        int64_t af = 0;
-        int64_t ah = 0;
-#if defined(__linux__)
-        int64_t as = 0;
-#endif
-        uint64_t prev_pos = 0;
-        for (size_t i = 0; i < ec; i++) {
-            uint64_t pos = evs[i].pos;
-            if (!ah &&
-#if defined(__linux__)
-                (af >= 2 || (af == 1 && !as))
-#else
-                af > 0
-#endif
-            ) mapped_total += pos - prev_pos;
-            int tag = evs[i].tag;
-            int delta = tag > 0 ? 1 : -1;
-            if (abs(tag) == 2) ah += delta;
-            else {
-                af += delta;
-#if defined(__linux__)
-                if (abs(tag) == 3) as += delta;
-#endif
-            }
-            prev_pos = pos;
-        }
-        free(evs);
-#if defined(__linux__)
-        if (enc_n > 0) {
-            const extent_span **ep = malloc(enc_n * sizeof(const extent_span *));
-            if (ep == NULL) {
-                return false;
-            }
-            size_t k = 0;
-            for (size_t i = 0; i < sv->count; i++) {
-                if ((sv->items[i].flags & EXT_FLAG_ENCODED) != 0) {
-                    ep[k++] = &sv->items[i];
+            if (!held && (s->flags & (EXT_FLAG_SHARED | EXT_FLAG_PEER)) == EXT_FLAG_SHARED) {
+                if (end > shared_end) {
+                    uint64_t prev = shared_end;
+                    shared_end = end;
+                    end = prev;
                 }
+                if (end <= pos) continue;
             }
-            qsort(ep, enc_n, sizeof(const extent_span *), cmp_span_phys);
-            for (size_t i = 0; i < enc_n;) {
-                uint64_t p = ep[i]->phys;
-                size_t fcnt = 0;
-                size_t hcnt = 0;
-                size_t scnt = 0;
-                uint64_t mlen = 0;
-                while (i < enc_n && ep[i]->phys == p) {
-                    const extent_span *s = ep[i++];
-                    bool held = s->owner == UINT32_MAX || (apply_mode && !members[s->owner].ok);
-                    if (held) {
-                        hcnt++;
-                    } else {
-                        fcnt++;
-                        if ((s->flags & EXT_FLAG_SHARED) != 0) {
-                            scnt++;
-                        }
-                        if (s->len > mlen) {
-                            mlen = s->len;
-                        }
-                    }
-                }
-                if (hcnt == 0 && (fcnt >= 2 || (fcnt == 1 && scnt == 0))) {
-                    mapped_total += mlen;
-                }
+#endif
+            if (end > covered_end) {
+                mapped_total += end - (covered_end > pos ? covered_end : pos);
+                covered_end = end;
             }
-            free(ep);
-        }
+            if (held && end > held_end) {
+                mapped_total -= end - (held_end > pos ? held_end : pos);
+                held_end = end;
+            }
+        } while (i < sv->count && sv->items[i].phys == pos);
+#if defined(__linux__)
+        if (!held_encoded && (encoded >= 2 || private_encoded)) mapped_total += longest;
 #endif
     }
     if (mapped_total > mapped_alloc_cap) {
         mapped_total = mapped_alloc_cap;
     }
-    *bytes_out += unmapped_total + mapped_total;
-    return true;
+    return unmapped_total + mapped_total;
 }
 
-static SOURCE_DEDUPE_COLD bool pread_exact(int fd, uint8_t *buf, size_t want, uint64_t off) {
-    for (size_t got = 0; got < want;) {
-        ssize_t n = pread(fd, buf + got, want - got, (off_t)(off + got));
+static DEDUPE_NOINLINE bool pread_exact(int fd, uint8_t *buf, size_t want, uint64_t off) {
+    while (want) {
+        ssize_t n = pread(fd, buf, want, (off_t)off);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) {
                 continue;
             }
             return false;
         }
-        got += (size_t)n;
+        off += (size_t)n;
+        buf += n;
+        want -= (size_t)n;
     }
     return true;
 }
 
-static SOURCE_DEDUPE_NOINLINE int compare_fds_equal(int fd_a, int fd_b, uint64_t expected_size, uint8_t *cmp_buf) {
-    int fds[2] = {fd_a, fd_b};
+static DEDUPE_NOINLINE int compare_fds_equal(int fd_a, int fd_b, uint64_t expected_size, uint8_t *cmp_buf) {
+    uint8_t *other = cmp_buf + DEDUPE_CMP_BUFSZ;
     for (uint64_t off = 0; off < expected_size;) {
         uint64_t rem = expected_size - off;
         size_t want = rem > DEDUPE_CMP_BUFSZ ? DEDUPE_CMP_BUFSZ : (size_t)rem;
-        for (int k = 0; k < 2; k++) {
-            if (!pread_exact(fds[k], cmp_buf + (size_t)k * DEDUPE_CMP_BUFSZ, want, off)) {
-                return -1;
-            }
+        if (!pread_exact(fd_a, cmp_buf, want, off) || !pread_exact(fd_b, other, want, off)) {
+            return -1;
         }
-        if (memcmp(cmp_buf, cmp_buf + DEDUPE_CMP_BUFSZ, want) != 0) {
+        if (memcmp(cmp_buf, other, want) != 0) {
             return 0;
         }
         off += want;
     }
     struct stat st;
-    for (int k = 0; k < 2; k++) {
-        if (fstat(fds[k], &st) != 0 || (uint64_t)st.st_size != expected_size) {
-            return -1;
-        }
-    }
-    return 1;
+    if (fstat(fd_a, &st) || (uint64_t)st.st_size != expected_size) return -1;
+    return !fstat(fd_b, &st) && (uint64_t)st.st_size == expected_size ? 1 : -1;
 }
 
 #if defined(__linux__)
-static SOURCE_DEDUPE_COLD bool fd_is_nocow(int fd) {
+static SOURCE_COLD bool fd_is_nocow(int fd) {
     int flags = 0;
     return ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0 && (flags & FS_NOCOW_FL) != 0;
 }
 
-static SOURCE_DEDUPE_COLD int apply_dedupe_linux(
+static SOURCE_COLD int apply_dedupe_linux(
     int donor_fd,
     int target_fd,
-    uint64_t size,
-    uint64_t alloc_cap,
-    uint64_t before_unshared,
-    span_vec *sv,
-    uint64_t *reclaimed_out
+    cluster_member *member,
+    span_vec *sv
 ) {
-    *reclaimed_out = 0;
+    uint64_t size = member->file->size;
+    uint64_t before_unshared = member->unshared_bytes;
+    member->gained = 0;
     uint64_t off = 0;
     int ret = 0;
     while (off < size) {
@@ -840,23 +700,17 @@ static SOURCE_DEDUPE_COLD int apply_dedupe_linux(
         arg.range.dest_count = 1;
         arg.range.info[0].dest_fd = (int64_t)target_fd;
         arg.range.info[0].dest_offset = off;
+        int32_t st;
         if (ioctl(donor_fd, FIDEDUPERANGE, &arg.range) < 0) {
-            int err = errno;
-            if (err == EINTR) {
-                continue;
-            }
-            ret = (off == 0 && (err == EOPNOTSUPP || err == ENOSYS || err == EXDEV || err == EINVAL)) ? -2 : -1;
-            break;
+            if (errno == EINTR) continue;
+            st = -errno;
+        } else {
+            st = arg.range.info[0].status;
         }
-        int32_t st = arg.range.info[0].status;
         if (st != FILE_DEDUPE_RANGE_SAME) {
-            if (st == FILE_DEDUPE_RANGE_DIFFERS) {
-                ret = 1;
-            } else if (off == 0 && (st == -EOPNOTSUPP || st == -ENOSYS || st == -EXDEV || st == -EINVAL)) {
-                ret = -2;
-            } else {
-                ret = -1;
-            }
+            if (st == FILE_DEDUPE_RANGE_DIFFERS) ret = 1;
+            else if (!off && (st == -EOPNOTSUPP || st == -ENOSYS || st == -EXDEV || st == -EINVAL)) ret = -2;
+            else ret = -1;
             break;
         }
         uint64_t done = (uint64_t)arg.range.info[0].bytes_deduped;
@@ -869,21 +723,21 @@ static SOURCE_DEDUPE_COLD int apply_dedupe_linux(
         ret = -1;
     }
     if (off > 0) {
-        uint64_t after_unshared = 0;
-        int irc = inspect_extent_diff(donor_fd, target_fd, size, alloc_cap, UINT32_MAX, sv, NULL, &after_unshared);
+        cluster_member after;
+        int irc = inspect_extent_diff(donor_fd, target_fd, member->file, UINT32_MAX, sv, &after);
         if (irc == -2) {
             return -3;
         }
         if (irc >= 0) {
-            *reclaimed_out = before_unshared > after_unshared ? (before_unshared - after_unshared) : 0;
+            member->gained = before_unshared > after.unshared_bytes ? (before_unshared - after.unshared_bytes) : 0;
         } else {
-            *reclaimed_out = off < before_unshared ? off : before_unshared;
+            member->gained = off < before_unshared ? off : before_unshared;
         }
     }
     return ret;
 }
 #elif defined(__APPLE__)
-static SOURCE_DEDUPE_NOINLINE bool acl_check_or_clear(int fd, bool clear) {
+static DEDUPE_NOINLINE bool acl_check_or_clear(int fd, bool clear) {
     errno = 0;
     acl_t a = acl_get_fd_np(fd, ACL_TYPE_EXTENDED);
     if (a == NULL) {
@@ -905,11 +759,9 @@ static SOURCE_DEDUPE_NOINLINE bool acl_check_or_clear(int fd, bool clear) {
     return ok;
 }
 
-static SOURCE_DEDUPE_NOINLINE int apply_dedupe_darwin(
-    int donor_dirfd,
-    const char *donor_name,
-    int dst_dirfd,
-    const char *dst_name,
+static DEDUPE_NOINLINE int apply_dedupe_darwin(
+    const parent_dir *donor,
+    const parent_dir *dst,
     int target_fd,
     const dedupe_file *target,
     const struct stat *target_st,
@@ -917,11 +769,11 @@ static SOURCE_DEDUPE_NOINLINE int apply_dedupe_darwin(
     char *tmp_name
 ) {
     snprintf(tmp_name, 64, ".source-dedupe-%lx-%u", (unsigned long)getpid(), (unsigned int)arc4random());
-    if (clonefileat(donor_dirfd, donor_name, dst_dirfd, tmp_name, CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) != 0) {
+    if (clonefileat(donor->fd, donor->leaf, dst->fd, tmp_name, CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) != 0) {
         return -1;
     }
     int rc = -1;
-    int tfd = openat(dst_dirfd, tmp_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int tfd = openat(dst->fd, tmp_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (tfd >= 0) {
         struct stat tmp_st;
         if (fstat(tfd, &tmp_st) == 0 && S_ISREG(tmp_st.st_mode)) {
@@ -940,10 +792,10 @@ static SOURCE_DEDUPE_NOINLINE int apply_dedupe_darwin(
                     source_darwin_xattrs_op(tfd, NULL, -1, true, true) &&
                     fchmod(tfd, want_mode) == 0 &&
                     futimens(tfd, times) == 0) {
-                    if (fstatat(dst_dirfd, dst_name, &tmp_st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                    if (fstatat(dst->fd, dst->leaf, &tmp_st, AT_SYMLINK_NOFOLLOW) != 0 ||
                         !stat_matches_candidate(&tmp_st, target)) {
                         rc = 1;
-                    } else if (renameat(dst_dirfd, tmp_name, dst_dirfd, dst_name) == 0) {
+                    } else if (renameat(dst->fd, tmp_name, dst->fd, dst->leaf) == 0) {
                         rc = 0;
                     }
                 }
@@ -952,50 +804,39 @@ static SOURCE_DEDUPE_NOINLINE int apply_dedupe_darwin(
         close(tfd);
     }
     if (rc != 0) {
-        (void)unlinkat(dst_dirfd, tmp_name, 0);
+        (void)unlinkat(dst->fd, tmp_name, 0);
     }
     return rc;
 }
 #endif
 
-static SOURCE_DEDUPE_NOINLINE int process_group(
+static DEDUPE_NOINLINE int process_group(
     const dedupe_file *files,
     size_t n,
-    const source_dedupe_opts *opts,
-    bool any_cow,
-    uint8_t *cmp_buf,
-    char *tmp_name,
-    source_dedupe_report *rep,
-    bool *saw_unsupported_io
+    dedupe_run_state *rs,
+    source_dedupe_report *rep
 ) {
-    bool dev_cow_ok = false;
+    uint8_t *cmp_buf = rs->cmp_buf;
+    if (rep->cow_supported) {
+        size_t i = 0;
+        for (; i < n; i++) {
+            const dedupe_wt *wt = files[i].wt;
+            if (wt->cow_ok) break;
 #if defined(__linux__)
-    bool dev_unreliable = false;
+            if (!wt->probe_reliable) break;
 #endif
-    for (size_t i = 0; i < n; i++) {
-        const dedupe_wt *w = files[i].wt;
-        dev_cow_ok = dev_cow_ok || w->cow_ok;
-#if defined(__linux__)
-        dev_unreliable = dev_unreliable || !w->probe_reliable;
-#endif
-    }
-    if (any_cow && !dev_cow_ok) {
-#if defined(__linux__)
-        if (!dev_unreliable) {
+        }
+        if (i == n) {
             rep->skipped_other += n - 1;
             return 0;
         }
-#else
-        rep->skipped_other += n - 1;
-        return 0;
-#endif
     }
     cluster_member *members = calloc(n, sizeof(cluster_member) + 1u);
     if (members == NULL) {
         return -1;
     }
     uint8_t *state = (uint8_t *)(members + n);
-    span_vec sv = {NULL, 0, 0};
+    span_vec *sv = &rs->spans;
     int ret = 0;
 #if defined(__APPLE__)
     uid_t my_uid = geteuid();
@@ -1018,7 +859,7 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
         bool donor_nocow = fd_is_nocow(donor_fd);
 #endif
         size_t mcount = 0;
-        sv.count = 0;
+        sv->count = 0;
         for (size_t ti = di + 1; ti < n; ti++) {
             if ((state[ti] & 1u) != 0) {
                 continue;
@@ -1044,14 +885,12 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                 goto skip_other;
             }
 #endif
-            size_t sv_mark = sv.count;
-            bool mapped = false;
-            uint64_t unshared = 0;
+            size_t sv_mark = sv->count;
+            span_vec *spans = sv;
 #if defined(__linux__)
-            int sh = inspect_extent_diff(donor_fd, tfd, tf->size, tf->alloc_bytes, (uint32_t)mcount, tf->read_only ? NULL : &sv, &mapped, &unshared);
-#else
-            int sh = inspect_extent_diff(donor_fd, tfd, tf->size, tf->alloc_bytes, (uint32_t)mcount, &sv, &mapped, &unshared);
+            if (tf->read_only) spans = NULL;
 #endif
+            int sh = inspect_extent_diff(donor_fd, tfd, tf, (uint32_t)mcount, spans, &members[mcount]);
             if (sh == -2) {
                 close(tfd);
                 ret = -1;
@@ -1073,14 +912,14 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
             }
             int eq = compare_fds_equal(donor_fd, tfd, tf->size, cmp_buf);
             if (eq <= 0) {
-                sv.count = sv_mark;
+                sv->count = sv_mark;
                 if (eq < 0) goto skip_other;
                 state[ti] |= 2u;
                 goto close_target;
             }
 #if defined(__linux__)
             if (tf->read_only) {
-                if (inspect_extent_diff(-1, tfd, tf->size, 0, UINT32_MAX, &sv, NULL, NULL) == -2) {
+                if (inspect_extent_diff(-1, tfd, tf, UINT32_MAX, sv, NULL) == -2) {
                     close(tfd);
                     ret = -1;
                     break;
@@ -1088,7 +927,7 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                 goto skip_other;
             }
 #endif
-            members[mcount++] = (cluster_member){.file_idx = ti, .unshared_bytes = unshared, .mapped = mapped};
+            mcount++;
         mark_matched:
             state[di] |= 4u;
             state[ti] |= 5u;
@@ -1101,18 +940,18 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                 close(tfd);
             }
         }
-        if (ret == 0 && mcount > 0) {
-            if (inspect_extent_diff(-1, donor_fd, donor->size, 0, UINT32_MAX, &sv, NULL, NULL) == -2 ||
-                !compute_cluster_bytes(&sv, members, files, mcount, false, &rep->reclaimable_bytes)) {
+        if (!ret && mcount) {
+            if (inspect_extent_diff(-1, donor_fd, donor, UINT32_MAX, sv, NULL) == -2) {
                 ret = -1;
             } else {
+                rep->reclaimable_bytes += cluster_bytes(sv, members, mcount, false);
                 rep->candidate_files += mcount;
             }
-            if (ret == 0 && opts->apply) {
+            if (ret == 0 && rs->apply) {
                 bool any_applied = false;
                 for (size_t k = 0; k < mcount; k++) {
                     cluster_member *cm = &members[k];
-                    const dedupe_file *tf = &files[cm->file_idx];
+                    const dedupe_file *tf = cm->file;
 #if defined(__linux__)
                     int tfd = open_candidate(tf, O_RDWR, NULL, &st, rep);
 #else
@@ -1121,31 +960,29 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
 #endif
                     if (tfd < 0) continue;
 #if defined(__linux__)
-                    uint64_t gained = 0;
-                    (void)tmp_name;
-                    int arc = apply_dedupe_linux(donor_fd, tfd, tf->size, tf->alloc_bytes, cm->unshared_bytes, &sv, &gained);
+                    int arc = apply_dedupe_linux(donor_fd, tfd, cm, sv);
                     close(tfd);
                     if (arc == -3) {
                         ret = -1;
                         break;
                     }
-                    if (arc == -2 && saw_unsupported_io != NULL) {
-                        *saw_unsupported_io = true;
+                    if (arc == -2) {
+                        rs->saw_unsupported = true;
                     }
-                    cm->gained = gained;
 #else
-                    (void)saw_unsupported_io;
-                    int arc = apply_dedupe_darwin(src.fd, src.leaf, dst.fd, dst.leaf, tfd, tf, &st, cmp_buf, tmp_name);
+                    int arc = apply_dedupe_darwin(&src, &dst, tfd, tf, &st, cmp_buf, rs->scratch[0]);
                     close_fd_pair(tfd, dst.fd, tf->wt->root_fd);
-                    if (!arc) tf->wt->index_dirty = true;
 #endif
                     if (arc == 0) {
+#if defined(__APPLE__)
+                        tf->wt->index_dirty = true;
+#endif
                         cm->ok = true;
                         any_applied = true;
                         rep->deduped_files++;
                     } else {
 #if defined(__linux__)
-                        if (gained > 0) {
+                        if (cm->gained > 0) {
                             cm->ok = true;
                             any_applied = true;
                         }
@@ -1153,9 +990,8 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                         record_skip(rep, arc > 0);
                     }
                 }
-                if (ret == 0 && any_applied &&
-                    !compute_cluster_bytes(&sv, members, files, mcount, true, &rep->reclaimed_bytes)) {
-                    ret = -1;
+                if (ret == 0 && any_applied) {
+                    rep->reclaimed_bytes += cluster_bytes(sv, members, mcount, true);
                 }
             }
         }
@@ -1167,12 +1003,11 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
     }
     if (ret == 0) {
         for (size_t i = 0; i < n; i++) {
-            if ((state[i] & 2u) != 0 && (state[i] & 4u) == 0 && !files[i].wt->trust_ctime) {
+            if ((state[i] & 6u) == 2u && !files[i].wt->trust_ctime) {
                 rep->skipped_dirty++;
             }
         }
     }
-    free(sv.items);
     free(members);
     return ret;
 }
@@ -1201,8 +1036,15 @@ typedef struct {
     uint32_t dirblocksize;
 } source_xfs_geom_v1;
 
-static SOURCE_DEDUPE_COLD bool probe_linux_cow_noalloc(int dir_fd, const char *fs, bool *cow_out) {
-    if (strcmp(fs, "xfs") == 0) {
+enum { FS_XFS, FS_BTRFS, FS_BCACHEFS, FS_OVERLAY, FS_EXT4, FS_TMPFS };
+
+static SOURCE_COLD int dedupe_fs(const char *fs) {
+    return source_word_index(fs, "xfs\0btrfs\0bcachefs\0overlayfs\0ext4\0tmpfs\0");
+}
+
+static SOURCE_COLD bool probe_linux_cow_noalloc(int dir_fd, const char *fs, bool *cow_out) {
+    int type = dedupe_fs(fs);
+    if (type == FS_XFS) {
         source_xfs_geom_v1 geom;
         memset(&geom, 0, sizeof(geom));
         if (dir_fd >= 0 && ioctl(dir_fd, _IOR('X', 100, source_xfs_geom_v1), &geom) == 0) {
@@ -1211,24 +1053,13 @@ static SOURCE_DEDUPE_COLD bool probe_linux_cow_noalloc(int dir_fd, const char *f
         }
         return false;
     }
-    if (strcmp(fs, "btrfs") == 0 || strcmp(fs, "bcachefs") == 0) {
-        *cow_out = true;
-        return true;
-    }
-    if (strcmp(fs, "ext4") == 0 || strcmp(fs, "tmpfs") == 0) {
-        *cow_out = false;
-        return true;
-    }
-    return false;
-}
-
-static SOURCE_DEDUPE_COLD bool fs_may_support_dedupe(const char *fs) {
-    return strcmp(fs, "xfs") == 0 || strcmp(fs, "btrfs") == 0 ||
-           strcmp(fs, "bcachefs") == 0 || strcmp(fs, "overlayfs") == 0;
+    if (type < 0 || type == FS_OVERLAY) return false;
+    *cow_out = type == FS_BTRFS || type == FS_BCACHEFS;
+    return true;
 }
 #endif
 
-SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
+DEDUPE_NOINLINE int source_dedupe_run(
     const char *start_dir,
     const source_dedupe_opts *opts,
     source_dedupe_report *report_out,
@@ -1256,7 +1087,7 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
     } else {
         static const char *const k_rev_argv[] = {"rev-parse", "--git-dir", "--git-common-dir", "--is-bare-repository", NULL};
         static const char *const k_top_argv[] = {"rev-parse", "--show-toplevel", NULL};
-        const char *gl[3];
+        const char **gl = rs->paths;
         if (!git_lines(rs, start_dir, k_rev_argv, gl, 3) &&
             resolve_path_from(start_dir, gl[0], true, repo->git_dir) &&
             resolve_path_from(start_dir, gl[1], true, repo->common_dir)) {
@@ -1281,14 +1112,15 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
 
     size_t sort_start = 0;
     if (!env_idx && !rs->base_cfg.is_bare) {
-        const char *cw_argv[] = {"--git-dir", repo->common_dir, "config", "--get", "core.worktree", NULL};
+        static const char *const query[] = {"--git-dir", NULL, "config", "--get", "core.worktree", NULL};
+        memcpy(rs->args, query, sizeof(query));
+        rs->args[1] = repo->common_dir;
         const char *cw_line = NULL;
-        int cw_rc = git_lines(rs, repo->common_dir, cw_argv, &cw_line, 1);
+        int cw_rc = git_lines(rs, repo->common_dir, rs->args, &cw_line, 1);
         if (cw_rc != 0 && cw_rc != 1) {
             fatal_msg = "failed to query git configuration";
             goto finish;
         }
-        int main_rc = 0;
         bool has_main = false;
         if (!cw_rc && cw_line[0] != '\0') {
             has_main = resolve_path_from(repo->common_dir, cw_line, true, scratch[0]);
@@ -1298,13 +1130,8 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
                        lstat(repo->common_dir, &st) == 0 && S_ISDIR(st.st_mode) &&
                        source_path_dirname(repo->common_dir, scratch[0], SOURCE_PATH_MAX) == SOURCE_OK;
         }
-        if (has_main) {
-            main_rc = add_wt_unique(rs, scratch[0], repo->common_dir, NULL);
-        }
-        if (main_rc < 0) {
-            goto fail_oom;
-        }
-        sort_start = main_rc > 0 ? 1 : 0;
+        if (has_main && add_wt_unique(rs, scratch[0], repo->common_dir, NULL) < 0) goto fail_oom;
+        sort_start = rs->wt_count;
     }
     if (!repo->is_bare && repo->top_level[0] != '\0' &&
         add_wt_unique(rs, repo->top_level, repo->git_dir, env_idx ? rs->index_override : NULL) < 0) {
@@ -1335,20 +1162,14 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
     const dedupe_wt *sample = NULL;
     for (size_t i = 0; i < wt_count; i++) {
         dedupe_wt *wt = &wts[i];
-        for (size_t k = 0; k < i; k++) {
-            if (wts[k].root_dev == wt->root_dev && wts[k].probe_reliable) {
-                set_wt_probe(wt, wts[k].cow_ok, true, wts[k].fs_type);
-                goto wt_probed;
-            }
-        }
-        {
-            const char *cands[3] = {wt->root_dir, wt->git_dir, repo->common_dir};
-            const char *probe_dir = cands[0];
+        if (!wt->probe_reliable) {
+            const char *probe_dir = wt->root_dir;
             bool probe_writable = false;
             for (int ai = 0; ai < 3; ai++) {
-                if (access(cands[ai], W_OK) == 0 &&
-                    (ai == 0 || (stat(cands[ai], &st) == 0 && st.st_dev == wt->root_dev))) {
-                    probe_dir = cands[ai];
+                const char *dir = ai == 0 ? wt->root_dir : ai == 1 ? wt->git_dir : repo->common_dir;
+                if (access(dir, W_OK) == 0 &&
+                    (ai == 0 || (stat(dir, &st) == 0 && st.st_dev == wt->root_dev))) {
+                    probe_dir = dir;
                     probe_writable = true;
                     break;
                 }
@@ -1361,24 +1182,26 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
                 reliable = true;
             }
             (void)probe_writable;
-            set_wt_probe(wt, cow_ok, reliable, rs->probe.fs_type);
 #else
-            set_wt_probe(wt, rs->probe.supported, rs->probe.supported || probe_writable, rs->probe.fs_type);
+            bool cow_ok = rs->probe.supported;
+            bool reliable = cow_ok || probe_writable;
 #endif
-            for (size_t k = 0; wt->probe_reliable && k < i; k++) {
-                if (wts[k].root_dev == wt->root_dev && !wts[k].probe_reliable) {
-                    set_wt_probe(&wts[k], wt->cow_ok, true, rs->probe.fs_type);
+            for (size_t k = 0; k < wt_count; k++) {
+                dedupe_wt *peer = &wts[k];
+                if (reliable ? peer->root_dev == wt->root_dev : peer == wt) {
+                    peer->cow_ok = cow_ok;
+                    peer->probe_reliable = reliable;
+                    source_copy_cstr(peer->fs_type, sizeof(peer->fs_type), rs->probe.fs_type);
                 }
             }
         }
-    wt_probed:
         if (wt->cow_ok && (!sample || strcmp(wt->root_dir, repo->top_level) == 0)) {
             sample = wt;
         }
     }
 #if defined(__linux__)
     for (size_t i = 0; i < wt_count; i++) {
-        if (!wts[i].cow_ok && !wts[i].probe_reliable && fs_may_support_dedupe(wts[i].fs_type)) {
+        if (!wts[i].cow_ok && !wts[i].probe_reliable && (unsigned)dedupe_fs(wts[i].fs_type) <= FS_OVERLAY) {
             any_linux_probe_pending = true;
         }
     }
@@ -1450,7 +1273,9 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
             if ((e->ext_flags & SOURCE_CE_EXT_INTENT_TO_ADD) != 0) {
                 goto scan_dirty;
             }
-            dedupe_file candidate = {.wt = wt, .entry = e};
+            dedupe_file candidate;
+            candidate.wt = wt;
+            candidate.entry = e;
 #if defined(__linux__)
             parent_dir dir;
             if (open_candidate(&candidate, -1, &dir, &st, report_out)) continue;
@@ -1501,13 +1326,13 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
             report_out->skipped_other++;
         }
     }
-    bool saw_unsupported = false;
+    rs->apply = opts->apply;
     if (fatal_msg == NULL && rs->file_count > 1) {
         dedupe_file *files = rs->files;
         size_t file_count = rs->file_count;
         qsort(files, file_count, sizeof(dedupe_file), cmp_dedupe_file);
-        uint8_t *cmp_buf = malloc(DEDUPE_CMP_BUFSZ * 2u);
-        if (cmp_buf == NULL) {
+        rs->cmp_buf = malloc(DEDUPE_CMP_BUFSZ * 2u);
+        if (rs->cmp_buf == NULL) {
             goto fail_oom;
         }
         for (size_t i = 0; i < file_count;) {
@@ -1516,24 +1341,20 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
                 j++;
             }
             if (j - i >= 2 &&
-                process_group(files + i, j - i, opts, report_out->cow_supported, cmp_buf, scratch[0], report_out, &saw_unsupported) != 0) {
-                free(cmp_buf);
+                process_group(files + i, j - i, rs, report_out) != 0) {
                 goto fail_oom;
             }
             i = j;
         }
-        free(cmp_buf);
     }
 #if defined(__linux__)
     if (fatal_msg == NULL && opts->apply && !report_out->cow_supported) {
         if (report_out->deduped_files > 0) {
             report_out->cow_supported = true;
-        } else if (saw_unsupported) {
+        } else if (rs->saw_unsupported) {
             fatal_msg = "copy-on-write deduplication is not supported on this filesystem";
         }
     }
-#else
-    (void)saw_unsupported;
 #endif
 
 #if defined(__APPLE__)
@@ -1541,8 +1362,11 @@ SOURCE_DEDUPE_NOINLINE int source_dedupe_run(
         if (!wts[i].index_dirty) {
             continue;
         }
-        const char *uargv[] = {"--git-dir", wts[i].git_dir, "--work-tree", wts[i].root_dir, "update-index", "-q", "--refresh", NULL};
-        int urc = git_lines(rs, wts[i].root_dir, uargv, NULL, 0);
+        static const char *const refresh[] = {"--git-dir", NULL, "--work-tree", NULL, "update-index", "-q", "--refresh", NULL};
+        memcpy(rs->args, refresh, sizeof(refresh));
+        rs->args[1] = wts[i].git_dir;
+        rs->args[3] = wts[i].root_dir;
+        int urc = git_lines(rs, wts[i].root_dir, rs->args, NULL, 0);
         if (urc != 0 && urc != 1) {
             fatal_msg = "failed to refresh git index after dedupe";
             break;
@@ -1558,6 +1382,8 @@ finish:
         if (rs->large_odb_open) {
             source_odb_close(&rs->large_odb);
         }
+        free(rs->spans.items);
+        free(rs->cmp_buf);
         free(rs->files);
         for (size_t i = 0; i < rs->wt_count; i++) {
             free_dedupe_wt(&rs->wts[i]);
@@ -1573,22 +1399,19 @@ finish:
     return fatal_msg != NULL ? 128 : 0;
 }
 
-static SOURCE_DEDUPE_COLD void format_bytes(uint64_t bytes, char *out) {
-    static const char k_units[][4] = {"B", "KiB", "MiB", "GiB"};
-    unsigned u = 0;
-    while (u < 3 && bytes >= (1024ULL << (u * 10))) {
-        u++;
-    }
-    if (u == 0) {
+static SOURCE_COLD void format_bytes(uint64_t bytes, char *out) {
+    static const char units[] = "KMG";
+    if (bytes < 1024) {
         snprintf(out, 32, "%llu B", (unsigned long long)bytes);
         return;
     }
-    unsigned sh = u * 10;
-    uint64_t tenths = (bytes * 10ULL + (1ULL << (sh - 1))) >> sh;
-    snprintf(out, 32, "%llu.%llu %s", (unsigned long long)(tenths / 10ULL), (unsigned long long)(tenths % 10ULL), k_units[u]);
+    unsigned u = (unsigned)(bytes >= (1u << 20)) + (unsigned)(bytes >= (1u << 30));
+    unsigned shift = 10 * (u + 1);
+    uint64_t tenths = (bytes * 10ULL + (1ULL << (shift - 1))) >> shift;
+    snprintf(out, 32, "%llu.%llu %ciB", (unsigned long long)(tenths / 10), (unsigned long long)(tenths % 10), units[u]);
 }
 
-SOURCE_DEDUPE_COLD int source_cmd_dedupe(const source_dedupe_opts *opts) {
+SOURCE_COLD int source_cmd_dedupe(const source_dedupe_opts *opts) {
     source_dedupe_report rep;
     char err_msg[256];
     int rc = source_dedupe_run(NULL, opts, &rep, err_msg, sizeof(err_msg));
@@ -1596,23 +1419,28 @@ SOURCE_DEDUPE_COLD int source_cmd_dedupe(const source_dedupe_opts *opts) {
         return source_error(opts->json_output, err_msg, rc);
     }
     if (opts->json_output) {
-        static const char k_tf[][6] = {"false", "true"};
+#if defined(__APPLE__) && defined(__x86_64__)
+        __attribute__((section("__DATA,__const")))
+#endif
+        static const char keys[] =
+            "worktrees_scanned\0files_scanned\0candidate_files\0deduped_files\0"
+            "skipped_already_shared\0skipped_dirty\0skipped_other\0reclaimable_bytes\0reclaimed_bytes\0";
+        _Static_assert(offsetof(source_dedupe_report, filesystem) == 9 * sizeof(uint64_t), "dedupe counters");
         source_buf j = {0};
-        (void)source_buf_appendf(
-            &j, "{\"ok\":true,\"dry_run\":%s,\"worktrees_scanned\":%" PRIu64 ",\"files_scanned\":%" PRIu64
-            ",\"candidate_files\":%" PRIu64 ",\"deduped_files\":%" PRIu64
-            ",\"skipped_already_shared\":%" PRIu64 ",\"skipped_dirty\":%" PRIu64 ",\"skipped_other\":%" PRIu64
-            ",\"reclaimable_bytes\":%" PRIu64 ",\"reclaimed_bytes\":%" PRIu64,
-            k_tf[!opts->apply], rep.worktrees_scanned, rep.files_scanned, rep.candidate_files,
-            rep.deduped_files, rep.skipped_already_shared, rep.skipped_dirty, rep.skipped_other,
-            rep.reclaimable_bytes, rep.reclaimed_bytes
-        );
+        (void)source_buf_appendf(&j, "{\"ok\":true,\"dry_run\":%s", opts->apply ? "false" : "true");
+        const char *key = keys;
+        for (size_t i = 0; i < offsetof(source_dedupe_report, filesystem); i += sizeof(uint64_t)) {
+            uint64_t count;
+            memcpy(&count, (const char *)&rep + i, sizeof(count));
+            (void)source_buf_appendf(&j, ",\"%s\":%" PRIu64, key, count);
+            key += strlen(key) + 1;
+        }
         source_json_append_kv(&j, ",\"filesystem\":", rep.filesystem);
-        (void)source_buf_appendf(&j, ",\"cow_supported\":%s,\"elapsed_ms\":%.2f}\n", k_tf[rep.cow_supported], rep.elapsed_ms);
+        (void)source_buf_appendf(&j, ",\"cow_supported\":%s,\"elapsed_ms\":%.2f}\n", rep.cow_supported ? "true" : "false", rep.elapsed_ms);
         source_flush_buf_stdout(&j);
     } else if (!opts->quiet) {
         bool ap = opts->apply;
-        char sz_buf[32];
+        char *sz_buf = err_msg;
         format_bytes(ap ? rep.reclaimed_bytes : rep.reclaimable_bytes, sz_buf);
         printf(
             "Scanned %llu worktrees (%llu files): %llu %s files, %s %s\n",
