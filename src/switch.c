@@ -19,6 +19,12 @@
 #include <sys/mman.h>
 #include <time.h>
 
+#if defined(__clang__)
+#define SWITCH_SETUP __attribute__((cold, minsize, noinline))
+#else
+#define SWITCH_SETUP __attribute__((cold))
+#endif
+
 static volatile sig_atomic_t cancelled;
 
 static void cancel_switch(int sig) {
@@ -638,7 +644,7 @@ done:
     return rc;
 }
 
-static SOURCE_UTIL_COLD __attribute__((noinline)) bool eligible(const source_repo *repo, source_config *cfg, switch_state *state) {
+static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, switch_state *state) {
     char hook[SOURCE_PATH_MAX], attrs[SOURCE_PATH_MAX];
     source_config_extra *extra = &state->extra;
     if (source_config_load(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, extra) ||
@@ -663,7 +669,7 @@ static SOURCE_UTIL_COLD __attribute__((noinline)) bool eligible(const source_rep
     return true;
 }
 
-static SOURCE_UTIL_COLD __attribute__((noinline)) int switch_locked(switch_state *state, source_odb *odb) {
+static SWITCH_SETUP int switch_locked(switch_state *state, source_odb *odb) {
     const source_repo *repo = state->repo;
     const char *ref = state->ref;
     source_oid from, to;

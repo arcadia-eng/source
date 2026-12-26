@@ -5,12 +5,6 @@
 #include <dirent.h>
 #include <stdarg.h>
 
-#if defined(__clang__)
-#define SOURCE_UTIL_COLD __attribute__((cold, minsize))
-#else
-#define SOURCE_UTIL_COLD __attribute__((cold))
-#endif
-
 void source_buf_free(source_buf *b);
 void source_buf_reset(source_buf *b);
 int source_buf_reserve(source_buf *b, size_t add);

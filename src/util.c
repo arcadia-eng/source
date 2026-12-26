@@ -24,6 +24,12 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__clang__)
+#define SOURCE_UTIL_COLD __attribute__((cold, minsize))
+#else
+#define SOURCE_UTIL_COLD __attribute__((cold))
+#endif
+
 SOURCE_UTIL_COLD void source_buf_free(source_buf *b) {
     free(b->data);
     *b = (source_buf){0};
