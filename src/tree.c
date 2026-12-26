@@ -125,12 +125,29 @@ static int raw_tree_item_cmp(const raw_tree_item *a, const raw_tree_item *b) {
     return ca - cb;
 }
 
-static int parse_tree_items(const uint8_t *buf, size_t len, source_hash_alg alg, raw_tree_item **items_out, size_t *count_out) {
-    size_t rawsz = source_oid_rawsz(alg);
+typedef struct {
+    uint8_t *buf;
+    raw_tree_item *items;
+    size_t count;
+} raw_tree;
+
+static void free_tree(raw_tree *tree) {
+    free(tree->items);
+    free(tree->buf);
+}
+
+static int load_tree_items(source_odb *odb, const source_oid *oid, raw_tree *tree) {
+    source_obj_type type;
+    uint8_t *buf;
+    size_t len;
+    int rc = source_odb_read(odb, oid, &type, &buf, &len);
+    if (rc) return rc;
+    size_t rawsz = source_oid_rawsz(odb->hash_alg);
     size_t cap = 0;
     size_t cnt = 0;
     raw_tree_item *items = NULL;
-    int rc = SOURCE_ERR_FORMAT;
+    rc = SOURCE_ERR_FORMAT;
+    if (type != SOURCE_OBJ_TREE) goto fail;
     size_t pos = 0;
     while (pos < len) {
         uint32_t mode = 0;
@@ -169,31 +186,12 @@ static int parse_tree_items(const uint8_t *buf, size_t len, source_hash_alg alg,
         cnt++;
         pos += rawsz;
     }
-    *items_out = items;
-    *count_out = cnt;
+    *tree = (raw_tree){buf, items, cnt};
     return SOURCE_OK;
 fail:
     free(items);
+    free(buf);
     return rc;
-}
-
-static int load_tree_items(source_odb *odb, const source_oid *oid, uint8_t **buf_out, raw_tree_item **items_out, size_t *cnt_out) {
-    source_obj_type otype = SOURCE_OBJ_NONE;
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    int rc = source_odb_read(odb, oid, &otype, &buf, &len);
-    if (rc == SOURCE_OK && otype != SOURCE_OBJ_TREE) {
-        rc = SOURCE_ERR_FORMAT;
-    }
-    if (rc == SOURCE_OK) {
-        rc = parse_tree_items(buf, len, odb->hash_alg, items_out, cnt_out);
-    }
-    if (rc != SOURCE_OK) {
-        free(buf);
-        return rc;
-    }
-    *buf_out = buf;
-    return SOURCE_OK;
 }
 
 size_t source_index_lower_bound(const source_index *idx, const char *prefix, size_t plen) {
@@ -241,7 +239,6 @@ static int copy_subtree_from_index(source_plan *plan, const source_index *src_id
 static int walk_tree_diff(
     source_odb *odb,
     const source_index *src_idx,
-    bool src_idx_matches_src_tree,
     const source_oid *src_tree_oid,
     const source_oid *dst_tree_oid,
     char *path_buf,
@@ -252,36 +249,24 @@ static int walk_tree_diff(
     if (depth >= 256) {
         return SOURCE_ERR_FORMAT;
     }
-    bool have_src = src_idx_matches_src_tree && src_tree_oid != NULL;
-    if (have_src && source_oid_eq(src_tree_oid, dst_tree_oid)) {
+    if (src_tree_oid && source_oid_eq(src_tree_oid, dst_tree_oid)) {
         return copy_subtree_from_index(plan, src_idx, path_buf, prefix_len);
     }
 
-    uint8_t *dbuf = NULL;
-    raw_tree_item *ditems = NULL;
-    size_t dcnt = 0;
-    int rc = load_tree_items(odb, dst_tree_oid, &dbuf, &ditems, &dcnt);
-    if (rc != SOURCE_OK) {
-        return rc;
-    }
-
-    uint8_t *sbuf = NULL;
-    raw_tree_item *sitems = NULL;
-    size_t scnt = 0;
-    if (have_src) {
-        (void)load_tree_items(odb, src_tree_oid, &sbuf, &sitems, &scnt);
-    }
-
+    raw_tree dst, src = {0};
+    int rc = load_tree_items(odb, dst_tree_oid, &dst);
+    if (rc) return rc;
+    if (src_tree_oid) (void)load_tree_items(odb, src_tree_oid, &src);
     size_t si = 0;
     size_t off = prefix_len > 0 ? prefix_len + 1 : 0;
-    for (size_t di = 0; di < dcnt; di++) {
-        const raw_tree_item *d = &ditems[di];
+    for (size_t di = 0; di < dst.count; di++) {
+        const raw_tree_item *d = &dst.items[di];
         int scmp = 1;
-        while (si < scnt && (scmp = raw_tree_item_cmp(&sitems[si], d)) < 0) {
+        while (si < src.count && (scmp = raw_tree_item_cmp(&src.items[si], d)) < 0) {
             si++;
         }
-        const source_oid *matched_src_sub = (si < scnt && scmp == 0 && sitems[si].mode == 040000u)
-            ? &sitems[si].oid : NULL;
+        const source_oid *matched_src_sub = (si < src.count && scmp == 0 && src.items[si].mode == 040000u)
+            ? &src.items[si].oid : NULL;
         size_t cplen = off + d->name_len;
         if (cplen >= SOURCE_PATH_MAX) {
             rc = SOURCE_ERR_FORMAT;
@@ -293,7 +278,7 @@ static int walk_tree_diff(
         memcpy(path_buf + off, d->name, d->name_len + 1);
 
         if (d->mode == 040000u) {
-            rc = walk_tree_diff(odb, src_idx, src_idx_matches_src_tree, matched_src_sub, &d->oid, path_buf, cplen, depth + 1, plan);
+            rc = walk_tree_diff(odb, src_idx, matched_src_sub, &d->oid, path_buf, cplen, depth + 1, plan);
         } else {
             rc = plan_push(plan, path_buf, cplen, d->mode == 0100664u ? 0100644u : d->mode, &d->oid);
         }
@@ -303,10 +288,8 @@ static int walk_tree_diff(
         }
     }
 
-    free(sitems);
-    free(sbuf);
-    free(ditems);
-    free(dbuf);
+    free_tree(&src);
+    free_tree(&dst);
     return rc;
 }
 
@@ -330,16 +313,10 @@ static const source_index_entry *match_sorted_path(
     return NULL;
 }
 
-typedef enum {
-    CONE_RULE_NONE = 0,
-    CONE_RULE_RECURSIVE = 1,
-    CONE_RULE_PARENT = 2
-} cone_rule_kind;
-
 typedef struct {
     char *dir;
     size_t len;
-    cone_rule_kind kind;
+    bool parent;
 } cone_rule;
 
 typedef struct {
@@ -348,17 +325,7 @@ typedef struct {
     cone_rule *rules;
 } cone_ruleset;
 
-static SOURCE_TREE_COLD void free_cone_ruleset(cone_ruleset *cs) {
-    if (cs->rules != NULL) {
-        for (size_t i = 0; i < cs->nrules; i++) {
-            free(cs->rules[i].dir);
-        }
-        free(cs->rules);
-    }
-    memset(cs, 0, sizeof(*cs));
-}
-
-static SOURCE_TREE_COLD bool cone_unescape_dir(const char *p, size_t len, char *out, size_t out_sz, size_t *out_len) {
+static SOURCE_TREE_COLD bool cone_unescape_dir(const char *p, size_t len, char *out, size_t *out_len) {
     if (len == 0) {
         return false;
     }
@@ -374,47 +341,43 @@ static SOURCE_TREE_COLD bool cone_unescape_dir(const char *p, size_t len, char *
         } else if (c != '\0' && strchr(k_sp + 1, c) != NULL) {
             return false;
         }
-        if (w + 1 >= out_sz) {
+        if (w + 1 >= SOURCE_PATH_MAX) {
             return false;
         }
         out[w++] = c;
     }
-    out[w] = '\0';
     *out_len = w;
     return true;
 }
 
-static SOURCE_TREE_COLD ssize_t cone_find_dir(const cone_ruleset *cs, size_t n, cone_rule_kind kind, const char *dir, size_t len) {
-    for (size_t j = n; j > 0; j--) {
-        const cone_rule *cr = &cs->rules[j - 1];
-        if (cr->kind == kind && cr->len == len && memcmp(cr->dir, dir, len) == 0) {
-            return (ssize_t)(j - 1);
-        }
+static SOURCE_TREE_COLD cone_rule *cone_find_dir(const cone_ruleset *cs, bool parent, const char *dir, size_t len) {
+    for (size_t j = cs->nrules; j; j--) {
+        cone_rule *cr = &cs->rules[j - 1];
+        if (cr->parent == parent && cr->len == len && !memcmp(cr->dir, dir, len)) return cr;
     }
-    return -1;
+    return NULL;
 }
 
-static SOURCE_TREE_COLD bool build_cone_ruleset(const source_pattern_rule *rules, size_t nrules, bool has_empty_slash, cone_ruleset *cs, char *unesc) {
+static SOURCE_TREE_COLD bool build_cone_ruleset(const source_pattern_rule *rules, size_t nrules, bool has_empty_slash, cone_ruleset *cs, char *unesc, size_t remaining) {
     if (has_empty_slash) {
         return false;
     }
     if (nrules == 0) {
         return true;
     }
-    cs->nrules = nrules;
     cs->rules = calloc(nrules, sizeof(*cs->rules));
     if (cs->rules == NULL) {
-        goto fail;
+        return false;
     }
     for (size_t i = 0; i < nrules; i++) {
         const source_pattern_rule *r = &rules[i];
         if (!r->leading_slash) {
-            goto fail;
+            return false;
         }
         if (r->pat_len == 1 && r->pat[0] == '*') {
             if (!r->dir_only) {
                 if (r->negated) {
-                    goto fail;
+                    return false;
                 }
                 cs->full_cone = true;
             } else if (r->negated) {
@@ -423,37 +386,31 @@ static SOURCE_TREE_COLD bool build_cone_ruleset(const source_pattern_rule *rules
             continue;
         }
         if (!r->dir_only) {
-            goto fail;
+            return false;
         }
         size_t src_len = r->pat_len;
         if (r->negated) {
             if (src_len < 3 || r->pat[src_len - 1] != '*' || r->pat[src_len - 2] != '/') {
-                goto fail;
+                return false;
             }
             src_len -= 2;
         }
         size_t ulen = 0;
-        if (!cone_unescape_dir(r->pat, src_len, unesc, SOURCE_PATH_MAX, &ulen)) {
-            goto fail;
+        if (src_len > remaining || !cone_unescape_dir(r->pat, src_len, unesc, &ulen)) {
+            return false;
         }
-        ssize_t hit = cone_find_dir(cs, i, r->negated ? CONE_RULE_RECURSIVE : CONE_RULE_PARENT, unesc, ulen);
+        cone_rule *hit = cone_find_dir(cs, !r->negated, unesc, ulen);
         if (r->negated) {
-            if (hit < 0) {
-                goto fail;
-            }
-            cs->rules[hit].kind = CONE_RULE_PARENT;
+            if (!hit) return false;
+            hit->parent = true;
         } else {
-            if (hit >= 0 || (cs->rules[i].dir = source_strdup_n(unesc, ulen)) == NULL) {
-                goto fail;
-            }
-            cs->rules[i].len = ulen;
-            cs->rules[i].kind = CONE_RULE_RECURSIVE;
+            if (hit) return false;
+            cs->rules[cs->nrules++] = (cone_rule){unesc, ulen, false};
+            unesc += ulen;
+            remaining -= ulen;
         }
     }
     return true;
-fail:
-    free_cone_ruleset(cs);
-    return false;
 }
 
 static SOURCE_TREE_COLD int sparse_last_match_exact(const char *path, bool is_dir, const source_pattern_rule *rules, size_t nrules) {
@@ -497,8 +454,7 @@ static SOURCE_TREE_COLD bool sparse_match_path(
         size_t parent_len = (size_t)(last_slash - buf);
         for (size_t i = 0; i < cs->nrules; i++) {
             const cone_rule *cr = &cs->rules[i];
-            if (cr->kind != CONE_RULE_NONE &&
-                (cr->kind == CONE_RULE_PARENT ? cr->len == parent_len : cr->len <= parent_len) &&
+            if ((cr->parent ? cr->len == parent_len : cr->len <= parent_len) &&
                 buf[cr->len] == '/' &&
                 memcmp(buf, cr->dir, cr->len) == 0) {
                 return true;
@@ -531,7 +487,7 @@ static SOURCE_TREE_COLD bool sparse_load_rules(
     source_pattern_rule **rules_out,
     size_t *nrules_out,
     cone_ruleset *cs,
-    char *scratch
+    char *dirs
 ) {
     bool has_empty_slash = false;
     *rules_out = NULL;
@@ -542,11 +498,11 @@ static SOURCE_TREE_COLD bool sparse_load_rules(
         rules_out, nrules_out, &has_empty_slash
     );
     memset(cs, 0, sizeof(*cs));
-    return cone && build_cone_ruleset(*rules_out, *nrules_out, has_empty_slash, cs, scratch);
+    return cone && build_cone_ruleset(*rules_out, *nrules_out, has_empty_slash, cs, dirs, len);
 }
 
 static SOURCE_TREE_COLD void sparse_free(cone_ruleset *cs, source_pattern_rule *rules, size_t nrules) {
-    free_cone_ruleset(cs);
+    free(cs->rules);
     source_free_pattern_rules(rules, nrules);
 }
 
@@ -558,9 +514,12 @@ bool source_sparse_match_rules(const char *rules_text, size_t rules_len, bool co
     source_pattern_rule *rules = NULL;
     size_t nrules = 0;
     cone_ruleset cs;
-    bool use_cone = sparse_load_rules((const uint8_t *)rules_text, rules_len, cone, ignore_case, &rules, &nrules, &cs, scratch);
+    char *dirs = cone && rules_len ? malloc(rules_len) : NULL;
+    bool use_cone = sparse_load_rules((const uint8_t *)rules_text, rules_len, cone && (!rules_len || dirs),
+                                      ignore_case, &rules, &nrules, &cs, dirs);
     bool keep = sparse_match_path(path, use_cone, &cs, rules, nrules, ignore_case, scratch);
     sparse_free(&cs, rules, nrules);
+    free(dirs);
     free(scratch);
     return keep;
 }
@@ -580,8 +539,7 @@ static SOURCE_TREE_COLD int apply_sparse_checkout(const source_config *cfg, cons
     source_pattern_rule *rules = NULL;
     size_t nrules = 0;
     cone_ruleset cs;
-    bool use_cone = sparse_load_rules(raw, len, cfg->sparse_checkout_cone, cfg->ignore_case, &rules, &nrules, &cs, scratch);
-    free(raw);
+    bool use_cone = sparse_load_rules(raw, len, cfg->sparse_checkout_cone, cfg->ignore_case, &rules, &nrules, &cs, (char *)raw);
     int rc = SOURCE_OK;
     if (!use_cone) {
         for (size_t r = 0; r < nrules; r++) {
@@ -600,6 +558,7 @@ static SOURCE_TREE_COLD int apply_sparse_checkout(const source_config *cfg, cons
         }
     }
 done:
+    free(raw);
     sparse_free(&cs, rules, nrules);
     return rc;
 }
@@ -1124,8 +1083,7 @@ __attribute__((noinline)) int source_plan_build(
     int rc = walk_tree_diff(
         odb,
         src_idx,
-        src_idx_matches_head,
-        head_tree_oid,
+        src_idx_matches_head ? head_tree_oid : NULL,
         target_tree_oid,
         scratch,
         0,
@@ -1234,15 +1192,13 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
                      char *path, size_t prefix, size_t depth, source_diff *diff) {
     if (depth >= 256) return SOURCE_ERR_FORMAT;
     if (from && to && source_oid_eq(from, to)) return SOURCE_OK;
-    raw_tree_item *left = NULL, *right = NULL;
-    uint8_t *lb = NULL, *rb = NULL;
-    size_t nl = 0, nr = 0;
-    int rc = from ? load_tree_items(odb, from, &lb, &left, &nl) : SOURCE_OK;
-    if (!rc && to) rc = load_tree_items(odb, to, &rb, &right, &nr);
-    for (size_t i = 0, j = 0; !rc && (i < nl || j < nr);) {
-        int cmp = i == nl ? 1 : j == nr ? -1 : raw_tree_item_cmp(left + i, right + j);
-        raw_tree_item *a = cmp <= 0 ? &left[i++] : NULL;
-        raw_tree_item *b = cmp >= 0 ? &right[j++] : NULL;
+    raw_tree left = {0}, right = {0};
+    int rc = from ? load_tree_items(odb, from, &left) : SOURCE_OK;
+    if (!rc && to) rc = load_tree_items(odb, to, &right);
+    for (size_t i = 0, j = 0; !rc && (i < left.count || j < right.count);) {
+        int cmp = i == left.count ? 1 : j == right.count ? -1 : raw_tree_item_cmp(left.items + i, right.items + j);
+        raw_tree_item *a = cmp <= 0 ? &left.items[i++] : NULL;
+        raw_tree_item *b = cmp >= 0 ? &right.items[j++] : NULL;
         bool same_oid = a && b && source_oid_eq(&a->oid, &b->oid);
         if (same_oid && a->mode == b->mode) continue;
         raw_tree_item *item = b ? b : a;
@@ -1279,10 +1235,8 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
             change->after.oid = b->oid;
         }
     }
-    free(left);
-    free(right);
-    free(lb);
-    free(rb);
+    free_tree(&left);
+    free_tree(&right);
     return rc;
 }
 
