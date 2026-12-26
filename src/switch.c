@@ -57,7 +57,7 @@ typedef struct {
     bool ignore_case;
 } switch_state;
 
-[[gnu::noinline]] static int path_byte(unsigned char c) {
+__attribute__((noinline)) static int path_byte(unsigned char c) {
     if (!c) return 0;
     if (c == '/') return 1;
     return (c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c) + 1;

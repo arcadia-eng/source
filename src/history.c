@@ -954,11 +954,11 @@ static SOURCE_COLD int rev_parse(history *h, char **args, bool bare) {
                 long n = strtol(value, NULL, 10);
                 width = n < 4 ? 4 : (size_t)n;
             }
-            [[fallthrough]];
+            __attribute__((fallthrough));
         case 0: verify = true; continue;
         case 1:
         case 2: quiet = true; continue;
-        case 3: args++; [[fallthrough]];
+        case 3: args++; __attribute__((fallthrough));
         case -1:
             if (!verify || !*args || args[1] || h->out.len || (opt < 0 && **args == '-'))
                 return -1;

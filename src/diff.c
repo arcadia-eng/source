@@ -162,7 +162,7 @@ static bool emit(source_buf *out, char sign, const Text *text, int from, int to)
     return true;
 }
 
-[[gnu::noinline]] static bool hunks(source_buf *out, const Text *old, const Text *new, Stat *stat) {
+__attribute__((noinline)) static bool hunks(source_buf *out, const Text *old, const Text *new, Stat *stat) {
     Change list[MAX_EDITS];
     int count = changes(old, new, list, stat);
     if (stat) return count != 0;
@@ -242,7 +242,7 @@ static bool read_regular(const char *path, source_buf *buf, const struct stat *k
 bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
                        source_buf *work, source_oid *oid);
 
-[[gnu::noinline]]
+__attribute__((noinline))
 bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
                        source_buf *work, source_oid *oid) {
     enum { SLOTS = 16 };

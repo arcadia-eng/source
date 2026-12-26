@@ -6,10 +6,11 @@ from pathlib import Path
 
 
 C_TOKENS = re.compile(
-    r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(?P<comment>//[^\n]*|/\*)''',
+    r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?P<comment>//[^\n]*|/\*)|(?P<attribute>\[\s*\[)''',
     re.DOTALL,
 )
 IGNORED_DIAGNOSTIC = re.compile(r"^[ \t]*#[ \t]*pragma\s+(?:GCC|clang)\s+diagnostic\s+ignored\b", re.MULTILINE)
+PRIVATE_HINT = re.compile(r"/[hHuU]|-[^>]|[€£$]|[aA](?i:gt_|kia|sia)|[cC](?i:lau|ode)|[gG](?i:pt|h|ithub_)")
 PRIVATE_MARKERS = re.compile(
     r"/(?:home|Users)/" + "work|"
     + r"/(?:home|Users)/" + "arca" + "dia|"
@@ -29,12 +30,7 @@ HTML_HREF_RE = re.compile(r'<a\s+[^>]*href="([^"]+)"')
 
 
 def list_files():
-    probe = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if probe.returncode == 0:
+    if Path(".git").exists():
         tracked = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
         return [Path(os.fsdecode(name)) for name in filter(None, tracked)]
     found = []
@@ -54,16 +50,25 @@ def main():
     files = list_files()
     failed = False
     repo_root = Path.cwd().resolve()
+    runners = "\n".join(
+        line.partition("#")[0]
+        for runner in ("tests/test_gc.sh", "Makefile")
+        for line in Path(runner).read_text(encoding="utf-8").splitlines()
+    )
     for path in files:
         if not path.exists():
             continue
         source = path.read_text(encoding="utf-8", errors="replace")
+        if path.match("tests/test_*.py") and not re.search(rf"(?<![\w.-]){re.escape(path.name)}(?![\w.-])", runners):
+            print(f"{path}: reference this test in tests/test_gc.sh or Makefile", file=sys.stderr)
+            failed = True
+        is_markdown = path.suffix == ".md"
         in_fence = False
         for line, value in enumerate(source.splitlines(), 1):
-            if PRIVATE_MARKERS.search(value):
+            if PRIVATE_HINT.search(value) and PRIVATE_MARKERS.search(value):
                 print(f"{path}:{line}: potential private reference or credential", file=sys.stderr)
                 failed = True
-            if path.suffix != ".md":
+            if not is_markdown:
                 continue
             if value.lstrip().startswith("```"):
                 in_fence = not in_fence
@@ -85,9 +90,14 @@ def main():
                 print(f"{path}:{line}: compiler warning suppression", file=sys.stderr)
                 failed = True
             for match in C_TOKENS.finditer(spliced):
-                if match.group("comment"):
-                    print(f"{path}:{spliced.count(chr(10), 0, match.start()) + 1}: C comment", file=sys.stderr)
-                    failed = True
+                if not match.lastgroup:
+                    continue
+                line = spliced.count("\n", 0, match.start()) + 1
+                issue = "C comment"
+                if match.lastgroup == "attribute":
+                    issue = "C23 [[...]] attribute: use _Noreturn or __attribute__((...)) for GCC 12"
+                print(f"{path}:{line}: {issue}", file=sys.stderr)
+                failed = True
     if not failed:
         print(f"Hygiene check passed for {len(files)} tracked files")
     return failed
