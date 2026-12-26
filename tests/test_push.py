@@ -106,12 +106,18 @@ def exercise(src, root, fmt, server=None, other=None):
     git(repo, "add", "data", "shared")
     git(repo, "commit", "-qm", "base")
     base = tip(repo)
+    if not server:
+        private = git(repo, "commit-tree", "HEAD^{tree}", "-m", "private")
+        git(repo, "update-ref", "refs/heads/private", private)
+        git(repo, "repack", "-adq")
     before = config.read_bytes()
     push("--dry-run", "-u", "origin", "main")
     assert config.read_bytes() == before and not git(remote, "for-each-ref")
     push("-u", "origin", "main")
     assert tip(remote) == tip(repo, "origin/main") == base
-    if server:
+    if not server:
+        assert subprocess.run(["git", "-C", remote, "cat-file", "-e", private]).returncode == 1
+    else:
         assert server.clients[-2] == server.clients[-1]
         push(url + "/idle", "main:idle")
         assert server.clients[-2] != server.clients[-1] and tip(remote, "idle") == base
@@ -143,13 +149,45 @@ def exercise(src, root, fmt, server=None, other=None):
     git(remote, "update-ref", "refs/heads/main", new)
     push("--force-with-lease", "origin", rewind, status=1)
     assert tip(remote) == new and tip(repo, "origin/main") == base
-    push("--force", "origin", rewind)
-    assert tip(remote) == base
+    push("--force-with-lease=main:origin/main", "origin", rewind, status=1)
+    assert tip(remote) == new and tip(repo, "origin/main") == base
+    push("--force-with-lease=refs/heads/main:refs/heads/main", "origin", rewind)
+    assert tip(remote) == tip(repo, "origin/main") == base
     git(repo, "pack-refs", "--all")
     push("--delete", "origin", "second")
     assert not git(remote, "for-each-ref", "refs/heads/second")
     assert not git(repo, "for-each-ref", "refs/remotes/origin/second")
     assert tip(repo, "origin/main") == base
+
+    git(repo, "remote", "rename", "origin", "upstream")
+    git(repo, "config", "push.default", "simple")
+    git(repo, "config", "branch.main.merge", "refs/heads/other")
+    push(status=1)
+    assert tip(remote) == base and not git(remote, "for-each-ref", "refs/heads/other")
+    git(repo, "config", "branch.main.merge", "refs/heads/main")
+    push()
+    assert tip(remote) == tip(repo, "upstream/main") == new
+    git(repo, "remote", "rename", "upstream", "origin")
+    git(repo, "config", "push.default", "current")
+    git(repo, "config", "--unset", "branch.main.merge")
+    git(remote, "update-ref", "refs/heads/main", base)
+    push("origin")
+    assert tip(remote) == new
+    git(repo, "config", "--unset", "push.default")
+    git(repo, "tag", "-am", "release", "release/v1", base)
+    git(repo, "pack-refs", "--all")
+    git(repo, "tag", "latest")
+    git(repo, "tag", "-am", "blob", "data", "HEAD:data")
+    push("origin", "--tags")
+    for tag in ("release/v1", "latest", "data"):
+        assert tip(remote, "refs/tags/" + tag) == tip(repo, "refs/tags/" + tag)
+    assert tip(remote, "release/v1^{}") == base
+    assert tip(remote, "data^{}") == tip(repo, "HEAD:data")
+    git(repo, "tag", "-f", "latest", base)
+    push("origin", "--tags", status=1)
+    assert tip(remote, "latest") == new
+    push("--force", "origin", rewind)
+    assert tip(remote) == base
 
     hook = repo / ".git/hooks/pre-push"
     script(hook, 'cat >hook-input\nexit 1\n')
