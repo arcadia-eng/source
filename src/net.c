@@ -405,7 +405,8 @@ static int spawn_stream(source_net_conn *c, const char *control) {
             (u->receive_pack ? unsetenv("GIT_PROTOCOL") : setenv("GIT_PROTOCOL", "version=2", 1))) _exit(127);
         if (pair[1] > STDOUT_FILENO) close(pair[1]);
         if (u->scheme == SOURCE_NET_LOCAL) {
-            execlp(u->receive_pack ? "/usr/bin/git-receive-pack" : c->service, c->service, u->path, (char *)NULL);
+            execl(u->receive_pack ? "/usr/bin/git-receive-pack" : "/usr/bin/git-upload-pack",
+                  c->service, u->path, (char *)NULL);
             _exit(127);
         }
         char *args[18] = {"ssh", "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes", "-oControlMaster=auto",
