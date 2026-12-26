@@ -24,9 +24,10 @@ PRIVATE_MARKERS = re.compile(
     re.IGNORECASE,
 )
 SKIP_DIRS = {".git", "dist", "__pycache__"}
-SKIP_FILES = {"bin/src", "bin/src-sync", "bin/src-net", "tests/test_unit"}
+SKIP_FILES = {"bin/src", "bin/src-sync", "bin/src-net", "bin/src-edit", "tests/test_unit"}
 MD_LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HTML_HREF_RE = re.compile(r'<a\s+[^>]*href="([^"]+)"')
+HARDCODED_GIT_RE = re.compile(r'''^GIT\s*=\s*['"]/usr/bin/git['"]|PATH\s*=\s*['"]/usr/bin:|"/usr/bin:/bin"''', re.MULTILINE)
 
 
 def list_files():
@@ -59,9 +60,14 @@ def main():
         if not path.exists():
             continue
         source = path.read_text(encoding="utf-8", errors="replace")
-        if path.match("tests/test_*.py") and not re.search(rf"(?<![\w.-]){re.escape(path.name)}(?![\w.-])", runners):
-            print(f"{path}: reference this test in tests/test_gc.sh or Makefile", file=sys.stderr)
-            failed = True
+        if path.match("tests/test_*.py"):
+            if not re.search(rf"(?<![\w.-]){re.escape(path.name)}(?![\w.-])", runners):
+                print(f"{path}: reference this test in tests/test_gc.sh or Makefile", file=sys.stderr)
+                failed = True
+            for match in HARDCODED_GIT_RE.finditer(source):
+                line = source.count("\n", 0, match.start()) + 1
+                print(f"{path}:{line}: probe Homebrew git before /usr/bin/git and match delegated PATH", file=sys.stderr)
+                failed = True
         is_markdown = path.suffix == ".md"
         in_fence = False
         for line, value in enumerate(source.splitlines(), 1):

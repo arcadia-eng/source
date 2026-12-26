@@ -10,6 +10,7 @@ import time
 
 
 src = Path(sys.argv[1]).resolve()
+GIT_DIR = Path(next((p for p in ("/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git") if Path(p).is_file()), "/usr/bin/git")).parent
 
 
 def state(root):
@@ -22,7 +23,7 @@ def state(root):
 def check(root, fmt):
     main = root / "main"
     lane = root / "lane"
-    env = dict(PATH="/usr/bin:/bin", HOME=str(root), GIT_CONFIG_NOSYSTEM="1",
+    env = dict(PATH=f"{GIT_DIR}:/usr/bin:/bin", HOME=str(root), GIT_CONFIG_NOSYSTEM="1",
                GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.com",
                GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.com")
 

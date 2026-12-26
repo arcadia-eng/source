@@ -204,9 +204,9 @@ SOURCE_COLD int main(int argc, char **argv) {
     int ci = cmd < argc ? source_word_index(argv[cmd],
         "-h\0--help\0help\0-V\0--version\0version\0add\0dedupe\0doctor\0include\0gc\0attic\0prune\0"
         "clone\0fetch\0push\0lane\0ls-remote\0for-each-ref\0switch\0status\0diff\0diff-tree\0ls-files\0rev-list\0log\0merge-base\0rev-parse\0"
-        "symbolic-ref\0show-ref\0check-ref-format\0cat-file\0show\0branch\0tag\0ls-tree\0") : -1;
-    if (ci > 12 && ci < 31) {
-        bool network = ci < 19;
+        "symbolic-ref\0show-ref\0check-ref-format\0stage\0commit\0update-ref\0reset\0restore\0check-ignore\0config\0hash-object\0write-tree\0"
+        "commit-tree\0read-tree\0diff-index\0rm\0mv\0clean\0cat-file\0show\0branch\0tag\0ls-tree\0") : -1;
+    if (ci > 12 && ci < 46) {
         char path[SOURCE_PATH_MAX];
 #ifdef __APPLE__
         uint32_t size = sizeof(path);
@@ -217,13 +217,13 @@ SOURCE_COLD int main(int argc, char **argv) {
 #endif
         char *base = strrchr(path, '/') + 1;
         if ((size_t)(base - path) + sizeof("../libexec/source/src-sync") > sizeof(path)) return 1;
-        const char *helper = network ? "src-net" : "src-sync";
+        const char *helper = ci < 19 ? "src-net" : ci < 31 ? "src-sync" : "src-edit";
         strcpy(base, helper);
         execv(path, argv);
         strcpy(base, "../libexec/source/");
         strcat(base, helper);
         execv(path, argv);
-        return source_error(false, network ? "cannot execute src-net" : "cannot execute src-sync", 1);
+        return source_error(false, ci < 19 ? "cannot execute src-net" : ci < 31 ? "cannot execute src-sync" : "cannot execute src-edit", 1);
     }
     for (int argi = 1; argi < cmd; argi++) {
         const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : argv[++argi];
@@ -242,7 +242,7 @@ SOURCE_COLD int main(int argc, char **argv) {
     argv += cmd - 1;
     argc -= cmd - 1;
 
-    if (ci >= 31) {
+    if (ci >= 46) {
         int show_rc = source_show_main(argv + 1);
         if (show_rc >= 0) return show_rc;
         argv[0] = "git";
