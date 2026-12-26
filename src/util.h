@@ -5,6 +5,12 @@
 #include <dirent.h>
 #include <stdarg.h>
 
+#if defined(__clang__)
+#define SOURCE_UTIL_COLD __attribute__((cold, minsize))
+#else
+#define SOURCE_UTIL_COLD __attribute__((cold))
+#endif
+
 void source_buf_free(source_buf *b);
 void source_buf_reset(source_buf *b);
 int source_buf_reserve(source_buf *b, size_t add);
@@ -54,6 +60,8 @@ int source_empty_dir(DIR *d);
 int source_rm_rf(const char *path);
 int source_write_file_dotlock(const char *path, const void *data, size_t len, mode_t mode);
 int source_write_file_atomic(const char *path, const void *data, size_t len, mode_t mode);
+bool source_stat_matches(const struct stat *st, const struct stat *expected, bool moved);
+int source_hash_blob_at(int parent, const char *path, source_hash_alg alg, uint64_t size, bool detect_collision, source_oid *oid);
 int source_mmap_readonly(const char *path, size_t min_size, uint8_t **map_out, size_t *len_out, struct stat *st_out);
 ssize_t source_read_prefix(const char *path, uint8_t *buf, size_t max_len);
 int source_read_entire_file(const char *path, uint8_t **out_data, size_t *out_len);
@@ -73,6 +81,7 @@ bool source_str_prefix_ci(const char *s, const char *pref);
 bool source_vec_grow(void **ptr, size_t *cap, size_t need, size_t elem_sz, size_t init_cap);
 char *source_strdup_n(const char *s, size_t len);
 bool source_next_line(const uint8_t *raw, size_t len, size_t *pos_io, const uint8_t **line_out, size_t *line_len_out);
+int source_word_index(const char *s, const char *words);
 int source_word_index_ci(const char *s, const char *words);
 int source_parse_git_bool(const char *v, bool allow_unit_suffix);
 bool source_resolve_tilde_path(const char *raw_path, const char *base_dir, bool require_home, char *out, size_t out_sz);
