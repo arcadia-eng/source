@@ -204,33 +204,22 @@ static SOURCE_DEDUPE_NOINLINE bool resolve_path_from(const char *base_dir, const
     return ok;
 }
 
-static SOURCE_DEDUPE_NOINLINE size_t run_git_split(
-    dedupe_run_state *rs,
-    const char *cwd,
-    const char *const *argv,
-    const char **lines_out,
-    size_t max_lines,
-    int *rc_out
+static SOURCE_DEDUPE_NOINLINE int git_lines(
+    dedupe_run_state *rs, const char *cwd, const char *const *argv, const char **lines, size_t count
 ) {
     source_buf *buf = &rs->ob;
     source_buf_reset(buf);
     int rc = source_run_git_capture(cwd, argv, true, buf);
-    if (rc_out != NULL) {
-        *rc_out = rc;
-    }
-    if (rc != 0) {
-        return 0;
-    }
-    size_t n = 0;
+    if (rc) return rc;
     size_t pos = 0;
-    const uint8_t *lp = NULL;
-    size_t l = 0;
-    while (n < max_lines && source_next_line((const uint8_t *)buf->data, buf->len, &pos, &lp, &l)) {
-        char *s = buf->data + (size_t)(lp - (const uint8_t *)buf->data);
-        s[l] = '\0';
-        lines_out[n++] = s;
+    for (size_t i = 0; i < count; i++) {
+        const uint8_t *line;
+        size_t len;
+        if (!source_next_line((const uint8_t *)buf->data, buf->len, &pos, &line, &len)) return 1;
+        ((char *)line)[len] = 0;
+        lines[i] = (const char *)line;
     }
-    return n;
+    return 0;
 }
 
 static SOURCE_DEDUPE_NOINLINE bool run_git_resolve_one(
@@ -242,7 +231,7 @@ static SOURCE_DEDUPE_NOINLINE bool run_git_resolve_one(
     char out[SOURCE_PATH_MAX]
 ) {
     const char *line = NULL;
-    const char *val = run_git_split(rs, cwd, argv, &line, 1, NULL) >= 1 && line[0] != '\0' ? line : fallback;
+    const char *val = !git_lines(rs, cwd, argv, &line, 1) && line[0] != '\0' ? line : fallback;
     return resolve_path_from(cwd, val, require_real, out);
 }
 
@@ -298,21 +287,34 @@ static SOURCE_DEDUPE_COLD int cmp_wt_root(const void *a, const void *b) {
     return strcmp(((const dedupe_wt *)a)->root_dir, ((const dedupe_wt *)b)->root_dir);
 }
 
-static SOURCE_DEDUPE_NOINLINE int open_rel_nofollow(
-    int root_fd,
-    const char *rel,
-    int leaf_flags,
-    int *parent_fd_out,
-    const char **leaf_out,
-    struct stat *lstat_out
+static SOURCE_DEDUPE_NOINLINE bool stat_matches_candidate(const struct stat *st, const dedupe_file *f) {
+    const struct timespec *mt = &DEDUPE_STAT_MTIME(st);
+    const struct timespec *ct = &DEDUPE_STAT_CTIME(st);
+    return S_ISREG(st->st_mode) && st->st_nlink == 1 && st->st_blocks != 0 &&
+           (((uint64_t)st->st_dev ^ (uint64_t)f->dev) |
+            ((uint64_t)st->st_ino ^ (uint64_t)f->ino) |
+            ((uint64_t)st->st_size ^ f->size) |
+            (uint64_t)(mt->tv_sec ^ f->mtime.tv_sec) | (uint64_t)(mt->tv_nsec ^ f->mtime.tv_nsec) |
+            (uint64_t)(ct->tv_sec ^ f->ctime.tv_sec) | (uint64_t)(ct->tv_nsec ^ f->ctime.tv_nsec)) == 0;
+}
+
+typedef struct {
+    int fd;
+    const char *leaf;
+} parent_dir;
+
+static SOURCE_DEDUPE_NOINLINE int open_candidate(
+    const dedupe_file *file, int flags, parent_dir *parent, struct stat *st, source_dedupe_report *rep
 ) {
+    int root_fd = file->wt->root_fd;
     int dir_fd = root_fd;
-    const char *p = rel;
+    int fd = -1;
+    const char *p = file->entry->path;
     const char *slash;
-    int saved;
+    bool dirty = false;
     while ((slash = strchr(p, '/')) != NULL) {
         size_t slen = (size_t)(slash - p);
-        if (!slen || slen > NAME_MAX) goto invalid;
+        if (slen > NAME_MAX) goto skip;
         char seg[NAME_MAX + 1];
         memcpy(seg, p, slen);
         seg[slen] = '\0';
@@ -322,26 +324,24 @@ static SOURCE_DEDUPE_NOINLINE int open_rel_nofollow(
         dir_fd = next_fd;
         p = slash + 1;
     }
-    if (!*p) goto invalid;
-    if (leaf_out != NULL) {
-        *leaf_out = p;
-    }
-    int res = leaf_flags < 0
-        ? fstatat(dir_fd, p, lstat_out, AT_SYMLINK_NOFOLLOW)
-        : openat(dir_fd, p, leaf_flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (res < 0) goto fail;
-    if (parent_fd_out != NULL) {
-        *parent_fd_out = dir_fd;
+    if (flags < 0) {
+        if (fstatat(dir_fd, p, st, AT_SYMLINK_NOFOLLOW)) goto fail;
     } else {
-        close_fd_pair(-1, dir_fd, root_fd);
+        fd = openat(dir_fd, p, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) goto fail;
+        if (fstat(fd, st) || !stat_matches_candidate(st, file)) {
+            dirty = true;
+            goto skip;
+        }
     }
-    return res;
-invalid:
-    errno = EINVAL;
+    if (parent) *parent = (parent_dir){dir_fd, p};
+    else close_fd_pair(-1, dir_fd, root_fd);
+    return flags < 0 ? 0 : fd;
 fail:
-    saved = errno;
-    close_fd_pair(-1, dir_fd, root_fd);
-    errno = saved;
+    dirty = is_dirty_open_err(errno);
+skip:
+    close_fd_pair(fd, dir_fd, root_fd);
+    record_skip(rep, dirty);
     return -1;
 }
 
@@ -702,29 +702,23 @@ static SOURCE_DEDUPE_NOINLINE bool compute_cluster_bytes(
         int64_t as = 0;
 #endif
         uint64_t prev_pos = 0;
-        for (size_t i = 0; i < ec;) {
+        for (size_t i = 0; i < ec; i++) {
             uint64_t pos = evs[i].pos;
-            if (i > 0 && pos > prev_pos && ah == 0 &&
+            if (!ah &&
 #if defined(__linux__)
-                (af >= 2 || (af == 1 && as == 0))
+                (af >= 2 || (af == 1 && !as))
 #else
                 af > 0
 #endif
-            ) {
-                mapped_total += pos - prev_pos;
-            }
-            while (i < ec && evs[i].pos == pos) {
-                int t = evs[i++].tag;
-                int d = t > 0 ? 1 : -1;
-                int a = t > 0 ? t : -t;
-                if (a == 2) {
-                    ah += d;
-                } else {
-                    af += d;
+            ) mapped_total += pos - prev_pos;
+            int tag = evs[i].tag;
+            int delta = tag > 0 ? 1 : -1;
+            if (abs(tag) == 2) ah += delta;
+            else {
+                af += delta;
 #if defined(__linux__)
-                    as += a == 3 ? d : 0;
+                if (abs(tag) == 3) as += delta;
 #endif
-                }
             }
             prev_pos = pos;
         }
@@ -814,43 +808,6 @@ static SOURCE_DEDUPE_NOINLINE int compare_fds_equal(int fd_a, int fd_b, uint64_t
         }
     }
     return 1;
-}
-
-static SOURCE_DEDUPE_NOINLINE bool stat_matches_candidate(const struct stat *st, const dedupe_file *f) {
-    const struct timespec *mt = &DEDUPE_STAT_MTIME(st);
-    const struct timespec *ct = &DEDUPE_STAT_CTIME(st);
-    return S_ISREG(st->st_mode) && st->st_nlink == 1 && st->st_blocks != 0 &&
-           (((uint64_t)st->st_dev ^ (uint64_t)f->dev) |
-            ((uint64_t)st->st_ino ^ (uint64_t)f->ino) |
-            ((uint64_t)st->st_size ^ f->size) |
-            (uint64_t)(mt->tv_sec ^ f->mtime.tv_sec) | (uint64_t)(mt->tv_nsec ^ f->mtime.tv_nsec) |
-            (uint64_t)(ct->tv_sec ^ f->ctime.tv_sec) | (uint64_t)(ct->tv_nsec ^ f->ctime.tv_nsec)) == 0;
-}
-
-static SOURCE_DEDUPE_NOINLINE int open_verified_file(
-    const dedupe_file *f,
-    int open_flags,
-    int *dirfd_out,
-    const char **leaf_out,
-    struct stat *st_out
-) {
-    int dirfd = -1;
-    const dedupe_wt *wt = f->wt;
-    int fd = open_rel_nofollow(wt->root_fd, f->entry->path, open_flags,
-                               dirfd_out != NULL ? &dirfd : NULL, leaf_out, NULL);
-    if (fd < 0) {
-        return is_dirty_open_err(errno) ? -2 : -1;
-    }
-    struct stat st;
-    struct stat *stp = st_out != NULL ? st_out : &st;
-    if (fstat(fd, stp) != 0 || !stat_matches_candidate(stp, f)) {
-        close_fd_pair(fd, dirfd, wt->root_fd);
-        return -2;
-    }
-    if (dirfd_out != NULL) {
-        *dirfd_out = dirfd;
-    }
-    return fd;
 }
 
 #if defined(__linux__)
@@ -1048,19 +1005,15 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
             continue;
         }
         const dedupe_file *donor = &files[di];
-        const dedupe_wt *dwt = donor->wt;
-        int donor_dirfd = -1;
+        struct stat st;
 #if defined(__APPLE__)
-        const char *donor_leaf = NULL;
-        int donor_fd = open_verified_file(donor, O_RDONLY, &donor_dirfd, &donor_leaf, NULL);
+        parent_dir src;
+        int donor_fd = open_candidate(donor, O_RDONLY, &src, &st, rep);
 #else
-        int donor_fd = open_verified_file(donor, O_RDONLY, NULL, NULL, NULL);
+        int donor_fd = open_candidate(donor, O_RDONLY, NULL, &st, rep);
 #endif
         state[di] |= 1u;
-        if (donor_fd < 0) {
-            record_skip(rep, donor_fd == -2);
-            continue;
-        }
+        if (donor_fd < 0) continue;
 #if defined(__linux__)
         bool donor_nocow = fd_is_nocow(donor_fd);
 #endif
@@ -1075,11 +1028,9 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
             if (tf->ino == donor->ino) {
                 goto skip_other;
             }
-            struct stat tst;
-            tfd = open_verified_file(tf, O_RDONLY, NULL, NULL, &tst);
+            tfd = open_candidate(tf, O_RDONLY, NULL, &st, rep);
             if (tfd < 0) {
                 state[ti] |= 1u;
-                record_skip(rep, tfd == -2);
                 continue;
             }
 #if defined(__linux__)
@@ -1088,7 +1039,7 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                 continue;
             }
 #elif defined(__APPLE__)
-            if (tst.st_flags != 0 || tst.st_uid != my_uid ||
+            if (st.st_flags != 0 || st.st_uid != my_uid ||
                 acl_check_or_clear(tfd, false) || source_darwin_xattrs_op(tfd, NULL, -1, false, true)) {
                 goto skip_other;
             }
@@ -1121,12 +1072,9 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                 goto mark_matched;
             }
             int eq = compare_fds_equal(donor_fd, tfd, tf->size, cmp_buf);
-            if (eq < 0) {
+            if (eq <= 0) {
                 sv.count = sv_mark;
-                goto skip_other;
-            }
-            if (eq == 0) {
-                sv.count = sv_mark;
+                if (eq < 0) goto skip_other;
                 state[ti] |= 2u;
                 goto close_target;
             }
@@ -1140,11 +1088,7 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                 goto skip_other;
             }
 #endif
-#if defined(__linux__)
-            members[mcount++] = (cluster_member){ti, unshared, 0, mapped, false};
-#else
-            members[mcount++] = (cluster_member){ti, unshared, mapped, false};
-#endif
+            members[mcount++] = (cluster_member){.file_idx = ti, .unshared_bytes = unshared, .mapped = mapped};
         mark_matched:
             state[di] |= 4u;
             state[ti] |= 5u;
@@ -1169,28 +1113,18 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                 for (size_t k = 0; k < mcount; k++) {
                     cluster_member *cm = &members[k];
                     const dedupe_file *tf = &files[cm->file_idx];
-                    dedupe_wt *twt = tf->wt;
-                    int dst_dirfd = -1;
 #if defined(__linux__)
-                    int tfd = open_verified_file(tf, O_RDWR, NULL, NULL, NULL);
+                    int tfd = open_candidate(tf, O_RDWR, NULL, &st, rep);
 #else
-                    const char *dst_leaf = NULL;
-                    struct stat tst;
-                    int tfd = open_verified_file(tf, O_RDONLY, &dst_dirfd, &dst_leaf, &tst);
+                    parent_dir dst;
+                    int tfd = open_candidate(tf, O_RDONLY, &dst, &st, rep);
 #endif
-                    if (tfd < 0) {
-                        record_skip(rep, tfd == -2);
-                        continue;
-                    }
+                    if (tfd < 0) continue;
 #if defined(__linux__)
                     uint64_t gained = 0;
                     (void)tmp_name;
                     int arc = apply_dedupe_linux(donor_fd, tfd, tf->size, tf->alloc_bytes, cm->unshared_bytes, &sv, &gained);
-#elif defined(__APPLE__)
-                    int arc = apply_dedupe_darwin(donor_dirfd, donor_leaf, dst_dirfd, dst_leaf, tfd, tf, &tst, cmp_buf, tmp_name);
-#endif
-                    close_fd_pair(tfd, dst_dirfd, twt->root_fd);
-#if defined(__linux__)
+                    close(tfd);
                     if (arc == -3) {
                         ret = -1;
                         break;
@@ -1201,9 +1135,9 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                     cm->gained = gained;
 #else
                     (void)saw_unsupported_io;
-                    if (arc == 0) {
-                        twt->index_dirty = true;
-                    }
+                    int arc = apply_dedupe_darwin(src.fd, src.leaf, dst.fd, dst.leaf, tfd, tf, &st, cmp_buf, tmp_name);
+                    close_fd_pair(tfd, dst.fd, tf->wt->root_fd);
+                    if (!arc) tf->wt->index_dirty = true;
 #endif
                     if (arc == 0) {
                         cm->ok = true;
@@ -1225,7 +1159,11 @@ static SOURCE_DEDUPE_NOINLINE int process_group(
                 }
             }
         }
-        close_fd_pair(donor_fd, donor_dirfd, dwt->root_fd);
+#if defined(__APPLE__)
+        close_fd_pair(donor_fd, src.fd, donor->wt->root_fd);
+#else
+        close(donor_fd);
+#endif
     }
     if (ret == 0) {
         for (size_t i = 0; i < n; i++) {
@@ -1319,7 +1257,7 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
         static const char *const k_rev_argv[] = {"rev-parse", "--git-dir", "--git-common-dir", "--is-bare-repository", NULL};
         static const char *const k_top_argv[] = {"rev-parse", "--show-toplevel", NULL};
         const char *gl[3];
-        if (run_git_split(rs, start_dir, k_rev_argv, gl, 3, NULL) >= 3 &&
+        if (!git_lines(rs, start_dir, k_rev_argv, gl, 3) &&
             resolve_path_from(start_dir, gl[0], true, repo->git_dir) &&
             resolve_path_from(start_dir, gl[1], true, repo->common_dir)) {
             repo->is_bare = strcmp(gl[2], "true") == 0;
@@ -1345,15 +1283,14 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
     if (!env_idx && !rs->base_cfg.is_bare) {
         const char *cw_argv[] = {"--git-dir", repo->common_dir, "config", "--get", "core.worktree", NULL};
         const char *cw_line = NULL;
-        int cw_rc = 0;
-        size_t cw_n = run_git_split(rs, repo->common_dir, cw_argv, &cw_line, 1, &cw_rc);
+        int cw_rc = git_lines(rs, repo->common_dir, cw_argv, &cw_line, 1);
         if (cw_rc != 0 && cw_rc != 1) {
             fatal_msg = "failed to query git configuration";
             goto finish;
         }
         int main_rc = 0;
         bool has_main = false;
-        if (cw_n >= 1 && cw_line[0] != '\0') {
+        if (!cw_rc && cw_line[0] != '\0') {
             has_main = resolve_path_from(repo->common_dir, cw_line, true, scratch[0]);
         } else {
             const char *base = strrchr(repo->common_dir, '/');
@@ -1513,20 +1450,14 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
             if ((e->ext_flags & SOURCE_CE_EXT_INTENT_TO_ADD) != 0) {
                 goto scan_dirty;
             }
+            dedupe_file candidate = {.wt = wt, .entry = e};
 #if defined(__linux__)
-            int scan_dirfd = -1;
-            const char *scan_leaf = NULL;
-            if (open_rel_nofollow(wt->root_fd, e->path, -1, &scan_dirfd, &scan_leaf, &st) != 0) {
-                record_skip(report_out, is_dirty_open_err(errno));
-                continue;
-            }
-            bool scan_ro = S_ISREG(st.st_mode) && faccessat(scan_dirfd, scan_leaf, W_OK, scan_fflags) != 0;
-            close_fd_pair(-1, scan_dirfd, wt->root_fd);
+            parent_dir dir;
+            if (open_candidate(&candidate, -1, &dir, &st, report_out)) continue;
+            candidate.read_only = S_ISREG(st.st_mode) && faccessat(dir.fd, dir.leaf, W_OK, scan_fflags) != 0;
+            close_fd_pair(-1, dir.fd, wt->root_fd);
 #else
-            if (open_rel_nofollow(wt->root_fd, e->path, -1, NULL, NULL, &st) != 0) {
-                record_skip(report_out, is_dirty_open_err(errno));
-                continue;
-            }
+            if (open_candidate(&candidate, -1, NULL, &st, report_out)) continue;
 #endif
             if (!S_ISREG(st.st_mode)) {
                 goto scan_dirty;
@@ -1555,18 +1486,13 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
             }
             uint64_t fsz = (uint64_t)st.st_size;
             uint64_t blk_bytes = (uint64_t)st.st_blocks * 512ULL;
-            dedupe_file *df = &rs->files[rs->file_count++];
-            df->dev = st.st_dev;
-            df->ino = st.st_ino;
-            df->size = fsz;
-            df->alloc_bytes = blk_bytes < fsz ? blk_bytes : fsz;
-            df->wt = wt;
-            df->entry = e;
-            df->mtime = DEDUPE_STAT_MTIME(&st);
-            df->ctime = DEDUPE_STAT_CTIME(&st);
-#if defined(__linux__)
-            df->read_only = scan_ro;
-#endif
+            candidate.dev = st.st_dev;
+            candidate.ino = st.st_ino;
+            candidate.size = fsz;
+            candidate.alloc_bytes = blk_bytes < fsz ? blk_bytes : fsz;
+            candidate.mtime = DEDUPE_STAT_MTIME(&st);
+            candidate.ctime = DEDUPE_STAT_CTIME(&st);
+            rs->files[rs->file_count++] = candidate;
             continue;
         scan_dirty:
             report_out->skipped_dirty++;
@@ -1616,8 +1542,7 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
             continue;
         }
         const char *uargv[] = {"--git-dir", wts[i].git_dir, "--work-tree", wts[i].root_dir, "update-index", "-q", "--refresh", NULL};
-        int urc = 0;
-        (void)run_git_split(rs, wts[i].root_dir, uargv, NULL, 0, &urc);
+        int urc = git_lines(rs, wts[i].root_dir, uargv, NULL, 0);
         if (urc != 0 && urc != 1) {
             fatal_msg = "failed to refresh git index after dedupe";
             break;
@@ -1625,10 +1550,9 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
     }
 #endif
 
-    if (0) {
-    fail_oom:
-        fatal_msg = "out of memory";
-    }
+    goto finish;
+fail_oom:
+    fatal_msg = "out of memory";
 finish:
     if (rs != NULL) {
         if (rs->large_odb_open) {

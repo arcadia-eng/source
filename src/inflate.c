@@ -248,27 +248,28 @@ static uint16_t reverse16(uint16_t code) {
 }
 
 static int inf_build_huff(inf_huff *h, const uint8_t *lengths, int num_syms, bool complete) {
-    uint16_t count[INF_MAXBITS + 1] = {0};
+    uint16_t offsets[INF_MAXBITS + 1] = {0};
     memset(h->fast, 0, sizeof h->fast);
     for (int i = 0; i < num_syms; i++) {
-        count[lengths[i]]++;
+        offsets[lengths[i]]++;
     }
-    uint16_t offs[INF_MAXBITS + 1];
+    unsigned singles = offsets[1];
     unsigned code = 0, idx = 0;
     for (unsigned len = 1; len <= INF_MAXBITS; len++) {
-        offs[len] = (uint16_t)idx;
+        unsigned count = offsets[len];
+        offsets[len] = (uint16_t)idx;
         h->base[len] = (uint16_t)(code - idx);
-        code += count[len];
+        code += count;
         if (code > (1u << len)) return SOURCE_ERR_FORMAT;
         h->limit[len] = (uint16_t)code;
-        idx += count[len];
+        idx += count;
         code <<= 1;
     }
-    if (code != (2u << INF_MAXBITS) && (complete || idx != count[1])) return SOURCE_ERR_FORMAT;
+    if (code != (2u << INF_MAXBITS) && (complete || idx != singles)) return SOURCE_ERR_FORMAT;
     for (int sym = 0; sym < num_syms; sym++) {
         unsigned len = lengths[sym];
         if (!len) continue;
-        unsigned slot = offs[len]++;
+        unsigned slot = offsets[len]++;
         if (len > INF_FASTBITS) {
             h->symbol[slot] = (uint16_t)sym;
         } else {
@@ -416,7 +417,8 @@ static int inf_block_huff(inf_state *s, const inf_huff *lit, const inf_huff *dis
 
 static int inf_block_trees(inf_state *s, bool dynamic) {
     uint8_t lengths[INF_MAXLCODES + INF_MAXDCODES];
-    int nlen = 288;
+    inf_huff lit;
+    int nlen = INF_MAXLCODES;
     int ndist = INF_MAXDCODES;
     if (!dynamic) {
         static const uint8_t k_fix[5][2] = {{144, 8}, {112, 9}, {24, 7}, {8, 8}, {32, 5}};
@@ -445,14 +447,13 @@ static int inf_block_trees(inf_state *s, bool dynamic) {
             }
             code_lens[order[i]] = (uint8_t)v;
         }
-        inf_huff code_huff;
-        if (inf_build_huff(&code_huff, code_lens, 19, true) != SOURCE_OK) {
+        if (inf_build_huff(&lit, code_lens, 19, true) != SOURCE_OK) {
             return SOURCE_ERR_FORMAT;
         }
         int total = nlen + ndist;
         int idx = 0;
         while (idx < total) {
-            unsigned sym = inf_symbol(s, &code_huff);
+            unsigned sym = inf_symbol(s, &lit);
             if (sym < 16) {
                 lengths[idx++] = (uint8_t)sym;
             } else {
@@ -460,8 +461,8 @@ static int inf_block_trees(inf_state *s, bool dynamic) {
                     return SOURCE_ERR_FORMAT;
                 }
                 uint8_t val = sym == 16 ? lengths[idx - 1] : 0;
-                unsigned rbits = sym == 16 ? 2u : (sym == 17 ? 3u : 7u);
-                unsigned rep = inf_bits(s, rbits);
+                static const uint8_t repeat_bits[] = {2, 3, 7};
+                unsigned rep = inf_bits(s, repeat_bits[sym - 16]);
                 rep += sym == 18 ? 11u : 3u;
                 if (idx + (int)rep > total) {
                     return SOURCE_ERR_FORMAT;
@@ -474,7 +475,6 @@ static int inf_block_trees(inf_state *s, bool dynamic) {
             return SOURCE_ERR_FORMAT;
         }
     }
-    inf_huff lit;
     inf_huff dist;
     if (inf_build_huff(&lit, lengths, nlen, false) != SOURCE_OK ||
         inf_build_huff(&dist, lengths + nlen, ndist, false) != SOURCE_OK) {
@@ -489,7 +489,7 @@ static int inf_run_zlib(inf_state *s, size_t *consumed_out) {
     }
     uint8_t cmf = s->src[0];
     uint8_t flg = s->src[1];
-    if ((cmf & 0x0fu) != 8u || (cmf >> 4) > 7u ||
+    if ((cmf & 0x8fu) != 8u ||
         ((((uint32_t)cmf << 8) | flg) % 31u) != 0u) {
         return SOURCE_ERR_FORMAT;
     }
