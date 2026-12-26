@@ -5,6 +5,7 @@
 #endif
 
 #include "util.h"
+#include "hash.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -547,6 +548,27 @@ SOURCE_UTIL_COLD int source_write_file_dotlock(const char *path, const void *dat
 
 SOURCE_UTIL_COLD int source_write_file_atomic(const char *path, const void *data, size_t len, mode_t mode) {
     return write_file_suffixed(path, false, data, len, mode);
+}
+
+bool source_stat_matches(const struct stat *st, const struct stat *expected, bool moved) {
+    if (st->st_dev != expected->st_dev || st->st_ino != expected->st_ino ||
+        st->st_size != expected->st_size || st->st_mtime != expected->st_mtime ||
+        (!moved && st->st_ctime != expected->st_ctime)) return false;
+#ifdef __APPLE__
+    return st->st_mtimespec.tv_nsec == expected->st_mtimespec.tv_nsec &&
+        (moved || st->st_ctimespec.tv_nsec == expected->st_ctimespec.tv_nsec);
+#else
+    return st->st_mtim.tv_nsec == expected->st_mtim.tv_nsec &&
+        (moved || st->st_ctim.tv_nsec == expected->st_ctim.tv_nsec);
+#endif
+}
+
+int source_hash_blob_at(int parent, const char *path, source_hash_alg alg, uint64_t size, bool detect_collision, source_oid *oid) {
+    int fd = openat(parent, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return SOURCE_ERR_IO;
+    int rc = source_hash_file_as_blob(alg, fd, size, detect_collision, oid);
+    close(fd);
+    return rc;
 }
 
 SOURCE_UTIL_COLD int source_mmap_readonly(const char *path, size_t min_size, uint8_t **map_out, size_t *len_out, struct stat *st_out) {
@@ -1162,14 +1184,20 @@ SOURCE_UTIL_COLD bool source_next_line(const uint8_t *raw, size_t len, size_t *p
     return true;
 }
 
-SOURCE_UTIL_COLD int source_word_index_ci(const char *s, const char *words) {
+static SOURCE_UTIL_COLD int word_index(const char *s, const char *words, bool icase) {
     size_t len = strlen(s);
     for (int i = 0; *words; i++, words += strlen(words) + 1) {
-        if (source_str_eq_ci_n(s, len, words)) {
-            return i;
-        }
+        if (icase ? source_str_eq_ci_n(s, len, words) : !strcmp(s, words)) return i;
     }
     return -1;
+}
+
+SOURCE_UTIL_COLD int source_word_index(const char *s, const char *words) {
+    return word_index(s, words, false);
+}
+
+SOURCE_UTIL_COLD int source_word_index_ci(const char *s, const char *words) {
+    return word_index(s, words, true);
 }
 
 SOURCE_UTIL_COLD int source_parse_git_bool(const char *v, bool allow_unit_suffix) {

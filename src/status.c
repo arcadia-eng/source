@@ -86,6 +86,10 @@ static Path *lookup_n(const char *name, size_t len, bool create) {
 
 static Path *lookup(const char *name) { return lookup_n(name, strlen(name), true); }
 
+static int append_name(source_buf *out, const char *name) {
+    return source_buf_append(out, name, strlen(name) + 1);
+}
+
 static bool mark(Path *p, char x, char y) {
     if (!p)
         return false;
@@ -166,17 +170,8 @@ static bool current(void) {
             return false;
         if (S_ISDIR(old->st_mode) && st.st_dev == old->st_dev && st.st_ino == old->st_ino)
             continue;
-        if (st.st_dev != old->st_dev || st.st_ino != old->st_ino || st.st_size != old->st_size ||
-            st.st_mtime != old->st_mtime || st.st_ctime != old->st_ctime)
+        if (!source_stat_matches(&st, old, false))
             return false;
-#ifdef __APPLE__
-        if (st.st_mtimespec.tv_nsec != old->st_mtimespec.tv_nsec ||
-            st.st_ctimespec.tv_nsec != old->st_ctimespec.tv_nsec)
-            return false;
-#else
-        if (st.st_mtim.tv_nsec != old->st_mtim.tv_nsec || st.st_ctim.tv_nsec != old->st_ctim.tv_nsec)
-            return false;
-#endif
     }
     return true;
 }
@@ -225,13 +220,12 @@ static bool remember_origin(const char *origin, const char *key, const char *val
 static bool default_patch_option(const char *key, const char *value) {
     if (!strncmp(key, "diff.", 5)) {
         if (!strcmp(key, "diff.algorithm"))
-            return value && (source_str_eq_ci(value, "default") || source_str_eq_ci(value, "myers"));
-        static const char *const moved[] = {"no", "default", "plain", "blocks", "zebra", "dimmed-zebra"};
+            return value && source_word_index_ci(value, "default\0myers\0") >= 0;
         return !strcmp(key, "diff.colormoved") && value &&
-               source_str_index(value, moved, sizeof(moved) / sizeof(*moved), true) >= 0;
+               source_word_index_ci(value, "no\0default\0plain\0blocks\0zebra\0dimmed-zebra\0") >= 0;
     }
-    if (!strcmp(key, "color.ui") || !strcmp(key, "color.diff"))
-        return value && (source_str_eq_ci(value, "auto") || source_str_eq_ci(value, "never") ||
+    if (source_word_index(key, "color.ui\0color.diff\0") >= 0)
+        return value && (source_word_index_ci(value, "auto\0never\0") >= 0 ||
                          !source_parse_git_bool(value, false));
     if (!strcmp(key, "core.bigfilethreshold"))
         return false;
@@ -256,26 +250,24 @@ static bool parse_config(source_buf *list) {
             return false;
         if (!default_patch_option(key, value))
             native_diff = false;
-        if (!strcmp(key, "core.filemode"))
-            cfg.file_mode = source_config_parse_bool(value, true);
-        else if (!strcmp(key, "core.ignorecase"))
-            cfg.ignore_case = source_config_parse_bool(value, true);
-        else if (!strcmp(key, "core.sparsecheckout"))
-            cfg.sparse_checkout = source_config_parse_bool(value, true);
-        else if (!strcmp(key, "core.autocrlf"))
-            cfg.autocrlf = source_config_parse_bool(value, true);
-        else if (!strcmp(key, "core.fsmonitor"))
-            cfg.has_fsmonitor = source_config_parse_bool(value, true);
-        else if (!strcmp(key, "core.excludesfile"))
+        int flag = source_word_index(key,
+            "core.filemode\0core.ignorecase\0core.sparsecheckout\0core.autocrlf\0core.fsmonitor\0");
+        if (flag >= 0) {
+            static bool *const flags[] = {
+                &cfg.file_mode, &cfg.ignore_case, &cfg.sparse_checkout, &cfg.autocrlf, &cfg.has_fsmonitor
+            };
+            *flags[flag] = source_config_parse_bool(value, true);
+        } else if (!strcmp(key, "core.excludesfile"))
             excludes = value;
         else if (!strcmp(key, "core.attributesfile"))
             attributes = value && *value;
         else if (!strcmp(key, "extensions.refstorage"))
             cfg.has_reftable = !value || !source_str_eq_ci(value, "files");
         else if (!strcmp(key, "extensions.objectformat")) {
-            if (!value || (!source_str_eq_ci(value, "sha1") && !source_str_eq_ci(value, "sha256")))
+            int alg = value ? source_word_index_ci(value, "sha1\0sha256\0") : -1;
+            if (alg < 0)
                 return false;
-            cfg.hash_alg = source_str_eq_ci(value, "sha256") ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
+            cfg.hash_alg = alg ? SOURCE_HASH_SHA256 : SOURCE_HASH_SHA1;
         } else if (!strcmp(key, "status.showuntrackedfiles")) {
             if (value && !strcmp(value, "all"))
                 untracked = 'a';
@@ -289,12 +281,19 @@ static bool parse_config(source_buf *list) {
             default_order = false;
         else if (!strncmp(key, "filter.", 7) && value && *value) {
             const char *action = strrchr(key, '.') + 1;
-            if (!strcmp(action, "clean") || !strcmp(action, "smudge") || !strcmp(action, "process"))
+            if (source_word_index(action, "clean\0smudge\0process\0") >= 0)
                 return false;
         }
     }
     return untracked && !cfg.sparse_checkout && !cfg.autocrlf && !cfg.has_fsmonitor &&
            !cfg.has_reftable && !attributes && (!excludes || !*excludes || remember_config_path(root, excludes));
+}
+
+static bool remember_files(const char *dir, const char *names) {
+    for (; *names; names += strlen(names) + 1)
+        if (!remember(dir, names))
+            return false;
+    return true;
 }
 
 static bool metadata(void) {
@@ -303,9 +302,9 @@ static bool metadata(void) {
     struct stat st;
     const char *attrs = remember(common, "info/attributes");
     if (!attrs || !raw_attributes(attrs) || !raw_attributes(".gitattributes") ||
-        !remember(git, "HEAD") || !remember(git, "config.worktree") || !remember(common, "config") ||
-        !remember(common, "packed-refs") || !remember(common, "info/exclude") ||
-        !remember(root, ".git") || !remember(root, ".gitignore") || (home && !remember(home, ".gitconfig")) ||
+        !remember_files(git, "HEAD\0config.worktree\0") ||
+        !remember_files(common, "config\0packed-refs\0info/exclude\0") ||
+        !remember_files(root, ".git\0.gitignore\0") || (home && !remember(home, ".gitconfig")) ||
         (source_joined_stat(common, "reftable", &st, true) && S_ISDIR(st.st_mode)))
         return false;
     if (source_read_head_symref(git, branch, sizeof(branch), ref, sizeof(ref)) && !remember(common, ref))
@@ -414,7 +413,7 @@ void status_event(const char *path, int directory) {
     else if (directory || !strcmp(base ? base + 1 : path, ".git") || strstr(path, ".gitignore") ||
              strstr(path, ".gitattributes"))
         rebuild = true;
-    else if (!rebuild && source_buf_append(&pending, path, strlen(path) + 1))
+    else if (!rebuild && append_name(&pending, path))
         lost = true;
     pthread_mutex_unlock(&lock);
 }
@@ -441,7 +440,7 @@ static bool refresh(Path *p, source_buf *unknown) {
             return false;
         if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
             return mark(p, ' ', ' ');
-        return *name != ':' && !source_buf_append(unknown, name, strlen(name) + 1) && mark(p, '?', '?');
+        return *name != ':' && !append_name(unknown, name) && mark(p, '?', '?');
     }
     const source_index_entry *e = p->entry;
     if (!S_ISREG(st.st_mode) || (e->mode & 0170000) != 0100000)
@@ -452,13 +451,8 @@ static bool refresh(Path *p, source_buf *unknown) {
         return mark(p, p->x, ' ');
     bool changed = cfg.file_mode && ((e->mode ^ st.st_mode) & 0100);
     if (!changed) {
-        int fd = open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
-        if (fd < 0)
-            return false;
         source_oid oid;
-        int rc = source_hash_file_as_blob(cfg.hash_alg, fd, (uint64_t)st.st_size, false, &oid);
-        close(fd);
-        if (rc)
+        if (source_hash_blob_at(AT_FDCWD, name, cfg.hash_alg, (uint64_t)st.st_size, false, &oid))
             return false;
         changed = !source_oid_eq(&oid, &e->oid);
     }
@@ -563,7 +557,7 @@ static bool render(char mode, source_buf *out) {
         return false;
     if (mode == 'd' || (names && (!modified || !modified->modified))) {
         for (Path *p = modified; p; p = p->modified)
-            if (source_buf_append(out, p->name, strlen(p->name) + 1))
+            if (append_name(out, p->name))
                 return false;
         return true;
     }
@@ -577,7 +571,7 @@ static bool render(char mode, source_buf *out) {
     for (size_t i = 0; i < count; i++) {
         Path *p = dirty[i];
         if (names) {
-            if (p->link && source_buf_append(out, p->name, strlen(p->name) + 1))
+            if (p->link && append_name(out, p->name))
                 return false;
             continue;
         }
@@ -905,7 +899,7 @@ static int run_diff(char **args, source_buf *out) {
 }
 
 static bool safe_config(void) {
-    return !source_env_any("GIT_OBJECT_DIRECTORY\0GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0"
+    return !source_env_any("GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0"
                            "GIT_CONFIG_GLOBAL\0GIT_CONFIG_SYSTEM\0GIT_CONFIG_PARAMETERS\0") &&
            source_safe_config_keys(false);
 }
@@ -923,7 +917,7 @@ bool source_safe_config_keys(bool history) {
         const char *s = getenv(key);
         if (history && s && (!strncmp(s, "http.", 5) || !strncmp(s, "credential.", 11)))
             continue;
-        if (!s || (strcmp(s, "gc.auto") && strcmp(s, "maintenance.auto")))
+        if (!s || source_word_index(s, "gc.auto\0maintenance.auto\0") < 0)
             return false;
     }
     return true;
@@ -975,8 +969,8 @@ int main(int argc, char **argv) {
     args[-1] = "git";
     bool diff = !strcmp(*args, "diff"), json = false, fast = true;
     char mode = diff ? 'd' : 0;
-    if (diff && !args[1] && !isatty(STDOUT_FILENO) && !getenv("GIT_EXTERNAL_DIFF") &&
-        !getenv("GIT_DIFF_OPTS") && !getenv("GIT_PAGER_IN_USE"))
+    if (diff && !args[1] && !isatty(STDOUT_FILENO) &&
+        !source_env_any("GIT_EXTERNAL_DIFF\0GIT_DIFF_OPTS\0GIT_PAGER_IN_USE\0"))
         mode = 'u';
     for (int j = 1; args[j]; j++) {
         char *s = args[j];
@@ -993,8 +987,7 @@ int main(int argc, char **argv) {
             mode = 'a';
         else if (!strcmp(s, "-unormal"))
             mode = 'm';
-        else if (strcmp(s, "--short") && strcmp(s, "-s") && strcmp(s, "--porcelain") &&
-                 strcmp(s, "--porcelain=v1"))
+        else if (source_word_index(s, "--short\0-s\0--porcelain\0--porcelain=v1\0") < 0)
             fast = false;
     }
     source_buf out = {0};
@@ -1005,7 +998,7 @@ int main(int argc, char **argv) {
     if (diff && getenv("GIT_GLOB_PATHSPECS"))
         fast = false;
     int result = -1;
-    if (fast && !source_repo_env() && !getenv("GIT_INDEX_FILE") && safe_config() && query(mode, &out)) {
+    if (fast && !source_repo_env() && safe_config() && query(mode, &out)) {
         if (mode == 'u' && out.len && out.data[out.len - 1] == '\n')
             result = source_write_all(STDOUT_FILENO, out.data, out.len) ? 1 : 0;
         else
