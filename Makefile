@@ -23,7 +23,6 @@ ifeq ($(UNAME_S),Linux)
     SYNC_LDFLAGS := -flto-partition=one
   endif
   COLD_OPT_FLAGS := $(shell printf 'int x;\n' | $(CC) -Oz -Werror -x c -fsyntax-only - 2>/dev/null && printf '%s' -Oz || printf '%s' -Os)
-  HOT_TARGETS = src/hash.o src/inflate.o src/tree.o src/odb.o src/index.o src/cow_linux.o
 else ifeq ($(UNAME_S),Darwin)
   LDLIBS :=
   STRIP_FLAGS := -x
@@ -66,6 +65,7 @@ SRCS := $(CORE_SRCS) src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 
+SYNC_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
 SYNC_OBJS := src/net.o src/pack_index.o src/fetch_refs.o src/graph.o src/history.o src/log.o src/sync.o src/switch.o src/status.o src/diff.o src/lane.o src/monitor_$(DIST_OS).o
 
 TARGET := bin/src
@@ -90,7 +90,7 @@ all: $(TARGET)
 bin:
 	mkdir -p bin
 
-$(SYNC_TARGET): $(SYNC_OBJS) $(CORE_OBJS) | bin
+$(SYNC_TARGET): $(SYNC_OBJS) $(SYNC_CORE_OBJS) | bin
 	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(if $(GC_LDFLAGS),$(SYNC_LDFLAGS)) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
