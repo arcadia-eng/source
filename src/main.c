@@ -27,7 +27,7 @@ static SOURCE_MAIN_COLD void print_usage(void) {
     puts(
         "Run Arcadia Source as 'src' or 'arcadia source'. Bash and zsh have a 'source' builtin.\n"
         "usage: src [-C <dir>] <cmd> [args]\n"
-        "add|list|lock|unlock|move|remove|repair|prune|fetch|switch|status|diff|include|doctor|dedupe|gc|attic\n"
+        "add|list|lock|unlock|move|remove|repair|prune|clone|fetch|push|switch|status|diff|include|doctor|dedupe|gc|attic\n"
         "add: --verify=stat|hash --[no-]include --require-cow --index-version=2|3|4 --json\n"
         "dedupe: --apply --json -q\n"
         "gc: -n --dry-run --older-than <dur> --attic --json | attic: list|restore|drop"
@@ -214,8 +214,9 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     }
     int ci = cmd < argc ? source_word_index(argv[cmd],
         "-h\0--help\0help\0-V\0--version\0version\0add\0dedupe\0doctor\0include\0gc\0attic\0prune\0"
-        "fetch\0switch\0status\0diff\0lane\0rev-list\0log\0merge-base\0") : -1;
+        "clone\0fetch\0push\0switch\0status\0diff\0lane\0rev-list\0log\0merge-base\0") : -1;
     if (ci > 12) {
+        bool network = ci < 16;
         char path[SOURCE_PATH_MAX];
 #ifdef __APPLE__
         uint32_t size = sizeof(path);
@@ -226,11 +227,13 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
 #endif
         char *base = strrchr(path, '/') + 1;
         if ((size_t)(base - path) + sizeof("../libexec/source/src-sync") > sizeof(path)) return 1;
-        strcpy(base, "src-sync");
+        const char *helper = network ? "src-net" : "src-sync";
+        strcpy(base, helper);
         execv(path, argv);
-        strcpy(base, "../libexec/source/src-sync");
+        strcpy(base, "../libexec/source/");
+        strcat(base, helper);
         execv(path, argv);
-        return source_error(false, "cannot execute src-sync", 1);
+        return source_error(false, network ? "cannot execute src-net" : "cannot execute src-sync", 1);
     }
     int argi = 1;
     while (argi < cmd) {

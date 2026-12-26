@@ -49,7 +49,7 @@ jobs:
           docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/work" -w /work source-debian12 make dist
           python3 - <<'PY'
           import re, subprocess, sys
-          for binary in ("bin/src", "bin/src-sync"):
+          for binary in ("bin/src", "bin/src-sync", "bin/src-net"):
               out = subprocess.check_output(["objdump", "-T", binary], text=True)
               vers = sorted(set(re.findall(r"GLIBC_([0-9]+\.[0-9]+(?:\.[0-9]+)?)", out)),
                             key=lambda s: tuple(int(x) for x in s.split(".")))

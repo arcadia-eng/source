@@ -1,0 +1,118 @@
+import http.server
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+
+src = Path(sys.argv[1]).resolve()
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+
+class Upload(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def reply(self, option, kind, data=b""):
+        name, fault = self.path.split("/")[1:3]
+        protocol = "" if fault == "v0" else self.headers.get("Git-Protocol", "")
+        body = subprocess.check_output(["git", "upload-pack", option, root / name], input=data,
+                                       env=dict(os.environ, GIT_PROTOCOL=protocol))
+        if not protocol and kind == "advertisement":
+            body = b"001e# service=git-upload-pack\n0000" + body
+        if b"command=fetch" in data:
+            if fault == "truncate":
+                body = body[:-12]
+            elif fault == "corrupt":
+                offset = body.index(b"PACK") + 12
+                body = body[:offset] + bytes([body[offset] ^ 1]) + body[offset + 1:]
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-git-upload-pack-" + kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        self.reply("--advertise-refs", "advertisement")
+
+    def do_POST(self):
+        self.reply("--stateless-rpc", "result", self.rfile.read(int(self.headers["Content-Length"])))
+
+    def log_message(self, *args):
+        pass
+
+
+def native(url, dest, *args, status=0):
+    p = subprocess.run([src, "-C", root, "clone", "-q", *args, url, dest], timeout=20,
+                       env=dict(os.environ, PATH=str(guard), GIT_EXEC_PATH=str(guard)))
+    assert not denied.exists(), denied.read_text()
+    assert p.returncode == status, (args, p.returncode)
+    assert not list(root.glob(".src-clone-*"))
+
+
+with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server:
+    root = Path(tmp)
+    os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", XDG_RUNTIME_DIR=tmp,
+                      GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
+                      GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org")
+    guard = root / "guard"
+    guard.mkdir()
+    denied = guard / "denied"
+    for name in ("git", "git-clone", "git-remote-http", "git-remote-https"):
+        shim = guard / name
+        shim.write_text(f'#!/bin/sh\necho "$0 $*" >> "{denied}"\nexit 91\n')
+        shim.chmod(0o755)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    for fmt in ("sha1", "sha256"):
+        source = root / fmt
+        git(root, "init", "-q", "-b", "main", "--object-format=" + fmt, source)
+        (source / "dir").mkdir()
+        script = source / "dir/run"
+        script.write_text("first\n")
+        script.chmod(0o755)
+        (source / "link").symlink_to("dir/run")
+        git(source, "add", ".")
+        git(source, "commit", "-qm", "first")
+        git(source, "branch", "topic/first")
+        git(source, "tag", "-am", "first", "v1")
+        script.write_text("second\n")
+        git(source, "commit", "-qam", "second")
+        git(source, "pack-refs", "--all")
+        url = f"{base}/{fmt}/ok"
+        for i, flags in enumerate(((), ("--bare",), ("--no-checkout",), ("--branch", "topic/first"),
+                                   ("--single-branch", "-b", "topic/first"))):
+            dest = root / f"copy-{fmt}-{i}"
+            control = root / f"git-{fmt}-{i}"
+            native(url, dest, *flags)
+            git(root, "clone", "-q", *flags, url, control)
+            git(dest, "fsck", "--full", "--strict")
+            for args in (("show-ref", "--head"), ("symbolic-ref", "HEAD"), ("rev-parse", "--show-object-format")):
+                assert git(dest, *args) == git(control, *args), (fmt, flags, args)
+            bare = "--bare" in flags
+            metadata = dest if bare else dest / ".git"
+            assert (metadata / "packed-refs").is_file()
+            if not flags:
+                subprocess.check_call([src, "-C", dest, "fetch", "-q"], timeout=20,
+                                      env=dict(os.environ, PATH="", GIT_EXEC_PATH=""))
+            if not bare:
+                assert git(dest, "status", "--porcelain") == git(control, "status", "--porcelain")
+                assert (metadata / "index").exists() == ("--no-checkout" not in flags)
+    native(url, source, status=128)
+    assert script.read_text() == "second\n" and not git(source, "status", "--porcelain")
+    for fault in ("truncate", "corrupt"):
+        dest = root / fault
+        native(f"{base}/sha1/{fault}", dest, status=128)
+        assert not dest.exists()
+    bundle = root / "source.bundle"
+    git(root / "sha1", "bundle", "create", bundle, "--all")
+    for i, args in enumerate((("--depth=1", f"{base}/sha1/ok"), (f"{base}/sha1/v0",), (bundle,))):
+        dest = root / f"fallback-{i}"
+        subprocess.check_call([src, "clone", "-q", *args, dest], timeout=20)
+        git(dest, "fsck", "--full", "--strict")
+        assert git(dest, "rev-parse", "HEAD") == git(root / "sha1", "rev-parse", "HEAD")
+        assert git(dest, "rev-parse", "--is-shallow-repository") == ("true" if i == 0 else "false")
+    server.shutdown()

@@ -11,7 +11,7 @@ _src_complete() {
         done < <(compgen -d -- "$cur")
         return 0
     elif (( i == COMP_CWORD )); then
-        options='-C -h --help -V --version add list remove prune lock unlock move repair doctor include dedupe gc attic fetch status diff switch rev-list log merge-base lane help version'
+        options='-C -h --help -V --version add list remove prune lock unlock move repair doctor include dedupe gc attic clone fetch push status diff switch rev-list log merge-base lane help version'
     else
         case "$prev" in
             --verify) options='stat hash' ;;
@@ -39,7 +39,9 @@ _src_complete() {
                            gc) options='--dry-run -n --older-than --attic --json -h --help' ;;
                            attic) options='--json -h --help' ;;
                            repair) options='--relative-paths --no-relative-paths' ;;
-                           fetch) options='-q --quiet --no-tags --no-write-fetch-head --json' ;;
+                           clone) options='-q --quiet --bare -n --no-checkout --single-branch -b --branch --json' ;;
+                           fetch) options='-q --quiet --tags --no-tags --no-write-fetch-head --json' ;;
+                           push) options='-q --quiet -n --dry-run -u --set-upstream --delete --atomic -f --force --force-with-lease --json' ;;
                            status) options='-s --short --porcelain --porcelain=v1 -u -uno -unormal -uall --json' ;;
                            diff) options='--stat --name-only' ;;
                            switch) options='-q --quiet --json -c -C -d --detach -f --force' ;;

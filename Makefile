@@ -20,7 +20,7 @@ ifeq ($(UNAME_S),Linux)
   REL_GC_CFLAGS := -flto -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden -fmerge-all-constants
   REL_GC_LDFLAGS := -flto -Wl,--gc-sections -Wl,-z,max-page-size=4096 -Wl,-z,noseparate-code -Wl,--build-id=none
   ifeq ($(findstring clang,$(shell $(CC) --version)),)
-    SYNC_LDFLAGS := -flto-partition=one
+    HELPER_LDFLAGS := -flto-partition=one
   endif
   COLD_OPT_FLAGS := $(shell printf 'int x;\n' | $(CC) -Oz -Werror -x c -fsyntax-only - 2>/dev/null && printf '%s' -Oz || printf '%s' -Os)
 else ifeq ($(UNAME_S),Darwin)
@@ -29,9 +29,9 @@ else ifeq ($(UNAME_S),Darwin)
   REL_GC_CFLAGS := -flto -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
   REL_GC_LDFLAGS := -flto -Wl,-dead_strip
   ifneq ($(filter arm64-%,$(shell $(CC) $(ARCH_FLAGS) -dumpmachine)),)
-    SYNC_LDFLAGS := -Wl,-mllvm,-homogeneous-prolog-epilog,-no_compact_unwind
-    SYNC_LDFLAGS += -Wl,-mllvm,-global-merge-on-const,-mllvm,-machine-outliner-reruns=1
-    SYNC_LDFLAGS += -Wl,-mllvm,-split-spill-mode=size,-mllvm,-regalloc-csr-first-time-cost=1
+    HELPER_LDFLAGS := -Wl,-mllvm,-homogeneous-prolog-epilog,-no_compact_unwind,-no_exported_symbols
+    HELPER_LDFLAGS += -Wl,-mllvm,-global-merge-on-const,-mllvm,-machine-outliner-reruns=1
+    HELPER_LDFLAGS += -Wl,-mllvm,-split-spill-mode=size,-mllvm,-regalloc-csr-first-time-cost=1
     REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__cstring,__DATA_CONST,__cstring
     REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__const,__DATA_CONST,__const,-no_function_starts
   else
@@ -66,17 +66,22 @@ OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 
 SYNC_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
-SYNC_OBJS := src/net.o src/pack_index.o src/fetch_refs.o src/graph.o src/history.o src/log.o src/sync.o src/switch.o src/status.o src/diff.o src/lane.o src/monitor_$(DIST_OS).o
+SYNC_OBJS := src/graph.o src/history.o src/log.o src/sync.o src/switch.o src/status.o src/diff.o src/lane.o src/monitor_$(DIST_OS).o
+
+NET_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
+NET_OBJS := src/net_main.o src/net.o src/pack_index.o src/fetch_refs.o src/clone.o src/push.o
 
 TARGET := bin/src
 SYNC_TARGET := bin/src-sync
+NET_TARGET := bin/src-net
+BINARIES := $(TARGET) $(SYNC_TARGET) $(NET_TARGET)
 UNIT_BIN := tests/test_unit
 
 OBJ_OPT_FLAGS = $(OPT_FLAGS)
 GC_CFLAGS :=
 GC_LDFLAGS :=
 ifeq ($(OPT_FLAGS),-O2)
-  $(OBJS) $(SYNC_OBJS) $(SYNC_TARGET) $(TARGET): OBJ_OPT_FLAGS = $(if $(filter $(HOT_TARGETS),$@),-Os,$(COLD_OPT_FLAGS))
+  $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(BINARIES): OBJ_OPT_FLAGS = $(if $(filter $(HOT_TARGETS),$@),-Os,$(COLD_OPT_FLAGS))
   GC_CFLAGS := $(REL_GC_CFLAGS)
   GC_LDFLAGS := $(REL_GC_LDFLAGS)
 endif
@@ -90,13 +95,19 @@ all: $(TARGET)
 bin:
 	mkdir -p bin
 
+src/status.o src/sync.o: Makefile
+src/status.o src/sync.o: CFLAGS += -Dsource_fetch_main=source_switch_main
+
 $(SYNC_TARGET): $(SYNC_OBJS) $(SYNC_CORE_OBJS) | bin
-	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(if $(GC_LDFLAGS),$(SYNC_LDFLAGS)) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+$(NET_TARGET): $(NET_OBJS) $(NET_CORE_OBJS) | bin
+
+$(SYNC_TARGET) $(NET_TARGET):
+	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(if $(GC_LDFLAGS),$(HELPER_LDFLAGS)) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
 endif
 
-$(TARGET): $(OBJS) | $(SYNC_TARGET) bin
+$(TARGET): $(OBJS) | $(SYNC_TARGET) $(NET_TARGET) bin
 	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
@@ -131,13 +142,13 @@ bench: $(TARGET)
 	python3 bench/bench.py --src ./$(TARGET)
 
 size: $(TARGET)
-	@for bin in $(TARGET) $(SYNC_TARGET); do \
+	@for bin in $(BINARIES); do \
 	  bytes=$$(wc -c < $$bin); echo "$$bin: $$bytes bytes"; \
 	  test "$$bytes" -lt "$(SIZE_LIMIT)" || exit 1; done
 
 install: $(TARGET)
 	install -d "$(DESTDIR)$(PREFIX)/bin"
-	install -m 0755 $(TARGET) $(SYNC_TARGET) "$(DESTDIR)$(PREFIX)/bin/"
+	install -m 0755 $(BINARIES) "$(DESTDIR)$(PREFIX)/bin/"
 	ln -sf src "$(DESTDIR)$(PREFIX)/bin/git-src"
 	install -d "$(DESTDIR)$(PREFIX)/share/bash-completion/completions"
 	install -m 0644 completions/src.bash "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/src"
@@ -149,7 +160,7 @@ install: $(TARGET)
 	ln -sf src.fish "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/git-src.fish"
 
 uninstall:
-	rm -f "$(DESTDIR)$(PREFIX)/bin/src-sync"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/src-sync" "$(DESTDIR)$(PREFIX)/bin/src-net"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/src" "$(DESTDIR)$(PREFIX)/bin/git-src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/src" "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/git-src"
 	rm -f "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_src"
@@ -162,12 +173,12 @@ dist:
 	version=$$(./$(TARGET) --version); \
 	archive=source-$${version#src }-$(DIST_OS)-$(UNAME_M).tar.gz; \
 	mkdir -p dist; \
-	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" LICENSE README.md completions/ -C bin src src-sync; \
+	COPYFILE_DISABLE=1 tar -czf "dist/$$archive" LICENSE README.md completions/ -C bin $(notdir $(BINARIES)); \
 	cd dist; \
 	if command -v sha256sum >/dev/null 2>&1; then sha256sum "$$archive"; \
 	else shasum -a 256 "$$archive"; fi > SHA256SUMS; \
 	printf 'Created dist/%s and dist/SHA256SUMS\n' "$$archive"
 
 clean:
-	rm -f $(SYNC_OBJS) $(SYNC_TARGET) $(OBJS) $(TARGET) $(UNIT_BIN)
+	rm -f $(OBJS) $(SYNC_OBJS) $(NET_OBJS) $(BINARIES) $(UNIT_BIN)
 	rm -rf bin/*.dSYM src/*.dSYM tests/test_unit.dSYM dist/

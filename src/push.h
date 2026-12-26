@@ -15,5 +15,5 @@ typedef struct {
 bool source_push_prepare(source_push_remote *target);
 bool source_push_track(source_push_remote *target, const char *tracking, const source_oid *tip,
                        const char *branch, const char *merge);
-int source_cmd_push(int argc, char **argv);
+int source_cmd_push(int argc, char **argv, bool json);
 #endif

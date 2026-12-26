@@ -1,0 +1,208 @@
+import base64
+import http.server
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
+
+
+class Receive(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def reply(self, code, name, value, body=b""):
+        self.send_response(code)
+        self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def serve(self, post):
+        suffix = "/git-receive-pack" if post else "/info/refs?service=git-receive-pack"
+        assert self.path.endswith(suffix)
+        route = self.path.removesuffix(suffix)
+        auth = self.headers.get("Authorization")
+        self.server.requests.append((route, post, auth))
+        data = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if route in ("/private", "/move") and auth != basic("right"):
+            self.reply(401, "WWW-Authenticate", 'Basic realm="push"')
+            return
+        if route == "/move":
+            self.reply(307, "Location", self.server.destination + "/repo" + suffix)
+            return
+        args = ["git", "receive-pack", "--stateless-rpc"]
+        if not post:
+            args.append("--advertise-refs")
+        body = subprocess.check_output([*args, self.server.repo], input=data, stderr=subprocess.PIPE)
+        if not post:
+            body = b"001f# service=git-receive-pack\n0000" + body
+        kind = "result" if post else "advertisement"
+        self.reply(200, "Content-Type", "application/x-git-receive-pack-" + kind, body)
+
+    def do_GET(self):
+        self.serve(False)
+
+    def do_POST(self):
+        self.serve(True)
+
+    def log_message(self, *args):
+        pass
+
+
+def basic(password):
+    return "Basic " + base64.b64encode(f"test:{password}".encode()).decode()
+
+
+def start(server, repo):
+    server.repo = repo
+    server.requests = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f"http://127.0.0.1:{server.server_port}"
+
+
+def script(path, body):
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o700)
+
+
+def exercise(src, root, fmt, server=None, other=None):
+    url = start(server, root / "remote") if server else None
+    repo, remote = root / "client", root / "remote"
+    for directory, extra in ((repo, []), (remote, ["--bare"])):
+        git(root, "init", "-q", "-b", "main", "--object-format=" + fmt, *extra, directory)
+
+    def push(*args, status=0, path=""):
+        result = subprocess.run([src, "-C", root, "-Cclient", "push", *args], env=dict(os.environ, PATH=path),
+                                capture_output=True, timeout=30)
+        assert result.returncode == status, (fmt, url, args, result)
+
+    def tip(directory, ref="main"):
+        return git(directory, "rev-parse", ref)
+
+    git(repo, "remote", "add", "origin", url + "/repo" if url else remote)
+    git(repo, "config", "branch.main.description", "preserve me")
+    git(repo, "config", "branch.main.remote", "old")
+    git(repo, "config", "branch.main.merge", "refs/heads/old")
+    config = repo / ".git/config"
+    config.chmod(0o600)
+    (repo / "data").write_bytes(bytes(range(256)) * 300)
+    (repo / "shared").mkdir()
+    (repo / "shared/empty").touch()
+    git(repo, "add", "data", "shared")
+    git(repo, "commit", "-qm", "base")
+    base = tip(repo)
+    before = config.read_bytes()
+    push("--dry-run", "-u", "origin", "main")
+    assert config.read_bytes() == before and not git(remote, "for-each-ref")
+    push("-u", "origin", "main")
+    assert tip(remote) == tip(repo, "origin/main") == base
+    assert config.stat().st_mode & 0o777 == 0o600
+    for key, value in (("remote", "origin"), ("merge", "refs/heads/main"), ("description", "preserve me")):
+        assert git(repo, "config", "--get-all", "branch.main." + key) == value
+
+    (repo / "data").write_text("new content")
+    git(repo, "commit", "-qam", "next")
+    new = tip(repo)
+    update = remote / "hooks/update"
+    script(update, 'test "$1" != refs/heads/second\n')
+    push("--atomic", "origin", "HEAD", "HEAD:second", status=1)
+    assert tip(remote) == tip(repo, "origin/main") == base
+    assert not git(remote, "for-each-ref", "refs/heads/second")
+    update.unlink()
+    push("--atomic", "origin", "HEAD", "HEAD:second")
+    assert tip(remote) == tip(remote, "second") == new
+    assert tip(repo, "origin/second") == new
+    rewind = base + ":main"
+    push("origin", rewind, status=1)
+    push("--force-with-lease=main:" + base, "origin", rewind, status=1)
+    assert tip(remote) == tip(repo, "origin/main") == new
+    push("--force-with-lease=main:" + new, "origin", rewind)
+    assert tip(remote) == tip(repo, "origin/main") == base
+    git(remote, "update-ref", "refs/heads/main", new)
+    push("--force-with-lease", "origin", rewind, status=1)
+    assert tip(remote) == new and tip(repo, "origin/main") == base
+    push("--force", "origin", rewind)
+    assert tip(remote) == base
+    git(repo, "pack-refs", "--all")
+    push("--delete", "origin", "second")
+    assert not git(remote, "for-each-ref", "refs/heads/second")
+    assert not git(repo, "for-each-ref", "refs/remotes/origin/second")
+    assert tip(repo, "origin/main") == base
+
+    hook = repo / ".git/hooks/pre-push"
+    script(hook, 'cat >hook-input\nexit 1\n')
+    push("origin", "main", status=1, path=os.environ["PATH"])
+    assert (repo / "hook-input").read_text().split() == ["refs/heads/main", new, "refs/heads/main", base]
+    assert tip(remote) == base
+    hook.unlink()
+    if url:
+        credentials(repo, root, url, push, remote, base, new, server, other)
+    for directory in (remote, repo):
+        git(directory, "fsck", "--full", "--strict")
+
+
+def credentials(repo, root, url, push, remote, base, new, server, other):
+    helper = root / "helper"
+    script(helper, '''while IFS= read -r field; do
+    case "$field" in
+        host=*) host=$field;;
+        username=*) user=$field;;
+        password=*) pass=$field;;
+    esac
+done
+echo "$1 $host $user $pass" >> "$HOME/credentials"
+if [ "$1" = get ]; then echo username=test; echo password="$TEST_PASSWORD"; fi
+''')
+    git(repo, "config", "credential.helper", helper)
+    tools = root / "tools"
+    tools.mkdir()
+    script(tools / "git", 'test "$1" = credential || exit 99\nexec "$REAL_GIT" "$@"\n')
+    log = root / "credentials"
+    host = "host=" + url.removeprefix("http://")
+    for password, status, action in (("wrong", 1, "erase"), ("right", 0, "store")):
+        os.environ["TEST_PASSWORD"] = password
+        log.write_text("")
+        server.requests.clear()
+        push(url + "/private", "main", status=status, path=str(tools))
+        assert server.requests[:2] == [("/private", False, None), ("/private", False, basic(password))]
+        assert log.read_text().splitlines() == [f"get {host}  ", f"{action} {host} username=test password={password}"]
+        assert git(remote, "rev-parse", "main") == (base if status else new)
+    server.requests.clear()
+    push(url + "/move", "main:redirected", path=str(tools))
+    assert server.requests == [("/move", False, None), ("/move", False, basic("right"))]
+    assert other.requests == [("/repo", False, None), ("/repo", True, None)]
+    assert git(remote, "rev-parse", "redirected") == new
+
+
+if __name__ == "__main__":
+    binary = Path(sys.argv[1]).resolve()
+    real_git = shutil.which("git")
+    for key in list(os.environ):
+        if key.startswith("GIT_"):
+            del os.environ[key]
+    os.environ.update(GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", REAL_GIT=real_git,
+                      GIT_AUTHOR_NAME="Test", GIT_COMMITTER_NAME="Test",
+                      GIT_AUTHOR_EMAIL="test@example.org", GIT_COMMITTER_EMAIL="test@example.org")
+    for algorithm in ("sha1", "sha256"):
+        for web in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                os.environ.update(HOME=tmp, XDG_CONFIG_HOME=tmp)
+                folder = Path(tmp)
+                if not web:
+                    exercise(binary, folder, algorithm)
+                    continue
+                address = ("127.0.0.1", 0)
+                with http.server.ThreadingHTTPServer(address, Receive) as server, \
+                        http.server.ThreadingHTTPServer(address, Receive) as other:
+                    server.destination = start(other, folder / "remote")
+                    try:
+                        exercise(binary, folder, algorithm, server, other)
+                    finally:
+                        server.shutdown()
+                        other.shutdown()
