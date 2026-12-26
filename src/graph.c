@@ -217,6 +217,10 @@ commit *source_graph_commit(history *h, const source_oid *oid) {
     return allocate(h, ptr, oid);
 }
 
+static bool older(uint32_t generation, uint32_t child) {
+    return generation && (generation < child || (generation == child && child == 0x3fffffff));
+}
+
 static bool parent(history *h, commit *c, commit *node) {
     size_t n = c->count;
     if (n >= 2 && !(n & (n - 1))) {
@@ -227,34 +231,54 @@ static bool parent(history *h, commit *c, commit *node) {
         memcpy(p, c->parents, n * sizeof(*p));
         c->parents = p;
     }
-    if (!node || node == c || (c->record && (node->generation > c->generation ||
-        (node->generation == c->generation && c->generation != 0x3fffffff))))
+    if (!node || node == c || (c->record && !older(node->generation, c->generation)))
         return false;
     c->parents[c->count++] = node;
     return true;
 }
 
-static bool by_position(history *h, commit *c, uint32_t pos) {
+typedef struct {
+    uint8_t *seen;
+    uint32_t *items;
+    size_t len, cap;
+} positions;
+
+static bool visit(positions *v, uint32_t pos) {
+    if (v->seen[pos])
+        return true;
+    if (!source_vec_grow((void **)&v->items, &v->cap, v->len + 1, sizeof(pos), 256))
+        return false;
+    v->seen[pos] = 1;
+    v->items[v->len++] = pos;
+    return true;
+}
+
+static bool by_position(history *h, commit *c, uint32_t pos, positions *v) {
     graph_layer *g = c->layer;
     while (pos < g->base)
         g--;
     if (pos - g->base >= g->count)
         return false;
-    return parent(h, c, indexed(h, g, pos - g->base));
+    if (!v)
+        return parent(h, c, indexed(h, g, pos - g->base));
+    size_t width = source_oid_rawsz(h->odb.hash_alg);
+    const uint8_t *r = g->data + (pos - g->base) * (width + 16) + width;
+    uint32_t generation = source_get_be32(r + 8) >> 2;
+    return r != c->record && older(generation, c->generation) && visit(v, pos);
 }
 
-static bool indexed_parents(history *h, commit *c) {
+static bool indexed_parents(history *h, commit *c, positions *v) {
     uint32_t a = source_get_be32(c->record), b = source_get_be32(c->record + 4);
     if (a == none)
         return b == none;
-    if (!by_position(h, c, a))
+    if (!by_position(h, c, a, v))
         return false;
     if (!(b & last))
-        return b == none || by_position(h, c, b);
+        return b == none || by_position(h, c, b, v);
     graph_layer *g = c->layer;
     for (size_t i = b & ~last; i < g->edges; i++) {
         uint32_t edge = source_get_be32(g->edge + i * 4);
-        if (!by_position(h, c, edge & ~last))
+        if (!by_position(h, c, edge & ~last, v))
             return false;
         if (edge & last)
             return true;
@@ -290,14 +314,11 @@ static bool identity(commit_text *t, const char *p, const char *end, bool author
     return true;
 }
 
-bool source_graph_text(history *h, commit *c, commit_text *t) {
-    if (c->text) {
-        *t = *c->text;
-        c->text = NULL;
-        return true;
-    }
-    if (source_odb_read_commit(&h->odb, &c->oid, &t->data, &t->len) || memchr(t->data, 0, t->len))
-        return false;
+static bool read_text(source_odb *odb, commit *c, commit_text *t) {
+    return !source_odb_read_commit(odb, &c->oid, &t->data, &t->len) && !memchr(t->data, 0, t->len);
+}
+
+static bool parse_text(history *h, commit *c, commit_text *t) {
     bool committer = false;
     const uint8_t *line;
     size_t len;
@@ -324,11 +345,20 @@ bool source_graph_text(history *h, commit *c, commit_text *t) {
     return false;
 }
 
+bool source_graph_text(history *h, commit *c, commit_text *t) {
+    if (c->text) {
+        *t = *c->text;
+        c->text = NULL;
+        return true;
+    }
+    return read_text(&h->odb, c, t) && parse_text(h, c, t);
+}
+
 bool source_graph_load(history *h, commit *c) {
     if (c->loaded)
         return true;
     if (c->record)
-        return c->loaded = indexed_parents(h, c);
+        return c->loaded = indexed_parents(h, c, NULL);
     commit_text t = {0};
     c->loaded = source_graph_text(h, c, &t);
     c->date = t.date;
@@ -342,4 +372,115 @@ bool source_graph_load(history *h, commit *c) {
     }
     free(t.data);
     return c->loaded;
+}
+
+typedef struct {
+    history *h;
+    positions graph;
+    commit **pending;
+    size_t len, cap, count, busy;
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    bool failed;
+} counter;
+
+static bool schedule(counter *w, commit *c) {
+    if (c->record) {
+        graph_layer *g = c->layer;
+        size_t width = c->oid.len;
+        size_t pos = g->base + (size_t)(c->record - g->data) / (width + 16);
+        return visit(&w->graph, (uint32_t)pos);
+    }
+    if (c->seen)
+        return true;
+    if (!source_vec_grow((void **)&w->pending, &w->cap, w->len + 1, sizeof(c), 64))
+        return false;
+    c->seen = true;
+    w->pending[w->len++] = c;
+    w->count++;
+    return true;
+}
+
+static void count_pending(counter *w, source_odb *odb) {
+    pthread_mutex_lock(&w->lock);
+    while (!w->failed && (w->len || w->busy)) {
+        if (!w->len) {
+            pthread_cond_wait(&w->ready, &w->lock);
+            continue;
+        }
+        commit *c = w->pending[--w->len];
+        if (!c->loaded) {
+            w->busy++;
+            pthread_mutex_unlock(&w->lock);
+            commit_text t = {0};
+            bool ok = read_text(odb, c, &t);
+            pthread_mutex_lock(&w->lock);
+            w->busy--;
+            if (!ok || !parse_text(w->h, c, &t))
+                w->failed = true;
+            free(t.data);
+        }
+        for (size_t i = 0; !w->failed && i < c->count; i++)
+            if (!schedule(w, c->parents[i]))
+                w->failed = true;
+        if (w->len > 1)
+            pthread_cond_signal(&w->ready);
+    }
+    pthread_cond_broadcast(&w->ready);
+    pthread_mutex_unlock(&w->lock);
+}
+
+static void *read_objects(void *arg) {
+    counter *w = arg;
+    source_odb odb;
+    if (!source_odb_prepare(&odb, w->h->repo.common_dir, w->h->odb.hash_alg)) {
+        count_pending(w, &odb);
+        source_odb_close(&odb);
+    }
+    return NULL;
+}
+
+static bool count_objects(counter *w) {
+    if (!w->len)
+        return true;
+    pthread_t workers[4];
+    size_t started = 0;
+    while (started < sizeof(workers) / sizeof(*workers) && !pthread_create(&workers[started], NULL, read_objects, w))
+        started++;
+    count_pending(w, &w->h->odb);
+    while (started)
+        pthread_join(workers[--started], NULL);
+    return !w->failed;
+}
+
+int source_graph_count(history *h, commit **tips, size_t count);
+
+int source_graph_count(history *h, commit **tips, size_t count) {
+    counter w = {.h = h, .lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER};
+    graph_layer *top = h->depth ? &h->layers[h->depth - 1] : NULL;
+    if (top) {
+        w.graph.seen = calloc(top->base + top->count, 1);
+        if (!w.graph.seen)
+            return -1;
+    }
+    bool ok = true;
+    for (size_t i = 0; ok && i < count; i++)
+        ok = schedule(&w, tips[i]);
+    ok = ok && count_objects(&w);
+    pthread_cond_destroy(&w.ready);
+    pthread_mutex_destroy(&w.lock);
+    size_t width = source_oid_rawsz(h->odb.hash_alg);
+    for (size_t i = 0; ok && i < w.graph.len; i++) {
+        uint32_t pos = w.graph.items[i];
+        graph_layer *g = top;
+        while (pos < g->base)
+            g--;
+        const uint8_t *r = g->data + (pos - g->base) * (width + 16) + width;
+        commit c = {.layer = g, .record = r, .generation = source_get_be32(r + 8) >> 2};
+        ok = indexed_parents(h, &c, &w.graph);
+    }
+    free(w.graph.seen);
+    free(w.graph.items);
+    free(w.pending);
+    return ok ? source_buf_appendf(&h->out, "%zu\n", w.count + w.graph.len) : -1;
 }

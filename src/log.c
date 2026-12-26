@@ -7,6 +7,7 @@
 #include "sync.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -34,6 +35,48 @@ typedef struct short_name {
     struct short_name *next;
 } short_name;
 
+typedef struct {
+    short_name *buckets[256];
+    size_t full;
+    int fd;
+    atomic_uint next;
+} loose_scan;
+
+static void *scan_loose(void *arg) {
+    loose_scan *scan = arg;
+    size_t full = scan->full, rest = full - 2;
+    for (;;) {
+        unsigned i = atomic_fetch_add_explicit(&scan->next, 1, memory_order_relaxed);
+        if (i >= 256)
+            return NULL;
+        short_name *head = scan->buckets[i];
+        if (!head)
+            continue;
+        char prefix[] = {head->hex[0], head->hex[1], 0};
+        DIR *dir = source_opendir_at(scan->fd, prefix);
+        if (!dir) {
+            if (errno != ENOENT)
+                return scan;
+            continue;
+        }
+        errno = 0;
+        struct dirent *entry;
+        while ((entry = readdir(dir))) {
+            const char *s = entry->d_name;
+            for (short_name *n = head; n; n = n->next) {
+                size_t len = 2;
+                while (len < full && n->hex[len] == s[len - 2])
+                    len++;
+                if (len >= n->width && len < full && strlen(s) == rest && strspn(s, "0123456789abcdef") == rest)
+                    n->width = len + 1;
+            }
+        }
+        int error = errno;
+        if (closedir(dir) || error)
+            return scan;
+    }
+}
+
 static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t count,
                        commit **rows, const source_oid *ids) {
     size_t full = source_oid_hexsz(odb->hash_alg);
@@ -53,7 +96,8 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
         for (; packed >= 16384; packed >>= 2)
             width++;
     }
-    short_name *buckets[256] = {0};
+    loose_scan scan = {.full = full};
+    size_t dirs = 0;
     for (size_t i = 0; i < count; i++) {
         short_name *n = names + i;
         const source_oid *id = rows ? &rows[i]->oid : &ids[i];
@@ -70,42 +114,25 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
         }
         if (n->width == full)
             continue;
-        n->next = buckets[id->bytes[0]];
-        buckets[id->bytes[0]] = n;
+        n->next = scan.buckets[id->bytes[0]];
+        dirs += !n->next;
+        scan.buckets[id->bytes[0]] = n;
     }
-    int objfd = open(odb->objects_dir, O_RDONLY | O_DIRECTORY);
-    if (objfd < 0)
+    scan.fd = open(odb->objects_dir, O_RDONLY | O_DIRECTORY);
+    if (scan.fd < 0)
         return false;
-    size_t rest = full - 2;
-    bool ok = true;
-    for (size_t i = 0; i < 256 && ok; i++) {
-        short_name *head = buckets[i];
-        if (!head)
-            continue;
-        char prefix[] = {head->hex[0], head->hex[1], 0};
-        DIR *dir = source_opendir_at(objfd, prefix);
-        if (!dir) {
-            if (errno != ENOENT)
-                ok = false;
-            continue;
-        }
-        errno = 0;
-        struct dirent *entry;
-        while ((entry = readdir(dir))) {
-            const char *s = entry->d_name;
-            for (short_name *n = head; n; n = n->next) {
-                size_t len = 2;
-                while (len < full && n->hex[len] == s[len - 2])
-                    len++;
-                if (len >= n->width && len < full && strlen(s) == rest && strspn(s, "0123456789abcdef") == rest)
-                    n->width = len + 1;
-            }
-        }
-        int error = errno;
-        if (closedir(dir) || error)
+    pthread_t workers[3];
+    size_t started = 0;
+    while (started < sizeof(workers) / sizeof(*workers) && dirs >= (started + 1) * 8 &&
+           !pthread_create(&workers[started], NULL, scan_loose, &scan))
+        started++;
+    bool ok = !scan_loose(&scan);
+    while (started) {
+        void *failed;
+        if (pthread_join(workers[--started], &failed) || failed)
             ok = false;
     }
-    close(objfd);
+    close(scan.fd);
     return ok;
 }
 
