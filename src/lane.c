@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "lane.h"
+#include "sync.h"
 #include "tree.h"
 #include "refs.h"
 #include "util.h"
@@ -105,7 +106,7 @@ static enum result insert(const char *path) {
     return KNOWN;
 }
 
-static enum result collect(const source_buf *buf, enum stream kind) {
+static SOURCE_COLD enum result collect(const source_buf *buf, enum stream kind) {
     int sides = 0;
     for (size_t pos = 0; pos < buf->len;) {
         char *record = buf->data + pos;
@@ -146,9 +147,9 @@ static enum result collect(const source_buf *buf, enum stream kind) {
     return sides ? UNAVAILABLE : KNOWN;
 }
 
-static enum result run(enum stream kind, const char *const *args) {
+static SOURCE_COLD enum result run(enum stream kind, const char *const *args) {
     source_buf buf = {0};
-    int status = source_run_git(NULL, args, &buf, NULL, NULL, 0);
+    int status = source_run_git_capture(NULL, args, false, &buf);
     enum result err = collect(&buf, kind);
     source_buf_free(&buf);
     if (!status || err || (kind == CHECK && status == 1)) return err;
@@ -260,12 +261,10 @@ static enum result directory(char *dir, source_buf *extra, bool indexed) {
 }
 
 static enum result untracked(source_buf *pending) {
-    static const char *const args[] = {"check-ignore", "--no-index", "--stdin", "-z", NULL};
     enum result err = KNOWN;
     while (!err && pending->len) {
         source_buf ignored = {0}, next = {0};
-        int rc = source_run_git(NULL, args, &ignored, NULL, pending->data, pending->len);
-        if ((rc != 0 && rc != 1) || (ignored.len && ignored.data[ignored.len - 1])) err = UNSUPPORTED;
+        if (!source_check_ignore(pending, &ignored)) err = UNSUPPORTED;
         size_t pos = 0;
         for (size_t i = 0; !err && i < pending->len;) {
             char *record = pending->data + i;
@@ -343,7 +342,7 @@ static bool attributes(const char *path) {
         strcpy(name + n, ".gitattributes");
         struct stat st;
         if (!lstat(name, &st) || errno != ENOENT) return true;
-        size_t i = source_index_lower_bound(&g.index, name, strlen(name));
+        size_t i = source_index_lower_bound(&g.index, name, n + sizeof(".gitattributes") - 1);
         if (i < g.index.count && !strcmp(g.index.entries[i].path, name)) return true;
         const char *slash = strchr(path + n, '/');
         if (!slash) return false;
@@ -402,15 +401,7 @@ static enum result changes(const source_diff *diff, bool raw, const char *const 
     return KNOWN;
 }
 
-static enum result read_set(source_buf *out, bool first) {
-#define DIFF "--raw", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-C", "--find-copies-harder"
-    static const char *const staged[] = {"diff", "--cached", "--no-color", DIFF, g.head, "--", NULL};
-    static const char *const tree[] = {"diff-tree", "-r", DIFF, g.base, g.head, "--", NULL};
-    enum result err = changes(&g.diff, g.raw_tree, tree);
-    if (!err) err = scan_worktree(first);
-    if (!err) err = changes(&g.cached, g.raw_index, staged);
-    if (err) return err;
-    qsort(g.name, g.count, sizeof(char *), cmp);
+static SOURCE_COLD enum result render_paths(source_buf *out) {
     if (source_buf_appendf(out, "{\"state\":\"known\",\"base\":\"%s\",\"head\":\"%s\",\"paths\":[", g.base, g.head) ||
         source_buf_reserve(out, g.bytes * 6 + 2)) return UNAVAILABLE;
     for (size_t i = 0; i < g.count; i++) {
@@ -422,7 +413,19 @@ static enum result read_set(source_buf *out, bool first) {
     return KNOWN;
 }
 
-static enum result check_base(const char *base, const source_oid *head) {
+static enum result read_set(source_buf *out, bool first) {
+#define DIFF "--raw", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-C", "--find-copies-harder"
+    static const char *const staged[] = {"diff", "--cached", "--no-color", DIFF, g.head, "--", NULL};
+    static const char *const tree[] = {"diff-tree", "-r", DIFF, g.base, g.head, "--", NULL};
+    enum result err = changes(&g.diff, g.raw_tree, tree);
+    if (!err) err = scan_worktree(first);
+    if (!err) err = changes(&g.cached, g.raw_index, staged);
+    if (err) return err;
+    qsort(g.name, g.count, sizeof(char *), cmp);
+    return render_paths(out);
+}
+
+static SOURCE_COLD enum result check_base(const char *base, const source_oid *head) {
     source_oid oid;
     if (source_oid_from_hex(base, strlen(base), g.alg, &oid)) return BASE;
     source_oid_to_hex(&oid, g.base);
@@ -452,7 +455,7 @@ static enum result check_base(const char *base, const source_oid *head) {
     return err;
 }
 
-static bool simple_config(void) {
+static SOURCE_COLD bool simple_config(void) {
     uint8_t *raw;
     size_t n;
     if (source_read_joined_file(g.repo.common_dir, "config", &raw, &n)) return false;
@@ -467,7 +470,7 @@ static bool simple_config(void) {
     return ok;
 }
 
-static bool config(int pass) {
+static SOURCE_COLD bool config(int pass) {
     struct stat st;
     if (!source_joined_stat(g.repo.common_dir, "config", &st, false) || !S_ISREG(st.st_mode)) return false;
     if (pass) {
@@ -544,7 +547,7 @@ static enum result snapshot(const char *root, const char *base, source_buf *out)
 
 extern char **environ;
 
-int source_cmd_lane(const char *root, const char *base) {
+SOURCE_COLD int source_cmd_lane(const char *root, const char *base) {
     static char *const env[] = {
         "PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
         "GIT_OPTIONAL_LOCKS=0", "GIT_CONFIG_PARAMETERS='core.hooksPath=/dev/null' "

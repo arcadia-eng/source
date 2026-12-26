@@ -130,7 +130,7 @@ static bool mark(Path *p, char x, char y) {
     return true;
 }
 
-static void clear_snapshot(void) {
+static SOURCE_COLD void clear_snapshot(void) {
     source_index_free(&idx);
     source_arena_free(&arena);
     modified = links = NULL;
@@ -149,7 +149,7 @@ struct Stamp {
 };
 static Stamp *stamps;
 
-static const char *remember(const char *dir, const char *name) {
+static SOURCE_COLD const char *remember(const char *dir, const char *name) {
     char path[SOURCE_PATH_MAX];
     if (!source_path_join_rel(dir, name, path, sizeof(path)))
         return NULL;
@@ -180,7 +180,7 @@ static bool current(void) {
     return true;
 }
 
-static bool raw_attributes(const char *path) {
+static SOURCE_COLD bool raw_attributes(const char *path) {
     struct stat st;
     if (lstat(path, &st))
         return errno == ENOENT;
@@ -200,7 +200,7 @@ static bool raw_attributes(const char *path) {
     return ok;
 }
 
-static const char *remember_config_path(const char *dir, const char *value) {
+static SOURCE_COLD const char *remember_config_path(const char *dir, const char *value) {
     if (!strncmp(value, "~/", 2)) {
         const char *home = source_getenv_nonempty("HOME");
         return home ? remember(home, value + 2) : NULL;
@@ -210,7 +210,7 @@ static const char *remember_config_path(const char *dir, const char *value) {
     return remember(dir, value);
 }
 
-static bool remember_origin(const char *origin, const char *key, const char *value) {
+static SOURCE_COLD bool remember_origin(const char *origin, const char *key, const char *value) {
     if (strncmp(origin, "file:", 5))
         return !strcmp(origin, "command line:");
     const char *path = remember(root, origin + 5);
@@ -224,7 +224,7 @@ static bool remember_origin(const char *origin, const char *key, const char *val
     return !source_path_dirname(path, dir, sizeof(dir)) && remember_config_path(dir, value);
 }
 
-static bool parse_config(source_buf *list) {
+static SOURCE_COLD bool parse_config(source_buf *list) {
     source_config_init(&cfg);
     untracked = 'm';
     default_order = true;
@@ -299,16 +299,16 @@ static bool parse_config(source_buf *list) {
            !cfg.has_reftable && !attributes && (!excludes || !*excludes || remember_config_path(root, excludes));
 }
 
-static bool remember_files(const char *dir, const char *names) {
+static SOURCE_COLD bool remember_files(const char *dir, const char *names) {
     for (; *names; names += strlen(names) + 1)
         if (!remember(dir, names))
             return false;
     return true;
 }
 
-static bool metadata(void) {
+static SOURCE_COLD bool metadata(void) {
     const char *git = repo.git_dir, *common = repo.common_dir, *home = getenv("HOME");
-    char ref[SOURCE_PATH_MAX], branch[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
+    char ref[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
     struct stat st;
     const char *attrs = remember(common, "info/attributes");
     if (!attrs || !raw_attributes(attrs) || !raw_attributes(".gitattributes") ||
@@ -317,7 +317,8 @@ static bool metadata(void) {
         !remember_files(root, ".git\0.gitignore\0") || (home && !remember(home, ".gitconfig")) ||
         (source_joined_stat(common, "reftable", &st, true) && S_ISDIR(st.st_mode)))
         return false;
-    if (source_read_head_symref(git, branch, sizeof(branch), ref, sizeof(ref)) && !remember(common, ref))
+    if (source_read_symref_joined(git, "HEAD", ref, sizeof(ref)) &&
+        !strncmp(ref, "refs/heads/", 11) && ref[11] && !remember(common, ref))
         return false;
     static const char *const names[] = {"ignore", "attributes", "config"};
     for (size_t i = 0; i < 3; i++)
@@ -393,7 +394,7 @@ static bool read_head(source_diff *diff) {
         source_odb_prepare(&odb, repo.common_dir, cfg.hash_alg))
         return false;
     bool ok = !source_refs_commit_tree(&odb, &head, &tree, NULL, NULL) &&
-              !source_tree_diff(&odb, &tree, idx.has_root_tree ? &idx.root_tree_oid : NULL, &idx, diff);
+              !source_tree_diff(&odb, &tree, idx.has_root_tree ? &idx.root_tree_oid : NULL, NULL, diff);
     source_odb_close(&odb);
     return ok;
 }
@@ -481,6 +482,10 @@ static bool staged(const source_diff *diff) {
 
 static bool check_ignored(const source_buf *unknown);
 
+static bool add_unknown(Path *p, source_buf *unknown) {
+    return *p->name != ':' && !append_name(unknown, p->name) && mark(p, '?', '?');
+}
+
 static Path *parent_dir(const Path *p) {
     size_t n = strlen(p->name);
     if (n && p->name[n - 1] == '/')
@@ -538,7 +543,7 @@ static bool extras(Path *dir, source_buf *unknown) {
         if (ent->d_type == DT_UNKNOWN)
             ok = false;
         else if (ent->d_type == DT_REG || ent->d_type == DT_LNK || ent->d_type == DT_DIR)
-            ok = *name != ':' && !append_name(unknown, name) && mark(p, '?', '?');
+            ok = add_unknown(p, unknown);
     }
     closedir(d);
     return ok;
@@ -630,7 +635,7 @@ static bool preload(const char *index_path, source_buf *list) {
     return ok;
 }
 
-static bool snapshot(void) {
+static SOURCE_COLD bool snapshot(void) {
     clear_snapshot();
     stamps = NULL;
     native_diff = raw_blobs = true;
@@ -699,7 +704,7 @@ static bool refresh(Path *p, source_buf *unknown) {
             return false;
         if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode))
             return mark(p, ' ', ' ');
-        return *name != ':' && !append_name(unknown, name) && mark(p, '?', '?');
+        return add_unknown(p, unknown);
     }
     track_links(p, &st);
     char y = worktree_status(p->entry, &st);
@@ -726,10 +731,8 @@ static bool refresh_event(const char *name, source_buf *unknown, bool *reset) {
 }
 
 static bool check_ignored(const source_buf *unknown) {
-    const char *args[] = {"check-ignore", "--no-index", "--stdin", "-z", NULL};
     source_buf ignored = {0};
-    int rc = source_run_git(NULL, args, &ignored, NULL, unknown->data, unknown->len);
-    bool ok = (rc == 0 || rc == 1) && (!ignored.len || !ignored.data[ignored.len - 1]);
+    bool ok = source_check_ignore(unknown, &ignored);
     for (size_t i = 0; ok && i < ignored.len; i += strlen(ignored.data + i) + 1)
         ok = mark(lookup(ignored.data + i), ' ', ' ');
     source_buf_free(&ignored);
@@ -847,7 +850,7 @@ static bool render(char mode, source_buf *out) {
     return true;
 }
 
-bool source_private_dir(const char *dir, uid_t owner) {
+static SOURCE_COLD bool private_dir(const char *dir, uid_t owner) {
     struct stat st;
     if (lstat(dir, &st)) {
         if (errno != ENOENT || (mkdir(dir, 0700) && errno != EEXIST) || lstat(dir, &st))
@@ -856,7 +859,7 @@ bool source_private_dir(const char *dir, uid_t owner) {
     return S_ISDIR(st.st_mode) && st.st_uid == owner && !(st.st_mode & 077);
 }
 
-bool source_peer_ok(int fd) {
+static bool peer_ok(int fd) {
     if (fcntl(fd, F_SETFD, FD_CLOEXEC))
         return false;
 #ifdef __linux__
@@ -873,7 +876,7 @@ bool source_peer_ok(int fd) {
 
 static volatile sig_atomic_t stopping;
 
-static void stop_service(int sig) {
+static SOURCE_COLD void stop_service(int sig) {
     stopping = sig;
 }
 
@@ -882,30 +885,27 @@ static bool bound_socket(const char *path, const struct stat *bound) {
     return !lstat(path, &st) && st.st_dev == bound->st_dev && st.st_ino == bound->st_ino;
 }
 
-static int source_service_wait(int listener, const char *path, const struct stat *bound,
-                               const char *watch_dir, int idle_ms, int extra_fd) {
-    struct pollfd fds[] = {{listener, POLLIN, 0}, {extra_fd, POLLIN, 0}};
-    double deadline = source_now_ms() + idle_ms;
+enum { LISTENER = 3 };
+
+static bool wait_ready(const char *path, const struct stat *bound, int removed) {
+    struct pollfd fds[] = {{LISTENER, POLLIN, 0}, {removed, POLLIN, 0}};
+    double deadline = source_now_ms() + 300000;
     while (!stopping) {
         double left = deadline - source_now_ms();
-        int tick = left >= 200 ? 200 : left > 0 ? (int)left : 0;
-        int n = poll(fds, extra_fd < 0 ? 1 : 2, tick);
+        if (left <= 0)
+            break;
+        int n = poll(fds, 2, left >= 200 ? 200 : (int)left);
         if (n < 0 && errno == EINTR)
             continue;
-        if (n < 0 || stopping || !bound_socket(path, bound) || (watch_dir && access(watch_dir, F_OK)))
+        if (n < 0 || stopping || fds[1].revents || !bound_socket(path, bound) || access(root, F_OK))
             break;
-        if (fds[1].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
-            return -1;
-        if (fds[0].revents & POLLIN)
-            return 1;
-        if (n || source_now_ms() >= deadline)
-            break;
+        if (n)
+            return (fds[0].revents & POLLIN) != 0;
     }
-    return 0;
+    return false;
 }
 
-static void serve_status(int listener, const char *runtime, const char *socket_path,
-                         const struct stat *bound, source_wait *wait_ready) {
+[[noreturn]] static void serve_status(const char *runtime, const char *socket_path, const struct stat *bound) {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
@@ -921,9 +921,10 @@ static void serve_status(int listener, const char *runtime, const char *socket_p
     int removed = inotify_init1(IN_CLOEXEC);
     bool watching = removed >= 0 && inotify_add_watch(removed, ".git", IN_DELETE_SELF | IN_MOVE_SELF) >= 0;
 #endif
-    bool ready = watching && !monitor_start(root, runtime);
-    while (ready && wait_ready(listener, socket_path, bound, root, 300000, removed) > 0) {
-        int fd = accept(listener, NULL, NULL);
+    const char *cleanup = NULL;
+    bool ready = watching && monitor_start(root, runtime, &cleanup);
+    while (ready && wait_ready(socket_path, bound, removed)) {
+        int fd = accept(LISTENER, NULL, NULL);
         if (fd < 0)
             break;
         char mode;
@@ -932,7 +933,7 @@ static void serve_status(int listener, const char *runtime, const char *socket_p
         bool timed = !setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         timeout.tv_sec = 5;
         if (timed && !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) &&
-            source_peer_ok(fd) && read(fd, &mode, 1) == 1) {
+            peer_ok(fd) && read(fd, &mode, 1) == 1) {
             ready = reconcile();
             if (ready && render(mode, &out) && !source_write_all(fd, &out.len, sizeof(out.len)))
                 source_write_all(fd, out.data, out.len);
@@ -942,19 +943,14 @@ static void serve_status(int listener, const char *runtime, const char *socket_p
     }
     if (bound_socket(socket_path, bound))
         unlink(socket_path);
-    close(listener);
-    close(removed);
-#ifdef __APPLE__
-    close(git);
-#endif
-    monitor_stop();
-    source_buf_free(&pending);
-    clear_snapshot();
+    if (cleanup)
+        rmdir(cleanup);
+    _exit(0);
 }
 
-static void close_inherited(void) {
+static SOURCE_COLD void close_inherited(void) {
 #ifdef __linux__
-    if (close_range(4, ~0U, 0))
+    if (close_range(LISTENER + 1, ~0U, 0))
         _exit(1);
 #else
     DIR *dir = opendir("/dev/fd");
@@ -966,7 +962,7 @@ static void close_inherited(void) {
         if (!entry)
             break;
         int fd = atoi(entry->d_name);
-        if (fd > 3 && fd != dirfd(dir))
+        if (fd > LISTENER && fd != dirfd(dir))
             close(fd);
     }
     if (errno || closedir(dir))
@@ -974,7 +970,7 @@ static void close_inherited(void) {
 #endif
 }
 
-static int launch(const struct sockaddr_un *addr, const char *runtime, source_service *serve) {
+static SOURCE_COLD int launch(const struct sockaddr_un *addr, const char *runtime) {
     int listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener < 0)
         return -1;
@@ -987,46 +983,51 @@ static int launch(const struct sockaddr_un *addr, const char *runtime, source_se
     }
     pid_t pid = fork();
     if (!pid) {
-        if (setsid() < 0 || dup2(listener, 3) < 0 || fcntl(3, F_SETFD, FD_CLOEXEC))
+        if (setsid() < 0 || dup2(listener, LISTENER) < 0 || fcntl(LISTENER, F_SETFD, FD_CLOEXEC))
             _exit(1);
         close_inherited();
         int null = open("/dev/null", O_RDWR);
         for (int i = 0; i < 3; i++)
             if (dup2(null, i) < 0)
                 _exit(1);
-        if (null > 3)
+        if (null > LISTENER)
             close(null);
         struct sigaction action = {.sa_handler = stop_service};
         sigemptyset(&action.sa_mask);
         if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL))
             _exit(1);
-        serve(3, runtime, addr->sun_path, &bound, source_service_wait);
-        _exit(0);
+        serve_status(runtime, addr->sun_path, &bound);
     }
     close(listener);
     return pid < 0 ? -1 : 0;
 }
 
-int source_service_connect(const char *dir, const char *name, source_service *serve) {
+static int connect_status(const char *dir, const char *name) {
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     if (source_path_join(addr.sun_path, sizeof(addr.sun_path), dir, name))
         return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
-    bool ok = serve == serve_status && !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-    if (!ok && (serve != serve_status || errno == ENOENT || errno == ECONNREFUSED)) {
-        int guard = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-        if (guard >= 0) {
-            if (!flock(guard, LOCK_EX)) {
-                ok = !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-                if (!ok && (errno == ENOENT || errno == ECONNREFUSED))
-                    ok = !launch(&addr, dir, serve) && !connect(fd, (struct sockaddr *)&addr, sizeof(addr));
-            }
-            close(guard);
+    int guard = -1;
+    bool ok = false;
+    for (int attempt = 0;; attempt++) {
+        if (!connect(fd, (struct sockaddr *)&addr, sizeof(addr))) {
+            ok = true;
+            break;
         }
+        if (attempt == 2 || (errno != ENOENT && errno != ECONNREFUSED))
+            break;
+        if (!attempt) {
+            guard = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (guard < 0 || flock(guard, LOCK_EX))
+                break;
+        } else if (launch(&addr, dir))
+            break;
     }
-    if (ok && source_peer_ok(fd))
+    if (guard >= 0)
+        close(guard);
+    if (ok && peer_ok(fd))
         return fd;
     close(fd);
     return -1;
@@ -1036,9 +1037,10 @@ static bool query(char mode, source_buf *out) {
     if (!getcwd(root, sizeof(root)) || access(".git", F_OK))
         return false;
     char dir[64], hex[65];
-    snprintf(dir, sizeof(dir), "/tmp/source-status-%u", (unsigned)geteuid());
+    uid_t owner = geteuid();
+    snprintf(dir, sizeof(dir), "/tmp/source-status-%u", (unsigned)owner);
     struct stat st;
-    if (!source_private_dir(dir, geteuid()))
+    if (!private_dir(dir, owner))
         return false;
     source_oid key;
     source_hash_ctx hash;
@@ -1057,7 +1059,7 @@ static bool query(char mode, source_buf *out) {
         return false;
     source_oid_to_hex(&key, hex);
     hex[32] = 0;
-    int fd = source_service_connect(dir, hex, serve_status);
+    int fd = connect_status(dir, hex);
     if (fd < 0)
         return false;
     size_t n;
@@ -1072,46 +1074,45 @@ static bool query(char mode, source_buf *out) {
     return ok;
 }
 
-static int show_status(source_buf *out, bool json) {
+static SOURCE_COLD int show_status(source_buf *out, bool json) {
+    source_buf escaped = {0};
+    int rc = 1;
     if (json)
         putchar('[');
     for (size_t i = 0; i < out->len;) {
-        char *r = out->data + i;
+        const char *r = out->data + i;
         size_t n = strlen(r);
         if (n < 4)
-            return 1;
+            goto done;
         if (!json)
             puts(r);
         else {
-            source_buf b = {0};
-            source_json_append_escaped(&b, r + 3);
-            printf("%s{\"status\":\"%.2s\",\"path\":%s", i ? "," : "", r, b.data);
+            const char *comma = i ? "," : "";
+            source_buf_reset(&escaped);
+            source_json_append_escaped(&escaped, r + 3);
             if (strchr("RC", r[0]) || strchr("RC", r[1])) {
                 i += n + 1;
-                if (i >= out->len) {
-                    source_buf_free(&b);
-                    return 1;
-                }
-                source_buf_reset(&b);
-                source_json_append_escaped(&b, out->data + i);
-                printf(",\"from\":%s", b.data);
+                if (i >= out->len)
+                    goto done;
+                source_json_append_kv(&escaped, ",\"from\":", out->data + i);
                 n = strlen(out->data + i);
             }
-            putchar('}');
-            source_buf_free(&b);
+            printf("%s{\"status\":\"%.2s\",\"path\":%s}", comma, r, escaped.data);
         }
         i += n + 1;
     }
     if (json)
         puts("]");
-    return ferror(stdout) ? 1 : 0;
+    rc = ferror(stdout) != 0;
+done:
+    source_buf_free(&escaped);
+    return rc;
 }
 
-static int run_diff(char **args, source_buf *out) {
+static SOURCE_COLD int run_diff(char **args, source_buf *out, bool names) {
     if (!out->len)
         return 0;
     size_t n = 0;
-    bool names = args[1] && !strcmp(args[1], "--name-only");
     for (size_t i = 0; i < out->len; i++) {
         unsigned char c = (unsigned char)out->data[i];
         if (!c)
@@ -1143,31 +1144,30 @@ static int run_diff(char **args, source_buf *out) {
     return -1;
 }
 
-static bool safe_config(void) {
+static SOURCE_COLD bool safe_config(void) {
     return !source_env_any("GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0"
                            "GIT_CONFIG_GLOBAL\0GIT_CONFIG_SYSTEM\0GIT_CONFIG_PARAMETERS\0") &&
            source_safe_config_keys(false);
 }
 
-static bool safe_pair(const char *key, const char *value) {
+static SOURCE_COLD bool safe_pair(const char *key, const char *value) {
     if (!key || !value)
         return false;
-    if (source_str_eq_ci(key, "gc.auto"))
-        return !strcmp(value, "0");
-    if (source_str_eq_ci(key, "maintenance.auto"))
-        return source_str_eq_ci(value, "false");
-    if (source_str_eq_ci(key, "core.hooksPath"))
-        return !strcmp(value, "/dev/null");
-    if (source_str_eq_ci(key, "core.lockfilePid"))
-        return source_word_index_ci(value, "0\0" "1\0true\0false\0") >= 0;
-    bool monitor = source_str_eq_ci(key, "core.fsmonitor");
-    if (!*value)
-        return monitor;
-    return (monitor || source_str_eq_ci(key, "core.quotepath")) &&
-           source_word_index_ci(value, "0\0false\0no\0off\0") >= 0;
+    switch (source_word_index_ci(key, "gc.auto\0maintenance.auto\0core.hooksPath\0core.lockfilePid\0"
+                                      "core.fsmonitor\0core.quotepath\0")) {
+    case 0: return !strcmp(value, "0");
+    case 1: return source_str_eq_ci(value, "false");
+    case 2: return !strcmp(value, "/dev/null");
+    case 3: return source_word_index_ci(value, "0\0" "1\0true\0false\0") >= 0;
+    case 4:
+        if (!*value) return true;
+        [[fallthrough]];
+    case 5: return source_word_index_ci(value, "0\0false\0no\0off\0") >= 0;
+    default: return false;
+    }
 }
 
-static int config_count(void) {
+static SOURCE_COLD int config_count(void) {
     const char *s = getenv("GIT_CONFIG_COUNT");
     if (!s)
         return 0;
@@ -1177,12 +1177,12 @@ static int config_count(void) {
     return n <= 64 ? (int)n : -1;
 }
 
-static void config_names(int i, char *key, char *value) {
+static SOURCE_COLD void config_names(int i, char *key, char *value) {
     snprintf(key, 32, "GIT_CONFIG_KEY_%d", i);
     snprintf(value, 32, "GIT_CONFIG_VALUE_%d", i);
 }
 
-bool source_safe_config_keys(bool) {
+SOURCE_COLD bool source_safe_config_keys(bool) {
     int n = config_count();
     for (int i = 0; i < n; i++) {
         char key[32], value[32];
@@ -1193,7 +1193,7 @@ bool source_safe_config_keys(bool) {
     return n >= 0;
 }
 
-static void number_parameters(char *p) {
+static SOURCE_COLD void number_parameters(char *p) {
     int n = config_count();
     if (n < 0)
         return;
@@ -1226,7 +1226,7 @@ static void number_parameters(char *p) {
         unsetenv("GIT_CONFIG_PARAMETERS");
 }
 
-int main(int argc, char **argv) {
+SOURCE_COLD int main(int argc, char **argv) {
     arena.default_block_size = 65536;
     if (pthread_mutex_init(&lock, NULL))
         return 128;
@@ -1244,7 +1244,7 @@ int main(int argc, char **argv) {
         return source_cmd_lane(argv[2], argv[6]);
     }
     int i = 1;
-    while (i < argc && !strncmp(argv[i], "-C", 2)) {
+    while (i < cmd) {
         const char *dir = argv[i] + 2;
         if (!*dir)
             dir = argv[++i];
@@ -1283,25 +1283,31 @@ int main(int argc, char **argv) {
             return diff_result;
     }
 
-    char mode = diff ? 'd' : 0;
-    if (diff && !args[1] && !isatty(STDOUT_FILENO) &&
-        !source_env_any("GIT_EXTERNAL_DIFF\0GIT_DIFF_OPTS\0GIT_PAGER_IN_USE\0"))
-        mode = 'u';
-    for (int j = 1; args[j]; j++) {
-        if (diff) {
-            int opt = source_word_index(args[j], "--stat\0--name-only\0");
-            fast = j == 1 && opt >= 0;
-            if (opt == 1)
-                mode = 'l';
-        } else {
+    char mode = 0;
+    const char *untracked_arg = NULL;
+    if (diff) {
+        if (getenv("GIT_GLOB_PATHSPECS"))
+            goto delegate;
+        mode = 'd';
+        if (args[1]) {
+            int opt = source_word_index(args[1], "--stat\0--name-only\0");
+            if (opt < 0 || args[2])
+                goto delegate;
+            if (opt) mode = 'l';
+        } else if (!isatty(STDOUT_FILENO) && !source_env_any("GIT_EXTERNAL_DIFF\0GIT_DIFF_OPTS\0GIT_PAGER_IN_USE\0"))
+            mode = 'u';
+    } else {
+        for (int j = 1; args[j]; j++) {
             int opt = source_word_index(args[j], "--json\0-uno\0-uall\0-u\0-unormal\0"
                                                 "--short\0-s\0--porcelain\0--porcelain=v1\0");
             if (opt < 0)
                 fast = false;
             else if (!opt)
                 json = true;
-            else if (opt <= 4)
+            else if (opt <= 4) {
                 mode = "naam"[opt - 1];
+                untracked_arg = args[j];
+            }
         }
     }
     source_buf out = {0};
@@ -1309,33 +1315,29 @@ int main(int argc, char **argv) {
         fputs("src status: --json does not support these options or pathspecs\n", stderr);
         return 129;
     }
-    if (diff && getenv("GIT_GLOB_PATHSPECS"))
-        fast = false;
     int result = -1;
     if (fast && !source_repo_env() && safe_config() && query(mode, &out)) {
         if (mode == 'u' && out.len && out.data[out.len - 1] == '\n')
             result = source_write_all(STDOUT_FILENO, out.data, out.len) ? 1 : 0;
         else
-            result = diff ? run_diff(args, &out) : show_status(&out, json);
+            result = diff ? run_diff(args, &out, mode == 'l') : show_status(&out, json);
     }
     source_buf_free(&out);
     if (result >= 0)
         return result;
     if (json) {
-        const char *v[] = {"status", "--porcelain=v1", "-z",
-                           mode == 'n'   ? "-uno"
-                           : mode == 'a' ? "-uall"
-                           : mode == 'm' ? "-unormal"
-                                         : NULL,
-                           NULL};
+        const char *v[] = {"status", "--porcelain=v1", "-z", untracked_arg, NULL};
         int rc = source_run_git_capture(NULL, v, false, &out);
         if (!rc)
             rc = show_status(&out, true);
         source_buf_free(&out);
         return rc;
     }
-    if (!diff && !args[1])
-        execlp("git", "git", "status", "--short", (char *)NULL);
+    if (!diff && !args[1]) {
+        char *short_status[] = {"git", "status", "--short", NULL};
+        execvp("git", short_status);
+        return 127;
+    }
 delegate:
     args[-1] = "git";
     execvp("git", args - 1);

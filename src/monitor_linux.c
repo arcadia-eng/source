@@ -2,6 +2,7 @@
 #include "sync.h"
 #include "util.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
@@ -15,7 +16,7 @@ static int watch_dir(const char *path, unsigned depth) {
     if (depth >= 128)
         return -1;
     int wd =
-        inotify_add_watch(stream - 1, path,
+        inotify_add_watch(stream, path,
                           IN_ONLYDIR | IN_DONT_FOLLOW | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO |
                               IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF);
     if (wd < 0)
@@ -26,7 +27,7 @@ static int watch_dir(const char *path, unsigned depth) {
     memset(dirs + old, 0, (capacity - old) * sizeof(*dirs));
     if (dirs[wd] || !(dirs[wd] = strdup(path)))
         return -1;
-    DIR *d = opendir(path);
+    DIR *d = source_opendir_at(AT_FDCWD, path);
     if (!d)
         return -1;
     int rc = -1;
@@ -50,26 +51,15 @@ static int watch_dir(const char *path, unsigned depth) {
     return rc;
 }
 
-int monitor_start(const char *root, const char *runtime) {
-    (void)root;
-    (void)runtime;
-    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    if (fd < 0)
-        return -1;
-    stream = fd + 1;
-    if (watch_dir(".", 0)) {
-        monitor_stop();
-        return -1;
-    }
-    return 0;
+SOURCE_COLD bool monitor_start(const char *, const char *, const char **) {
+    stream = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    return stream >= 0 && !watch_dir(".", 0);
 }
 
 int monitor_flush(void) {
-    if (stream <= 0)
-        return -1;
     _Alignas(struct inotify_event) char buf[65536];
     for (;;) {
-        ssize_t n = read(stream - 1, buf, sizeof(buf));
+        ssize_t n = read(stream, buf, sizeof(buf));
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
@@ -96,15 +86,4 @@ int monitor_flush(void) {
             status_event(path + 2, (e->mask & IN_ISDIR) != 0);
         }
     }
-}
-
-void monitor_stop(void) {
-    if (stream > 0)
-        close(stream - 1);
-    stream = 0;
-    for (size_t i = 0; i < capacity; i++)
-        free(dirs[i]);
-    free(dirs);
-    dirs = NULL;
-    capacity = 0;
 }
