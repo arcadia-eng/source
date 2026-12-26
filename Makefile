@@ -18,7 +18,7 @@ ifeq ($(UNAME_S),Linux)
   LDLIBS := -lpthread
   STRIP_FLAGS := --strip-all -R .comment $(filter --strip-section-headers,$(shell $(STRIP) --help))
   REL_GC_CFLAGS := -flto -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
-  REL_GC_LDFLAGS := -flto -Wl,--gc-sections -Wl,-z,max-page-size=4096
+  REL_GC_LDFLAGS := -flto -Wl,--gc-sections -Wl,-z,max-page-size=4096 -Wl,-z,noseparate-code
   ifeq ($(findstring clang,$(shell $(CC) --version)),)
     SYNC_LDFLAGS := -flto-partition=one
   endif
