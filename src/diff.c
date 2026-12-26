@@ -500,37 +500,6 @@ typedef struct {
     bool work;
 } Side;
 
-size_t source_quote_path(char *out, const char *name, char side, bool quote_path) {
-    char *p = out + 1;
-    if (side) {
-        *p++ = side;
-        *p++ = '/';
-    }
-    bool quote = false;
-    for (const unsigned char *s = (const unsigned char *)name; *s; s++) {
-        unsigned c = *s;
-        if (c == '"' || c == '\\' || (c >= 7 && c <= 13)) {
-            quote = true;
-            *p++ = '\\';
-            *p++ = c < 32 ? "abtnvfr"[c - 7] : (char)c;
-        } else if (c < 32 || c == 127 || (quote_path && c >= 128)) {
-            quote = true;
-            *p++ = '\\';
-            *p++ = (char)('0' + (c >> 6));
-            *p++ = (char)('0' + ((c >> 3) & 7));
-            *p++ = (char)('0' + (c & 7));
-        } else
-            *p++ = (char)c;
-    }
-    if (quote) *out = *p++ = '"';
-    else {
-        p--;
-        memmove(out, out + 1, (size_t)(p - out));
-    }
-    *p = 0;
-    return (size_t)(p - out);
-}
-
 static const char *quoted_name(Diff *d, const char *name, char side) {
     char *result = source_arena_alloc(&d->paths, 4 * strlen(name) + 5, 1);
     if (result) source_quote_path(result, name, side, !d->raw_utf8);

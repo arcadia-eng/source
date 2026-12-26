@@ -38,12 +38,8 @@ bool source_net_tag_ref(const char *name);
 bool source_net_ref(const char *name);
 void source_push_included(source_push_remote *t, const char **refspec);
 int source_push_defaults(source_push_remote *t, bool tracking_lease, bool upstream_opt, const char **implicit);
-bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
-                             bool (*visit)(void *, const char *, const source_oid *), void *ctx);
 bool source_list_refs(const source_repo *r, source_hash_alg format, bool reverse,
                       bool (*visit)(void *, const char *, const source_oid *), void *ctx);
-bool source_visit_refs(const source_repo *r, source_hash_alg format, const char *prefix,
-                       bool (*visit)(void *, const char *, const source_oid *), void *ctx);
 
 enum { ERROR, UNCHANGED, FETCHED, DELEGATE };
 typedef struct {

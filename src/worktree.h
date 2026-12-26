@@ -11,6 +11,7 @@ typedef struct {
 } source_repo;
 
 int source_read_dotgit_gitdir(const char *dir, char *out, size_t out_sz);
+bool source_hook_exists_exec(const char *hooks_path, const char *common_dir, const char *top_level, const char *hook_name, char *path_out);
 int source_repo_discover(const char *start_dir, source_repo *repo);
 int source_cmd_prune(char **argv, bool dry, bool verbose, const char *expire);
 int source_cmd_add(const source_add_opts *opts);

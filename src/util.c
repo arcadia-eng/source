@@ -769,6 +769,44 @@ parent:
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }
 
+_Noreturn SOURCE_COLD void source_exec_git(char **argv) {
+    argv[0] = "git";
+    execvp("git", argv);
+    _exit(127);
+}
+
+SOURCE_COLD int source_helper_main(int argc, char **argv, int (*dispatch)(int, char **)) {
+    for (int fd = 0; fd < 3; fd++) {
+        if (fcntl(fd, F_GETFD) < 0 && open("/dev/null", O_RDWR) != fd) {
+            return 128;
+        }
+    }
+    int cmd = 1;
+    while (cmd < argc && !strncmp(argv[cmd], "-C", 2)) {
+        cmd += argv[cmd][2] ? 1 : 2;
+    }
+    if (cmd >= argc) {
+        return 129;
+    }
+    for (int argi = 1; argi < cmd; argi++) {
+        const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : argv[++argi];
+        if (dir == NULL) {
+            return source_error(false, "No directory given for -C.", 129);
+        }
+        if (dir[0] != '\0' && chdir(dir) != 0) {
+            return source_error(false, strerror(errno), 128);
+        }
+    }
+    argv[cmd - 1] = argv[0];
+    argv += cmd - 1;
+    argc -= cmd - 1;
+    int rc = dispatch(argc, argv);
+    if (rc >= 0) {
+        return rc;
+    }
+    source_exec_git(argv);
+}
+
 _Noreturn SOURCE_COLD void source_exec_git_worktree(int argc, char **argv) {
     exec_git_argv("worktree", (const char *const *)(argv + (argc > 0)));
     fprintf(stderr, "execvp git: %s\n", strerror(errno));
@@ -1520,7 +1558,9 @@ SOURCE_COLD int source_parse_pattern_rules(
     size_t i = (sparse && len >= 3 && memcmp(raw, "\xef\xbb\xbf", 3) == 0) ? 3 : 0;
     const uint8_t *lp = NULL;
     size_t l = 0;
+    unsigned line = 0;
     while (source_next_line(raw, len, &i, &lp, &l)) {
+        line++;
         const uint8_t *p = lp;
         size_t n = l;
         while (n > 0 && (p[n - 1] == ' ' || (!sparse && p[n - 1] == '\t'))) {
@@ -1589,6 +1629,7 @@ SOURCE_COLD int source_parse_pattern_rules(
             source_ascii_tolower_buf(pat, n);
         }
         source_pattern_rule *r = &rules[count++];
+        r->line = line;
         r->pat = pat;
         r->pat_len = n;
         r->negated = (rf & 1u) != 0u;
@@ -1605,4 +1646,46 @@ bool source_check_ignore(const source_buf *paths, source_buf *ignored) {
     static const char *const args[] = {"check-ignore", "--no-index", "--stdin", "-z", NULL};
     int rc = source_run_git(NULL, args, ignored, NULL, paths->data, paths->len);
     return (rc == 0 || rc == 1) && (!ignored->len || !ignored->data[ignored->len - 1]);
+}
+
+size_t source_quote_path(char *out, const char *name, char side, bool quote_path) {
+    char *p = out + 1;
+    if (side) {
+        *p++ = side;
+        *p++ = '/';
+    }
+    bool quote = false;
+    for (const unsigned char *s = (const unsigned char *)name; *s; s++) {
+        unsigned c = *s;
+        if (c == '"' || c == '\\' || (c >= 7 && c <= 13)) {
+            quote = true;
+            *p++ = '\\';
+            *p++ = c < 32 ? "abtnvfr"[c - 7] : (char)c;
+        } else if (c < 32 || c == 127 || (quote_path && c >= 128)) {
+            quote = true;
+            *p++ = '\\';
+            *p++ = (char)('0' + (c >> 6));
+            *p++ = (char)('0' + ((c >> 3) & 7));
+            *p++ = (char)('0' + (c & 7));
+        } else
+            *p++ = (char)c;
+    }
+    if (quote) *out = *p++ = '"';
+    else {
+        p--;
+        memmove(out, out + 1, (size_t)(p - out));
+    }
+    *p = 0;
+    return (size_t)(p - out);
+}
+
+bool source_append_path(source_buf *out, const char *name, char end, bool quote_path) {
+    if (!end)
+        return !source_buf_append(out, name, strlen(name) + 1);
+    size_t n = strlen(name);
+    if (source_buf_reserve(out, 4 * n + 3))
+        return false;
+    out->len += source_quote_path(out->data + out->len, name, 0, quote_path);
+    out->data[out->len++] = end;
+    return true;
 }

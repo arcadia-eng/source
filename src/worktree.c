@@ -205,7 +205,7 @@ SOURCE_WT_COLD int source_repo_discover(const char *start_dir, source_repo *repo
     return SOURCE_ERR_NOTFOUND;
 }
 
-static SOURCE_WT_NOINLINE bool hook_exists_exec(const char *hooks_path, const char *common_dir, const char *top_level, const char *hook_name, char *path_out) {
+SOURCE_WT_NOINLINE bool source_hook_exists_exec(const char *hooks_path, const char *common_dir, const char *top_level, const char *hook_name, char *path_out) {
     bool ok;
     if (hooks_path[0] != '\0') {
         ok = (hooks_path[0] == '/' || (top_level != NULL && top_level[0] != '\0')) &&
@@ -1285,7 +1285,7 @@ static SOURCE_WT_NOINLINE const char *config_delegate_reason(
         r = "include_if_onbranch";
     } else {
         for (const char *p = delegated_hooks; *p; p += strlen(p) + 1) {
-            if (hook_exists_exec(cfg->hooks_path, common_dir, repo_cwd, p, scratch)) {
+            if (source_hook_exists_exec(cfg->hooks_path, common_dir, repo_cwd, p, scratch)) {
                 r = "hook_delegated";
                 break;
             }
@@ -2140,7 +2140,7 @@ static SOURCE_WT_COLD int add_worktree(add_ctx *a, const source_add_opts *opts, 
     }
 
     int hook_rc = 0;
-    if (hook_exists_exec(src_hooks, a->common_dir, repo_cwd, "post-checkout", a->scratch)) {
+    if (source_hook_exists_exec(src_hooks, a->common_dir, repo_cwd, "post-checkout", a->scratch)) {
         hook_rc = run_post_checkout_hook(a->scratch, a->dest_abs, a->cfg.hash_alg, a->target_hex, opts->json_output, a->scratch2);
     }
 

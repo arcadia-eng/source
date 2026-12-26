@@ -922,17 +922,6 @@ static bool record_v2(source_buf *out, const Path *p, const char *name, char end
     return source_append_path(out, name, end, cfg.quote_path);
 }
 
-bool source_append_path(source_buf *out, const char *name, char end, bool quote_path) {
-    if (!end)
-        return !append_name(out, name);
-    size_t n = strlen(name);
-    if (source_buf_reserve(out, 4 * n + 3))
-        return false;
-    out->len += source_quote_path(out->data + out->len, name, 0, quote_path);
-    out->data[out->len++] = end;
-    return true;
-}
-
 static bool render(char mode, source_buf *out) {
     if (mode == 'u') {
         if (!modified || (native_diff && patch(out)))

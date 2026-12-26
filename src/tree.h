@@ -1,7 +1,7 @@
 #ifndef SOURCE_TREE_H
 #define SOURCE_TREE_H
 
-#include "source.h"
+#include "util.h"
 #include "index.h"
 #include "odb.h"
 
@@ -69,6 +69,8 @@ int source_plan_build(
 
 void source_plan_free(source_plan *plan);
 int source_plan_sort_cmp_paths(const char *a, size_t alen, const char *b, size_t blen);
+const source_pattern_rule *source_pattern_last_rule(const char *path, bool is_dir, const source_pattern_rule *rules, size_t nrules);
+int source_pattern_last_match(const char *path, bool is_dir, const source_pattern_rule *rules, size_t nrules);
 bool source_sparse_match_rules(const char *rules_text, size_t rules_len, bool cone, bool ignore_case, const char *path);
 unsigned source_attr_blob_rules(const uint8_t *data, size_t len, bool crlf_checkout);
 
@@ -94,7 +96,28 @@ typedef struct {
     uint8_t bytes[SOURCE_OID_MAX_RAWSZ];
 } source_tree_key;
 
+typedef struct {
+    uint32_t mode;
+    const char *name;
+    size_t name_len;
+    source_oid oid;
+} source_tree_item;
+
+typedef struct {
+    uint8_t *buf;
+    source_tree_item *items;
+    size_t count;
+} source_tree;
+
+int source_tree_item_cmp(const void *va, const void *vb);
+int source_tree_read(source_odb *odb, const source_oid *oid, source_tree *tree);
+void source_tree_free(source_tree *tree);
+bool source_paths_disjoint(const source_index *idx, const char **paths, size_t n, const source_diff *diff);
 size_t source_index_lower_bound(const source_index *idx, const char *prefix, size_t plen);
+bool source_tree_valid(uint8_t *data, size_t len, source_hash_alg alg);
+typedef bool (*source_tree_visitor)(void *ctx, const char *path, uint32_t mode, const source_oid *oid);
+bool source_tree_visit(source_odb *odb, const source_oid *tree, const char *prefix, bool recursive,
+                       source_tree_visitor visit, void *ctx);
 bool source_tree_lookup(source_odb *odb, source_oid id, const char *path, source_tree_key *key);
 int source_tree_diff(source_odb *odb, const source_oid *from, const source_oid *to, const source_index *idx, source_diff *diff);
 void source_diff_free(source_diff *diff);

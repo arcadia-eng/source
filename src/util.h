@@ -31,6 +31,8 @@ void source_put_be16(uint8_t *p, uint16_t v);
 void source_put_be32(uint8_t *p, uint32_t v);
 void source_put_be64(uint8_t *p, uint64_t v);
 
+bool source_append_path(source_buf *out, const char *name, char end, bool quote_path);
+size_t source_quote_path(char *out, const char *name, char side, bool quote_path);
 bool source_author_header(source_buf *out, const char *author);
 void source_oid_to_hex(const source_oid *oid, char *out);
 int source_oid_from_hex(const char *hex, size_t hex_len, source_hash_alg alg, source_oid *out);
@@ -74,6 +76,8 @@ int source_write_all(int fd, const void *data, size_t len);
 
 int source_error(bool json_output, const char *err_msg, int code);
 int source_run_git(const char *cwd, const char *const *argv, source_buf *stdout_buf, source_buf *stderr_buf, const void *stdin_data, size_t stdin_len);
+int source_helper_main(int argc, char **argv, int (*dispatch)(int, char **));
+_Noreturn void source_exec_git(char **argv);
 _Noreturn void source_exec_git_worktree(int argc, char **argv);
 void source_json_append_escaped(source_buf *out, const char *s);
 void source_json_append_kv(source_buf *out, const char *prefix, const char *val);
@@ -126,6 +130,7 @@ typedef struct {
     bool leading_slash;
     bool anchored;
     bool dir_only;
+    unsigned line;
 } source_pattern_rule;
 
 #define SOURCE_RULE_SPARSE_MODE 1u

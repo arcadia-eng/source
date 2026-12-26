@@ -3,6 +3,12 @@ set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
+if [[ $OSTYPE == darwin* ]]; then
+    atos=$(command -v atos)
+    export ASAN_SYMBOLIZER_PATH="${ASAN_SYMBOLIZER_PATH:-$atos}"
+    export UBSAN_SYMBOLIZER_PATH="${UBSAN_SYMBOLIZER_PATH:-$atos}"
+fi
+
 base_repo() {
     git init -q -b main "$1"
     printf 'base\n' > "$1/base.txt"
@@ -549,3 +555,10 @@ python3 -B "$(dirname "$0")/test_diff_tree.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_ls_files.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_status_v2.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_lane_privacy.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_update_ref.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_stage.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_commit.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_reset_restore.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_plumbing.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_rm_mv_clean.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_batch.py" "$SRC_BIN"

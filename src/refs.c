@@ -15,7 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 
-static SOURCE_COLD bool is_per_wt_ref(const char *ref) {
+SOURCE_COLD bool source_refs_per_worktree(const char *ref) {
     if (strncmp(ref, "refs/", 5)) return *ref && !ref[strspn(ref, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_")];
     ref += 5;
     return !strncmp(ref, "bisect/", 7) || !strncmp(ref, "worktree/", 9) || !strncmp(ref, "rewritten/", 10);
@@ -36,7 +36,7 @@ static SOURCE_COLD int resolve_ref_depth(
     const char *ref = refname;
     int rc = SOURCE_ERR_FORMAT;
     for (int depth = 0; depth <= 16; depth++) {
-        bool per_wt = is_per_wt_ref(ref);
+        bool per_wt = source_refs_per_worktree(ref);
         char *raw = source_read_ref_alloc(per_wt ? git_dir : common_dir, ref);
         if (raw != NULL) {
             const char *target = source_strip_key_prefix(raw, "ref:");
@@ -254,6 +254,7 @@ SOURCE_COLD int source_refs_resolve_commitish(
         }
     }
 
+    if (!worktree_dir) return SOURCE_ERR_NOTFOUND;
     source_buf qbuf = {0}, out = {0};
     int prc = SOURCE_ERR_NOTFOUND;
     if (*spec == ':' || !source_buf_appendf(&qbuf, "%s^{commit}", spec)) {
@@ -467,6 +468,7 @@ SOURCE_COLD int source_refs_check_worktrees(
 static SOURCE_COLD void free_lock(source_ref_lock *ref) {
     source_buf_free(&ref->lock);
     free(ref->path);
+    ref->path = NULL;
 }
 
 SOURCE_COLD int source_refs_finish(source_ref_lock *ref, bool publish) {
@@ -500,4 +502,84 @@ SOURCE_COLD int source_refs_write_branch(const char *common_dir, const char *ful
         return SOURCE_ERR_EXISTS;
     }
     return source_refs_finish(&ref, true);
+}
+
+typedef struct {
+    const char *dir;
+    bool (*visit)(void *, const char *, const source_oid *);
+    void *ctx;
+    bool local;
+    size_t limit;
+    char *path;
+    char *ref;
+} ref_walk;
+
+static bool loose_refs(ref_walk *walk, size_t len, int parent, const char *child) {
+    char *ref = walk->ref;
+    if (parent == AT_FDCWD || !walk->local) {
+        if (source_path_join(walk->path, SOURCE_PATH_MAX, walk->dir, ref)) return false;
+        child = walk->path;
+    }
+    DIR *dir = walk->local ? source_opendir_at(parent, child) : opendir(child);
+    if (!dir) return errno == ENOENT && (!walk->local || parent == AT_FDCWD);
+    if (parent == AT_FDCWD && walk->local) ref[len++] = '/';
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            ok = !errno;
+            break;
+        }
+        const char *name = entry->d_name;
+        if (*name == '.') continue;
+        size_t n = strlen(name);
+        if (n >= 5 && !strcmp(name + n - 5, ".lock")) continue;
+        struct stat st;
+        if (len + n + 1 > (walk->limit) ||
+            fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW)) {
+            ok = false;
+            break;
+        }
+        strcpy(ref + len, name);
+        if (S_ISDIR(st.st_mode)) {
+            strcpy(ref + len + n, "/");
+            ok = loose_refs(walk, len + n + 1, dirfd(dir), name);
+        } else {
+            ok = S_ISREG(st.st_mode) && walk->visit(walk->ctx, ref, NULL);
+        }
+    }
+    return (!closedir(dir) || walk->local) && ok;
+}
+
+bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
+                             bool (*visit)(void *, const char *, const source_oid *), void *ctx) {
+    char path[SOURCE_PATH_MAX], ref[1024];
+    size_t len = strlen(prefix);
+    if (len >= sizeof ref || local_limit >= sizeof ref) return false;
+    ref_walk walk = {.dir = dir, .visit = visit, .ctx = ctx, .local = local_limit != 0,
+                     .limit = local_limit ? local_limit : sizeof ref - 1, .path = path, .ref = ref};
+    memcpy(ref, prefix, len + 1);
+    return loose_refs(&walk, len, AT_FDCWD, NULL);
+}
+
+bool source_visit_refs(const source_repo *r, source_hash_alg format, const char *prefix,
+                       bool (*visit)(void *, const char *, const source_oid *), void *ctx) {
+    if (!source_visit_loose_refs(r->common_dir, prefix, 0, visit, ctx)) return false;
+    uint8_t *raw;
+    size_t size, hex = source_oid_hexsz(format);
+    int rc = source_read_joined_file(r->common_dir, "packed-refs", &raw, &size);
+    if (rc) return rc == SOURCE_ERR_NOTFOUND;
+    bool ok = !memchr(raw, 0, size);
+    char *rest = (char *)raw;
+    while (ok && *rest) {
+        char *line = strsep(&rest, "\n");
+        if (!rest) { ok = false; break; }
+        if (*line == '#' || *line == '^') continue;
+        source_oid oid;
+        ok = strlen(line) > hex && line[hex] == ' ' && !source_oid_from_hex(line, hex, format, &oid);
+        if (ok && !strncmp(line + hex + 1, prefix, strlen(prefix))) ok = visit(ctx, line + hex + 1, &oid);
+    }
+    free(raw);
+    return ok;
 }

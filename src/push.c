@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "push.h"
+#include "deflate.h"
 #include "hash.h"
 #include "refs.h"
 #include "util.h"
@@ -23,10 +24,6 @@ bool source_net_tag_ref(const char *name);
 bool source_net_ref(const char *name);
 void source_push_included(source_push_remote *t, const char **refspec);
 int source_push_defaults(source_push_remote *t, bool tracking_lease, bool upstream_opt, const char **implicit);
-bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
-                             bool (*visit)(void *, const char *, const source_oid *), void *ctx);
-bool source_visit_refs(const source_repo *r, source_hash_alg format, const char *prefix,
-                       bool (*visit)(void *, const char *, const source_oid *), void *ctx);
 
 #define HEADS "refs/heads/"
 #define HEADS_LEN (sizeof HEADS - 1)
@@ -246,149 +243,6 @@ static bool send_buffer(push *p) {
     return true;
 }
 
-static unsigned reverse_code(unsigned code, unsigned width) {
-    code = ((code & 0x5555) << 1) | ((code >> 1) & 0x5555);
-    code = ((code & 0x3333) << 2) | ((code >> 2) & 0x3333);
-    code = ((code & 0x0f0f) << 4) | ((code >> 4) & 0x0f0f);
-    return (unsigned)__builtin_bswap16((uint16_t)code) >> (16 - width);
-}
-
-typedef struct {
-    uint64_t bits;
-    unsigned used;
-} bit_writer;
-
-static inline __attribute__((always_inline)) void emit(bit_writer *w, unsigned value, unsigned width) {
-    w->bits |= (uint64_t)value << w->used;
-    w->used += width;
-}
-
-static uint8_t *put_bits(bit_writer *w, uint8_t *out, unsigned code, unsigned width) {
-    emit(w, reverse_code(code, width), width);
-    while (w->used >= 8) {
-        *out++ = (uint8_t)w->bits;
-        w->bits >>= 8;
-        w->used -= 8;
-    }
-    return out;
-}
-
-static size_t literal_block(uint8_t *dst, const uint8_t *data, size_t n, size_t best) {
-    unsigned weight[514] = {0}, parent[514] = {0};
-    for (size_t i = 0; i < n; i++) weight[data[i]]++;
-    weight[256] = 1;
-    weight[513] = UINT32_MAX;
-    unsigned nodes = 257;
-    for (;;) {
-        unsigned a = 513, b = 513;
-        for (unsigned i = 0; i < nodes; i++) {
-            if (!weight[i] || weight[i] >= weight[b]) continue;
-            if (weight[i] < weight[a]) {
-                b = a;
-                a = i;
-            } else b = i;
-        }
-        if (b == 513) break;
-        parent[a] = parent[b] = nodes;
-        weight[nodes++] = weight[a] + weight[b];
-        weight[a] = weight[b] = 0;
-    }
-    unsigned width[514] = {0}, codes[14] = {0};
-    while (nodes--) {
-        if (!parent[nodes]) continue;
-        unsigned bits = width[nodes] = width[parent[nodes]] + 1;
-        if (bits > 13) return best;
-        if (nodes < 257) codes[bits]++;
-    }
-    unsigned next = 0;
-    for (unsigned i = 1; i <= 13; i++) {
-        unsigned count = codes[i];
-        codes[i] = next;
-        next = (next + count) << 1;
-    }
-    uint8_t tmp[2048], *out = tmp;
-    bit_writer w = {.bits = 5 | (14 << 13), .used = 17};
-    for (unsigned i = 0; i < 18; i++) out = put_bits(&w, out, i && i != 16 ? 1 : 0, 3);
-    for (unsigned i = 0; i < 257;) {
-        unsigned bits = width[i];
-        if (bits) parent[i] = codes[bits]++;
-        unsigned run = 1;
-        if (!bits) while (run < 138 && !width[i + run]) run++;
-        if (run >= 3) {
-            bool large = run >= 11;
-            out = put_bits(&w, out, large ? 15 : 14, 4);
-            emit(&w, run - (large ? 11u : 3u), large ? 7 : 3);
-            i += run;
-        } else {
-            out = put_bits(&w, out, bits, 4);
-            i++;
-        }
-    }
-    out = put_bits(&w, out, 0, 4);
-    for (size_t i = 0; i <= n; i++) {
-        unsigned symbol = i < n ? data[i] : 256;
-        out = put_bits(&w, out, parent[symbol], width[symbol]);
-    }
-    if (w.used) *out++ = (uint8_t)w.bits;
-    size_t size = (size_t)(out - tmp);
-    if (size >= (best ? best : n + 5)) return best;
-    memcpy(dst, tmp, size);
-    return size;
-}
-
-static size_t fixed_block(uint8_t *dst, const uint8_t *data, size_t n, bool last) {
-    uint16_t positions[4096] = {0};
-    size_t written = 0;
-    bit_writer w = {.bits = 2u | last, .used = 3};
-    for (size_t i = 0; i < n;) {
-        if (written > n || (i >= 1024 && written >= i)) return 0;
-        size_t prev = i;
-        if (n - i >= 4) {
-            uint32_t word;
-            memcpy(&word, data + i, 4);
-            unsigned slot = (word * 2654435761u) >> 20;
-            prev = positions[slot];
-            positions[slot] = (uint16_t)i;
-            if (i - prev > 32768 || memcmp(data + prev, data + i, 4)) prev = i;
-        }
-        if (prev == i) {
-            unsigned byte = data[i++];
-            unsigned width = byte < 144 ? 8 : 9;
-            emit(&w, reverse_code(byte + (byte < 144 ? 48 : 256), width), width);
-        } else {
-            size_t end = n - i < 258 ? n - i : 258;
-            unsigned len = 4;
-            while (len < end && data[i + len] == data[prev + len]) len++;
-            unsigned offset = len - 3;
-            unsigned extra = offset < 8 || len == 258 ? 0 : 29u - (unsigned)__builtin_clz(offset);
-            unsigned symbol = len == 258 ? 285 : 257 + (offset >> extra) + 4 * extra;
-            unsigned width = symbol < 280 ? 7 : 8;
-            unsigned code = symbol < 280 ? symbol - 256 : symbol - 88;
-            emit(&w, reverse_code(code, width), width);
-            emit(&w, offset & ((1u << extra) - 1), extra);
-            unsigned distance = (unsigned)(i - prev - 1);
-            extra = distance < 4 ? 0 : 30u - (unsigned)__builtin_clz(distance);
-            emit(&w, reverse_code((distance >> extra) + 2 * extra, 5), 5);
-            emit(&w, distance & ((1u << extra) - 1), extra);
-            i += len;
-        }
-        while (w.used >= 8) {
-            dst[written++] = (uint8_t)w.bits;
-            w.bits >>= 8;
-            w.used -= 8;
-        }
-    }
-    if (written + (last ? 2u : 7u) >= n + 5) return 0;
-    emit(&w, 0, 7);
-    if (!last) emit(&w, 0, 3);
-    for (unsigned i = 0; i < w.used; i += 8) dst[written++] = (uint8_t)(w.bits >> i);
-    if (!last) {
-        memcpy(dst + written, "\0\0\xff\xff", 4);
-        written += 4;
-    }
-    return written;
-}
-
 static bool entry(push *p, pack_writer *out, source_obj_type type, const uint8_t *data, size_t len,
                   const delta_base *from, size_t pos) {
     source_buf *b = &p->request;
@@ -418,46 +272,20 @@ static bool entry(push *p, pack_writer *out, source_obj_type type, const uint8_t
     header[n++] = 0x78;
     header[n++] = 1;
     if (source_buf_append(b, header, n)) return false;
-    uint32_t a = 1;
-    uint64_t sum = 0;
+    uint32_t adler = 1;
     do {
-        size_t k = len > 65535 ? 65535 : len;
-        if (source_buf_reserve(b, k + 5)) return false;
-        uint8_t *dst = (uint8_t *)b->data + b->len;
-        size_t size = fixed_block(dst, data, k, k == len);
-        if (len >= 128 && len <= 1024 && type >= SOURCE_OBJ_OFS_DELTA)
-            size = literal_block(dst, data, k, size);
-        if (size) b->len += size;
-        else {
-            dst[0] = k == len;
-            dst[1] = (uint8_t)k;
-            dst[2] = (uint8_t)(k >> 8);
-            dst[3] = (uint8_t)~k;
-            dst[4] = (uint8_t)(~k >> 8);
-            if (k) memcpy(dst + 5, data, k);
-            b->len += k + 5;
-        }
+        if (!source_deflate_block(b, data, len, type >= SOURCE_OBJ_OFS_DELTA, &adler)) return false;
         if (out && !p->http && b->len >= 65536) {
             source_hash_update(&out->hash, b->data + out->pos, b->len - out->pos);
             out->sent += b->len - out->pos;
             if (!send_buffer(p)) return false;
             out->pos = 0;
         }
-        size_t i = 0;
-        for (; i + 4 <= k; i += 4) {
-            sum += 4 * a + 4u * data[0] + 3u * data[1] + 2u * data[2] + data[3];
-            a += (uint32_t)data[0] + data[1] + data[2] + data[3];
-            data += 4;
-        }
-        for (; i < k; i++) {
-            a += *data++;
-            sum += a;
-        }
-        a %= 65521;
-        sum %= 65521;
+        size_t k = len > 65535 ? 65535 : len;
+        data += k;
         len -= k;
     } while (len);
-    source_put_be32(header, (uint32_t)sum << 16 | a);
+    source_put_be32(header, adler);
     return !source_buf_append(b, header, 4);
 }
 
@@ -735,86 +563,6 @@ static bool add_ref(void *ctx, const char *name, const source_oid *oid) {
     strcpy(u->dst, name);
     strcpy(u->src, name);
     return !source_oid_is_zero(oid) && tracking(p, u);
-}
-
-typedef struct {
-    const char *dir;
-    bool (*visit)(void *, const char *, const source_oid *);
-    void *ctx;
-    bool local;
-    size_t limit;
-    char *path;
-    char *ref;
-} ref_walk;
-
-static bool loose_refs(ref_walk *walk, size_t len, int parent, const char *child) {
-    char *ref = walk->ref;
-    if (parent == AT_FDCWD || !walk->local) {
-        if (source_path_join(walk->path, SOURCE_PATH_MAX, walk->dir, ref)) return false;
-        child = walk->path;
-    }
-    DIR *dir = walk->local ? source_opendir_at(parent, child) : opendir(child);
-    if (!dir) return errno == ENOENT && (!walk->local || parent == AT_FDCWD);
-    if (parent == AT_FDCWD && walk->local) ref[len++] = '/';
-    bool ok = true;
-    while (ok) {
-        errno = 0;
-        struct dirent *entry = readdir(dir);
-        if (!entry) {
-            ok = !errno;
-            break;
-        }
-        const char *name = entry->d_name;
-        if (*name == '.') continue;
-        size_t n = strlen(name);
-        if (n >= 5 && !strcmp(name + n - 5, ".lock")) continue;
-        struct stat st;
-        if (len + n + 1 > (walk->limit) ||
-            fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW)) {
-            ok = false;
-            break;
-        }
-        strcpy(ref + len, name);
-        if (S_ISDIR(st.st_mode)) {
-            strcpy(ref + len + n, "/");
-            ok = loose_refs(walk, len + n + 1, dirfd(dir), name);
-        } else {
-            ok = S_ISREG(st.st_mode) && walk->visit(walk->ctx, ref, NULL);
-        }
-    }
-    return (!closedir(dir) || walk->local) && ok;
-}
-
-bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
-                             bool (*visit)(void *, const char *, const source_oid *), void *ctx) {
-    char path[SOURCE_PATH_MAX], ref[1024];
-    size_t len = strlen(prefix);
-    if (len >= sizeof ref || local_limit >= sizeof ref) return false;
-    ref_walk walk = {.dir = dir, .visit = visit, .ctx = ctx, .local = local_limit != 0,
-                     .limit = local_limit ? local_limit : sizeof ref - 1, .path = path, .ref = ref};
-    memcpy(ref, prefix, len + 1);
-    return loose_refs(&walk, len, AT_FDCWD, NULL);
-}
-
-bool source_visit_refs(const source_repo *r, source_hash_alg format, const char *prefix,
-                       bool (*visit)(void *, const char *, const source_oid *), void *ctx) {
-    if (!source_visit_loose_refs(r->common_dir, prefix, 0, visit, ctx)) return false;
-    uint8_t *raw;
-    size_t size, hex = source_oid_hexsz(format);
-    int rc = source_read_joined_file(r->common_dir, "packed-refs", &raw, &size);
-    if (rc) return rc == SOURCE_ERR_NOTFOUND;
-    bool ok = !memchr(raw, 0, size);
-    char *rest = (char *)raw;
-    while (ok && *rest) {
-        char *line = strsep(&rest, "\n");
-        if (!rest) { ok = false; break; }
-        if (*line == '#' || *line == '^') continue;
-        source_oid oid;
-        ok = strlen(line) > hex && line[hex] == ' ' && !source_oid_from_hex(line, hex, format, &oid);
-        if (ok && starts(line + hex + 1, prefix)) ok = visit(ctx, line + hex + 1, &oid);
-    }
-    free(raw);
-    return ok;
 }
 
 static bool receive(push *p, bool status) {

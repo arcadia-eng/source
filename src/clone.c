@@ -14,8 +14,6 @@
 
 #define HEADS "refs/heads/"
 
-bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
-                             bool (*visit)(void *, const char *, const source_oid *), void *ctx);
 bool source_net_branch_ref(const char *name);
 bool source_net_tag_ref(const char *name);
 

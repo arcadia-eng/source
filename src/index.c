@@ -34,12 +34,9 @@ static void copy_be32_10(void *dst, const void *src) {
 }
 
 static void parse_tree_ext_root(const uint8_t *data, size_t len, size_t rawsz, source_index *idx) {
-    if (len < rawsz + 2 || data[0]) return;
-    const uint8_t *p = data + 1;
-    const uint8_t *nl = memchr(p, '\n', len - rawsz - 1);
+    if (len < rawsz + 5 || data[0] || (unsigned)(data[1] - '0') > 9) return;
+    const uint8_t *nl = memchr(data, '\n', len - rawsz);
     if (!nl) return;
-    while (*p == ' ' || *p == '\t') p++;
-    if (p == nl || *p == '-') return;
     idx->root_tree_oid.len = (uint8_t)rawsz;
     memcpy(idx->root_tree_oid.bytes, nl + 1, rawsz);
     idx->has_root_tree = true;
@@ -177,6 +174,13 @@ fail:
     return rc;
 }
 
+bool source_index_verified(const source_index *idx, source_hash_alg alg) {
+    if (idx->has_split_or_sparse || idx->has_unmerged) return false;
+    size_t n = idx->mmap_len - source_oid_rawsz(alg);
+    source_oid sum;
+    return !source_hash_buffer(alg, idx->mmap_base, n, &sum) && !memcmp(sum.bytes, idx->mmap_base + n, sum.len);
+}
+
 void source_index_free(source_index *idx) {
     free(idx->entries);
     source_arena_free(&idx->arena);
@@ -283,7 +287,7 @@ static int ct_child_name_cmp(const void *va, const void *vb) {
 
 static int ct_build_range(
     ct_node *node, const source_index_entry *entries, size_t count,
-    size_t start, size_t prefix, size_t depth, source_hash_alg alg
+    size_t start, size_t prefix, size_t depth, source_hash_alg alg, source_store_tree *store
 ) {
     if (depth >= 256) {
         return SOURCE_ERR_UNSUPPORTED;
@@ -318,7 +322,7 @@ static int ct_build_range(
             }
             ct_node *child = &node->children[node->child_count++];
             *child = (ct_node){.name = name, .name_len = len};
-            rc = ct_build_range(child, entries, count, i, prefix + len + 1, depth + 1, alg);
+            rc = ct_build_range(child, entries, count, i, prefix + len + 1, depth + 1, alg, store);
             if (rc != SOURCE_OK) {
                 break;
             }
@@ -336,7 +340,8 @@ static int ct_build_range(
     }
     node->entry_count = i - start;
     if (rc == SOURCE_OK) {
-        rc = source_hash_git_object(alg, "tree", raw.data, raw.len, false, &node->tree_oid);
+        rc = source_hash_git_object(alg, "tree", raw.data, raw.len, store != NULL, &node->tree_oid);
+        if (!rc && store) rc = store(&node->tree_oid, &raw);
     }
     source_buf_free(&raw);
     if (node->child_count > 1) {
@@ -346,7 +351,7 @@ static int ct_build_range(
 }
 
 static int ct_finish(ct_node *node, source_buf *out, int rc) {
-    if (!rc && (source_buf_appendf(out, "%.*s%c%zu %zu\n", (int)node->name_len, node->name, '\0',
+    if (!rc && out && (source_buf_appendf(out, "%.*s%c%zu %zu\n", (int)node->name_len, node->name, '\0',
                                   node->entry_count, node->child_count) ||
                 source_buf_append(out, node->tree_oid.bytes, node->tree_oid.len))) {
         rc = SOURCE_ERR_NOMEM;
@@ -358,7 +363,15 @@ static int ct_finish(ct_node *node, source_buf *out, int rc) {
     return rc;
 }
 
-int source_index_write(
+int source_index_build_tree(const source_index *idx, source_hash_alg alg, source_store_tree *store, source_oid *oid) {
+    ct_node root = {.name = ""};
+    int rc = ct_build_range(&root, idx->entries, idx->count, 0, 0, 0, alg, store);
+    *oid = root.tree_oid;
+    return ct_finish(&root, NULL, rc);
+}
+
+static int write_index(
+    int fd,
     const char *path,
     int version,
     source_hash_alg alg,
@@ -432,7 +445,7 @@ int source_index_write(
         int tree_rc = source_buf_append(&out, "TREE\0\0\0\0", 8);
         if (tree_rc == SOURCE_OK) {
             ct_node root = {.name = ""};
-            tree_rc = ct_build_range(&root, entries, count, 0, 0, 0, alg);
+            tree_rc = ct_build_range(&root, entries, count, 0, 0, 0, alg, NULL);
             tree_rc = ct_finish(&root, &out, tree_rc);
         }
         if (tree_rc == SOURCE_OK && out.len - start - 8 <= UINT32_MAX) {
@@ -452,9 +465,51 @@ int source_index_write(
         rc = source_buf_append(&out, cksum.bytes, cksum.len);
     }
     if (rc == SOURCE_OK) {
-        rc = source_write_file_dotlock(path, out.data, out.len, 0666);
+        rc = fd >= 0 ? source_write_all(fd, out.data, out.len) : source_write_file_dotlock(path, out.data, out.len, 0666);
     }
 done:
     source_buf_free(&out);
     return rc;
+}
+
+int source_index_write_locked(int fd, source_hash_alg alg, const source_index *idx, bool cache_tree) {
+    return write_index(fd, NULL, (int)idx->version, alg, idx->entries, idx->count, cache_tree);
+}
+
+int source_index_refresh_locked(int fd, source_hash_alg alg, const source_index *idx, bool *publish) {
+    uint8_t *raw = NULL;
+    for (size_t i = 0; i < idx->count; i++) {
+        const source_index_entry *e = idx->entries + i;
+        uint8_t stat_data[40];
+        copy_be32_10(stat_data, e);
+        if (!memcmp(idx->mmap_base + e->offset, stat_data, sizeof(stat_data))) continue;
+        if (!raw) {
+            raw = malloc(idx->mmap_len);
+            if (!raw) return SOURCE_ERR_NOMEM;
+            memcpy(raw, idx->mmap_base, idx->mmap_len);
+        }
+        memcpy(raw + e->offset, stat_data, sizeof(stat_data));
+    }
+    *publish = raw != NULL;
+    if (!raw) return SOURCE_OK;
+    source_oid sum;
+    size_t n = idx->mmap_len - source_oid_rawsz(alg);
+    int rc = source_hash_buffer(alg, raw, n, &sum);
+    if (!rc) {
+        memcpy(raw + n, sum.bytes, sum.len);
+        rc = source_write_all(fd, raw, idx->mmap_len);
+    }
+    free(raw);
+    return rc;
+}
+
+int source_index_write(
+    const char *path,
+    int version,
+    source_hash_alg alg,
+    const source_index_entry *entries,
+    size_t count,
+    bool emit_cache_tree
+) {
+    return write_index(-1, path, version, alg, entries, count, emit_cache_tree);
 }

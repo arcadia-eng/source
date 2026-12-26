@@ -879,6 +879,20 @@ static bool odb_find_in_packs(const source_odb *odb, const source_oid *oid, size
     return false;
 }
 
+bool source_odb_has(const source_odb *odb, const source_oid *oid) {
+    size_t pack;
+    uint64_t offset;
+    if (odb_find_in_packs(odb, oid, &pack, &offset)) return true;
+    char rel[SOURCE_OID_MAX_HEXSZ + 4];
+    loose_name(oid, rel);
+    struct stat st;
+    for (size_t i = 0; i <= odb->alt_count; i++) {
+        const char *dir = i ? odb->alt_dirs[i - 1] : odb->objects_dir;
+        if (source_joined_stat(dir, rel, &st, false) && S_ISREG(st.st_mode) && st.st_size) return true;
+    }
+    return false;
+}
+
 static int odb_query_by_oid(source_odb *odb, const source_oid *oid, int depth, odb_request request, odb_object *obj) {
     size_t pack_idx = 0;
     uint64_t offset = 0;
@@ -916,7 +930,7 @@ static int odb_query_with_rescan(source_odb *odb, const source_oid *oid, odb_req
     if (oid->len != source_oid_rawsz(odb->hash_alg)) {
         return SOURCE_ERR_FORMAT;
     }
-    int retries = 2;
+    int retries = odb->fixed_packs ? 0 : 2;
     for (;;) {
         pthread_rwlock_rdlock(&odb->packs_lock);
         uint64_t gen = odb->pack_gen;
