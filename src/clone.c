@@ -46,6 +46,12 @@ static int receive(void *ctx, const uint8_t *data, size_t len) {
             }
             n = n * 16 + digit;
         }
+        if (n == 30 && !c->request.len && !c->lines.len) {
+            if (b->len - pos < 34) break;
+            if (memcmp(p + 4, "# service=git-upload-pack\n0000", 30)) return -1;
+            pos += 34;
+            continue;
+        }
         if (n > 65520 || c->flush) return -1;
         if (!n) {
             c->flush = true;
@@ -76,26 +82,16 @@ static int receive(void *ctx, const uint8_t *data, size_t len) {
         if (source_pack_writer_feed(c->pack, (uint8_t *)b->data, c->pending)) return -1;
         c->pending = 0;
     }
-    if (pos != c->pending) {
-        memmove(b->data + c->pending, b->data + pos, b->len - pos + 1);
-        b->len -= pos - c->pending;
-    }
+    memmove(b->data + c->pending, b->data + pos, b->len - pos + 1);
+    b->len -= pos - c->pending;
     return 0;
 }
 
 static int exchange(struct clone *c) {
     source_buf *q = &c->request;
     c->flush = false;
-    int status = 0;
     if (c->http) {
-        if (!q->len) {
-            if (source_net_http_get(c->conn, "info/refs?service=git-upload-pack", "version=2", &status, q, TIMEOUT) || status != 200)
-                return -1;
-            size_t off = q->len >= 34 && !memcmp(q->data, "001e# service=git-upload-pack\n0000", 34) ? 34 : 0;
-            if (receive(c, (uint8_t *)q->data + off, q->len - off)) return -1;
-        } else if (source_net_http_post_stream(c->conn, "git-upload-pack", "application/x-git-upload-pack-request",
-                                               "version=2", (uint8_t *)q->data, q->len, &status, receive, c, TIMEOUT) || status != 200)
-            return -1;
+        if (source_net_http(c->conn, q->len ? q : NULL, receive, c, TIMEOUT)) return -1;
     } else {
         if (source_net_stream_write(c->conn, q->data, q->len, TIMEOUT)) return -1;
         while (!c->flush) {
@@ -137,8 +133,7 @@ static int discover(struct clone *c) {
         char *name = strsep(&line, " ");
         if (!name) return -1;
         if (!strcmp(name, "HEAD")) {
-            const char *prefix = "symref-target:" HEADS;
-            if (line && !strncmp(line, prefix, strlen(prefix))) c->head = strsep(&line, " ") + strlen(prefix);
+            if (line) c->head = source_strip_key_prefix(strsep(&line, " "), "symref-target:" HEADS);
             continue;
         }
         bool branch = !strncmp(name, HEADS, 11);
@@ -175,17 +170,24 @@ static int discover(struct clone *c) {
 static int checkout(source_odb *odb, const source_oid *tip, const char *root, const char *dir) {
     source_oid tree;
     if (source_refs_commit_tree(odb, tip, &tree, NULL, NULL)) return -1;
-    source_diff diff = {0};
-    int rc = source_tree_diff(odb, NULL, &tree, &(source_index){0}, &diff);
+    struct {
+        source_index index;
+        source_diff diff;
+        source_stats stats;
+        source_add_opts opts;
+        source_config config;
+    } job = {0};
+    job.config.symlinks = true;
+    int rc = source_tree_diff(odb, NULL, &tree, &job.index, &job.diff);
     char path[SOURCE_PATH_MAX];
-    source_index_entry *entries = calloc(diff.count + 1, sizeof *entries);
-    source_plan plan = {.count = diff.count, .entries = calloc(diff.count + 1, sizeof *plan.entries)};
+    source_index_entry *entries = calloc(job.diff.count + 1, sizeof *entries);
+    source_plan plan = {.count = job.diff.count, .entries = calloc(job.diff.count + 1, sizeof *plan.entries)};
     if (rc || !plan.entries || !entries) {
         rc = -1;
         goto done;
     }
-    for (size_t i = 0; i < diff.count; i++) {
-        const source_index_entry *e = &diff.items[i].after;
+    for (size_t i = 0; i < job.diff.count; i++) {
+        const source_index_entry *e = &job.diff.items[i].after;
         const char *slash = strrchr(e->path, '/');
         source_target_entry *t = &plan.entries[i];
         t->path = e->path;
@@ -195,19 +197,19 @@ static int checkout(source_odb *odb, const source_oid *tip, const char *root, co
         t->oid = e->oid;
         t->action = e->mode == 0160000 ? SOURCE_ACT_GITLINK : S_ISLNK(e->mode) ? SOURCE_ACT_SYMLINK : SOURCE_ACT_MATERIALIZE;
     }
-    rc = source_cow_materialize(&(source_config){.symlinks = true}, &(source_add_opts){0}, odb,
-                                NULL, 0, root, &plan, &(source_stats){0}, NULL);
+    rc = source_cow_materialize(&job.config, &job.opts, odb,
+                                NULL, 0, root, &plan, &job.stats, NULL);
     if (rc) goto done;
-    for (size_t i = 0; i < diff.count; i++) {
-        entries[i] = diff.items[i].after;
+    for (size_t i = 0; i < job.diff.count; i++) {
+        entries[i] = job.diff.items[i].after;
         if (plan.entries[i].has_stat) source_index_entry_set_stat(&entries[i], &plan.entries[i].out_stat);
     }
     rc = source_path_join(path, sizeof path, dir, "index") ||
-         source_index_write(path, 2, odb->hash_alg, entries, diff.count, true);
+         source_index_write(path, 2, odb->hash_alg, entries, job.diff.count, true);
 done:
     free(plan.entries);
     free(entries);
-    source_diff_free(&diff);
+    source_diff_free(&job.diff);
     return rc;
 }
 
@@ -221,38 +223,37 @@ static int save(source_buf *b, const char *dir, const char *name) {
 static int setup(struct clone *c, source_odb *odb, const char *dir, const char *url) {
     bool sha256 = c->alg == SOURCE_HASH_SHA256;
     const char *pattern = c->single ? c->branch : "*";
-    source_buf *b = &c->request;
-    source_buf_reset(b);
+    source_buf *b = &c->input;
     if (source_buf_appendf(b, "[core]\n\trepositoryformatversion = %d\n\tfilemode = true\n\tbare = %s\n%s"
                            "[remote \"origin\"]\n\turl = \"%s\"\n", sha256, c->bare ? "true" : "false",
                            sha256 ? "[extensions]\n\tobjectformat = sha256\n" : "", url)) return -1;
     if (!c->bare && source_buf_appendf(b, "\tfetch = \"+" HEADS "%s:" ORIGIN "%s\"\n[branch \"%s\"]\n"
                                        "\tremote = origin\n\tmerge = \"" HEADS "%s\"\n", pattern, pattern, c->branch, c->branch)) return -1;
     if (save(b, dir, "config") || source_buf_appendf(b, "ref: " HEADS "%s\n", c->branch) || save(b, dir, "HEAD")) return -1;
-    bool symref = !c->bare && c->tip && c->head && (!c->single || !strcmp(c->head, c->branch));
+    if (!c->tip) return 0;
+    bool symref = !c->bare && c->head && (!c->single || !strcmp(c->head, c->branch));
     if (symref && (source_buf_appendf(b, "ref: " ORIGIN "%s\n", c->head) || save(b, dir, ORIGIN "HEAD"))) return -1;
-    if (c->count && source_buf_append_str(b, "# pack-refs with: sorted \n")) return -1;
+    if (source_buf_append_str(b, "# pack-refs with: sorted \n")) return -1;
     for (size_t i = 0; i < c->count; i++) {
         source_fetch_ref_update *u = &c->refs[i];
         if (c->single && u != c->tip && (!u->is_tag || source_odb_read_header(odb, &u->new_oid, &(source_obj_type){0}))) continue;
         const char *ref = u->remote_ref;
-        if (!c->bare && !u->is_tag) {
-            if (symref && (!strcmp(ref, HEADS "HEAD") || !strncmp(ref, HEADS "HEAD/", sizeof(HEADS "HEAD/") - 1))) return -1;
-            if (source_path_join(u->local_ref, sizeof u->local_ref, ORIGIN, ref + 11)) return -1;
-            ref = u->local_ref;
+        bool track = !c->bare && !u->is_tag;
+        if (track) {
+            ref += sizeof HEADS - 1;
+            if (symref && !strncmp(ref, "HEAD", 4) && (!ref[4] || ref[4] == '/')) return -1;
         }
         char hex[SOURCE_OID_MAX_HEXSZ + 1];
         source_oid_to_hex(&u->new_oid, hex);
-        if (source_buf_appendf(b, "%s %s\n", hex, ref)) return -1;
+        if (source_buf_appendf(b, "%s %s%s\n", hex, track ? ORIGIN : "", ref)) return -1;
     }
-    if (b->len && save(b, dir, "packed-refs")) return -1;
-    return !c->bare && c->tip && source_refs_write_branch(dir, c->tip->remote_ref, &c->tip->new_oid, false);
+    return save(b, dir, "packed-refs") || (!c->bare && source_refs_write_branch(dir, c->tip->remote_ref, &c->tip->new_oid, false));
 }
 
 static int populate(struct clone *c, const char *root, const char *url) {
     char dir[SOURCE_PATH_MAX], path[SOURCE_PATH_MAX];
     if (source_path_join(dir, sizeof dir, root, c->bare ? "." : ".git")) return -1;
-    for (const char *p = HEADS "\0refs/tags\0" ORIGIN "\0objects/pack\0"; *p; p += strlen(p) + 1)
+    for (const char *p = HEADS "\0refs/tags\0objects\0"; *p; p += strlen(p) + 1)
         if (source_path_join(path, sizeof path, dir, p) || source_mkdir_p(path, 0777)) return -1;
     if (c->tip) {
         if (source_path_join(path, sizeof path, dir, "objects") || source_pack_writer_begin(&c->pack, path, c->alg)) return -1;
@@ -293,19 +294,19 @@ int source_cmd_clone(int argc, char **argv) {
         }
     }
     source_net_url u;
-    if (!url || source_net_parse_url(url, &u)) return SOURCE_ERR_FALLBACK;
+    if (source_net_parse_url(url, &u)) return SOURCE_ERR_FALLBACK;
+    char absolute[SOURCE_PATH_MAX], name[SOURCE_PATH_MAX];
     if (u.scheme == SOURCE_NET_LOCAL && *u.path != '/') {
-        if (source_path_make_abs(u.path, u.path, sizeof u.path)) return -1;
-        url = u.path;
+        if (source_path_make_abs(u.path, absolute, sizeof absolute)) return -1;
+        url = u.path = absolute;
     }
     if (strpbrk(url, "\"\\\r\n")) return SOURCE_ERR_FALLBACK;
     char stage[SOURCE_PATH_MAX];
     if (!dest) {
-        char *name = u.base_url;
-        strcpy(name, u.path);
-        size_t n = source_path_trim_len(name);
+        size_t n = source_path_trim_len(u.path);
+        if (n >= 4 && !memcmp(u.path + n - 4, ".git", 4)) n -= 4;
+        memcpy(name, u.path, n);
         name[n] = 0;
-        if (n >= 4 && !strcmp(name + n - 4, ".git")) name[n - 4] = 0;
         dest = strrchr(name, '/');
         dest = dest ? dest + 1 : name;
     }
