@@ -335,6 +335,29 @@ static void track_links(Path *p, const struct stat *st) {
     }
 }
 
+static pthread_mutex_t lock;
+
+static void *scan_links(void *arg) {
+    _Atomic size_t *next = arg;
+    for (;;) {
+        size_t i = (*next)++;
+        if (i >= idx.count)
+            return NULL;
+        const source_index_entry *e = &idx.entries[i];
+        struct stat st;
+        if (lstat(e->path, &st)) {
+            const char *base = strrchr(e->path, '/');
+            if (errno != ENOENT || !strcmp(base ? base + 1 : e->path, ".gitattributes"))
+                return arg;
+        } else if (st.st_nlink > 1) {
+            Path *p = lookup_n(e->path, e->path_len, false);
+            pthread_mutex_lock(&lock);
+            track_links(p, &st);
+            pthread_mutex_unlock(&lock);
+        }
+    }
+}
+
 static bool snapshot(void) {
     clear_snapshot();
     stamps = NULL;
@@ -353,34 +376,41 @@ static bool snapshot(void) {
         source_index_entry *e = &idx.entries[i];
         if (e->mode == 0160000 || e->ext_flags || (e->flags & SOURCE_CE_VALID))
             return false;
-        Path *p = lookup(e->path);
+        Path *p = lookup_n(e->path, e->path_len, true);
         if (!p || p->entry)
             return false;
         p->entry = e;
-        struct stat st;
-        if (!lstat(e->path, &st))
-            track_links(p, &st);
-        else {
-            const char *base = strrchr(e->path, '/');
-            if (errno != ENOENT || !strcmp(base ? base + 1 : e->path, ".gitattributes"))
-                return false;
-        }
-        for (const char *s = strchr(p->name, '/'); s; s = strchr(s + 1, '/')) {
-            Path *parent = lookup_n(p->name, (size_t)(s + 1 - p->name), true);
+        for (size_t j = e->path_len; j; j--) {
+            if (p->name[j - 1] != '/')
+                continue;
+            Path *parent = lookup_n(p->name, j, true);
             if (!parent)
                 return false;
-            if (!parent->directory) {
-                char path[SOURCE_PATH_MAX];
-                if (source_path_join(path, sizeof(path), parent->name, ".gitattributes") ||
-                    !raw_attributes(path))
-                    return false;
-                parent->directory = true;
-            }
+            if (parent->directory)
+                break;
+            char path[SOURCE_PATH_MAX];
+            if (source_path_join(path, sizeof(path), parent->name, ".gitattributes") ||
+                !raw_attributes(path))
+                return false;
+            parent->directory = true;
         }
     }
     const char *args[] = {"--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", NULL};
     source_buf b = {0};
+    pthread_t workers[8];
+    _Atomic size_t next = 0;
+    size_t started = 0;
+    while (started < 8 && idx.count >= 1024 * (started + 1) &&
+           !pthread_create(&workers[started], NULL, scan_links, &next))
+        started++;
     bool ok = !source_run_git_capture(NULL, args, true, &b);
+    if (!started && scan_links(&next))
+        ok = false;
+    while (started) {
+        void *failed;
+        if (pthread_join(workers[--started], &failed) || failed)
+            ok = false;
+    }
     for (size_t i = 0; ok && i < b.len;) {
         char *r = b.data + i;
         size_t n = strlen(r);
@@ -399,7 +429,6 @@ static bool snapshot(void) {
     return ok;
 }
 
-static pthread_mutex_t lock;
 static source_buf pending;
 static bool lost, rebuild;
 
