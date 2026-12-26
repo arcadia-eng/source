@@ -166,7 +166,12 @@ static int open_beneath_dir(int root_fd, char *rel_dir, bool *use_openat2) {
     return cur;
 }
 
-static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool diagnostics, source_cow_probe_result *out) {
+static SOURCE_COLD bool probe_path(char *path, const char *dir, const char *kind, long pid) {
+    int n = snprintf(path, SOURCE_PATH_MAX, "%s/.source-probe-%s-%ld", dir, kind, pid);
+    return n >= 0 && (size_t)n < SOURCE_PATH_MAX;
+}
+
+static SOURCE_COLD int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool diagnostics, source_cow_probe_result *out) {
     memset(out, 0, sizeof(*out));
     out->case_sensitive = true;
     if (diagnostics) {
@@ -174,39 +179,34 @@ static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool 
         if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
             out->rlimit_nofile = (long)rl.rlim_cur;
         }
-
         struct statfs sfs;
-        if (statfs(dest_parent_dir, &sfs) == 0) {
-            snprintf(out->fs_type, sizeof(out->fs_type), "%s", linux_fs_name((unsigned long)sfs.f_type));
-        } else {
-            snprintf(out->fs_type, sizeof(out->fs_type), "unknown");
-        }
+        source_copy_cstr(out->fs_type, sizeof(out->fs_type),
+                         statfs(dest_parent_dir, &sfs) == 0 ? linux_fs_name((unsigned long)sfs.f_type) : "unknown");
     }
-
+    const char *detail;
     struct stat st_donor;
     struct stat st_dest;
     if (stat(donor_dir, &st_donor) != 0 || stat(dest_parent_dir, &st_dest) != 0) {
-        snprintf(out->detail, sizeof(out->detail), "stat failed");
-        return SOURCE_OK;
+        detail = "stat failed";
+        goto report;
     }
     if (st_donor.st_dev != st_dest.st_dev) {
-        snprintf(out->detail, sizeof(out->detail), "cross-device (EXDEV)");
-        return SOURCE_OK;
+        detail = "cross-device (EXDEV)";
+        goto report;
     }
 
     char src_tmp[SOURCE_PATH_MAX];
     char dst_tmp[SOURCE_PATH_MAX];
     long pid = (long)getpid();
-    int n1 = snprintf(src_tmp, sizeof(src_tmp), "%s/.source-probe-src-%ld", donor_dir, pid);
-    int n2 = snprintf(dst_tmp, sizeof(dst_tmp), "%s/.source-probe-dst-%ld", dest_parent_dir, pid);
-    if (n1 < 0 || (size_t)n1 >= sizeof(src_tmp) || n2 < 0 || (size_t)n2 >= sizeof(dst_tmp)) {
+    if (!probe_path(src_tmp, donor_dir, "src", pid) || !probe_path(dst_tmp, dest_parent_dir, "dst", pid)) {
         return SOURCE_ERR_FORMAT;
     }
     int sfd = open(src_tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (sfd < 0) {
-        snprintf(out->detail, sizeof(out->detail), "cannot create probe file in donor");
-        return SOURCE_OK;
+        detail = "cannot create probe file in donor";
+        goto report;
     }
+    detail = NULL;
     uint8_t block[16384];
     memset(block, 0x5a, sizeof(block));
     if (source_write_all(sfd, block, sizeof(block)) != SOURCE_OK) {
@@ -214,7 +214,7 @@ static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool 
     }
     int dfd = open(dst_tmp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (dfd < 0) {
-        snprintf(out->detail, sizeof(out->detail), "cannot create probe file in destination");
+        detail = "cannot create probe file in destination";
         goto done;
     }
     int irc = ioctl(dfd, FICLONE, sfd);
@@ -222,7 +222,7 @@ static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool 
     if (irc == 0) {
         out->supported = true;
         out->extent_shared_verified = diagnostics && probe_fiemap_shared(dfd);
-        snprintf(out->detail, sizeof(out->detail), "FICLONE supported");
+        detail = "FICLONE supported";
     } else {
         out->supported = false;
         bool unsupported = copy_unsupported(saved_err);
@@ -235,6 +235,8 @@ static int probe_linux(const char *donor_dir, const char *dest_parent_dir, bool 
 done:
     close(sfd);
     unlink(src_tmp);
+report:
+    if (detail) source_copy_cstr(out->detail, sizeof(out->detail), detail);
     return SOURCE_OK;
 }
 
@@ -278,6 +280,10 @@ int source_cow_clone_file_simple(const char *src_path, const char *dst_path, mod
     return clone_regular_at(AT_FDCWD, src_path, AT_FDCWD, dst_path, &mode);
 }
 
+static bool mkdir_at(int fd, const char *name, mode_t mode) {
+    return mkdirat(fd, name, mode) == 0 || errno == EEXIST;
+}
+
 static int clone_tree_rec(int src_parent, const char *src_name, int dst_parent, const char *dst_name, size_t depth) {
     if (depth >= 256) {
         return SOURCE_ERR_FORMAT;
@@ -301,7 +307,7 @@ static int clone_tree_rec(int src_parent, const char *src_name, int dst_parent, 
     if (!S_ISDIR(st.st_mode)) {
         return SOURCE_OK;
     }
-    if (mkdirat(dst_parent, dst_name, st.st_mode & 0777u) != 0 && errno != EEXIST) {
+    if (!mkdir_at(dst_parent, dst_name, st.st_mode & 0777u)) {
         return SOURCE_ERR_IO;
     }
     DIR *d = source_opendir_at(src_parent, src_name);
@@ -454,7 +460,7 @@ static void *mkdir_worker(void *arg) {
         }
         memcpy(base, di->path + start, len);
         base[len] = '\0';
-        if (mkdirat(pfd, base, 0777) != 0 && errno != EEXIST) {
+        if (!mkdir_at(pfd, base, 0777)) {
             __atomic_store_n(&ctx->err, SOURCE_ERR_IO, __ATOMIC_RELEASE);
             break;
         }
@@ -586,16 +592,6 @@ typedef struct {
     source_stats local_stats;
 } linux_worker_arg;
 
-static bool stat_same_toctou(const struct stat *a, const struct stat *b) {
-    return a->st_dev == b->st_dev &&
-           a->st_ino == b->st_ino &&
-           a->st_size == b->st_size &&
-           a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
-           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
-           a->st_ctim.tv_sec == b->st_ctim.tv_sec &&
-           a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
-}
-
 static const char *entry_base(const source_target_entry *te) {
     return te->path + te->dir_len + (te->dir_len != 0);
 }
@@ -603,9 +599,9 @@ static const char *entry_base(const source_target_entry *te) {
 static int materialize_at(const source_config *cfg, source_odb *odb, int dir, source_target_entry *te, source_stats *st) {
     const char *base = entry_base(te);
     if (te->action == SOURCE_ACT_GITLINK) {
-        if (te->case_collision && mkdirat(dir, base, 0777) != 0 && errno != EEXIST) {
+        if (te->case_collision && !mkdir_at(dir, base, 0777)) {
             (void)unlinkat(dir, base, 0);
-            if (mkdirat(dir, base, 0777) != 0 && errno != EEXIST) {
+            if (!mkdir_at(dir, base, 0777)) {
                 return SOURCE_ERR_IO;
             }
         }
@@ -674,7 +670,7 @@ static bool clone_target(int sfd, int dir, source_target_entry *te, const source
         ok = (ioctl(dfd, FICLONE, sfd) == 0 ||
               ((errno == EOPNOTSUPP || errno == EINVAL) && (before.st_size <= 16384 || allow_copy_fallback_env()) &&
                copy_fd_all(sfd, dfd, before.st_size) == SOURCE_OK)) &&
-             fstat(sfd, &after) == 0 && stat_same_toctou(&before, &after) &&
+             fstat(sfd, &after) == 0 && source_stat_matches(&before, &after, false) &&
              (!verify || verify_cloned_fd(dfd, (uint64_t)before.st_size, pool->cfg->hash_alg, &te->oid) == SOURCE_OK);
         if (ok) {
             struct timespec times[] = {before.st_atim, before.st_mtim};
@@ -822,6 +818,38 @@ static int build_dedup_masters(const source_plan *plan, size_t **out, size_t *de
     return SOURCE_OK;
 }
 
+static SOURCE_COLD int finish_entries(const source_config *cfg, source_odb *odb, int root, source_plan *plan,
+                                      source_stats *stats, int cap, const size_t *masters) {
+    dirfd_lru lru;
+    dirfd_lru_init(&lru, cap);
+    int rc = SOURCE_OK;
+    for (size_t i = 0; i < plan->count; i++) {
+        source_target_entry *te = &plan->entries[i];
+        const source_target_entry *master = NULL;
+        int mdir = -1;
+        if (masters) {
+            if (masters[i] == SIZE_MAX) continue;
+            master = &plan->entries[masters[i]];
+            mdir = dirfd_lru_get(&lru, 0, root, master->path, master->dir_len);
+        } else if (!te->case_collision || te->action == SOURCE_ACT_SKIP_SPARSE || te->action == SOURCE_ACT_ATTR_CHECKOUT) {
+            continue;
+        }
+        int dir = dirfd_lru_get(&lru, 0, root, te->path, te->dir_len);
+        if (mdir >= 0 && dir >= 0 &&
+            clone_target(openat(mdir, entry_base(master), O_RDONLY | O_NOFOLLOW | O_CLOEXEC), dir, te, master, NULL)) {
+            stats->dedup_cloned_files++;
+            continue;
+        }
+        rc = dir < 0 ? SOURCE_ERR_IO : materialize_at(cfg, odb, dir, te, stats);
+        if (rc != SOURCE_OK) {
+            if (masters) rc = SOURCE_ERR_IO;
+            break;
+        }
+    }
+    dirfd_lru_free(&lru);
+    return rc;
+}
+
 int source_cow_materialize(
     const source_config *cfg,
     const source_add_opts *opts,
@@ -965,44 +993,11 @@ int source_cow_materialize(
     }
 
     if (rc == SOURCE_OK && dedup_count > 0) {
-        dirfd_lru lru;
-        dirfd_lru_init(&lru, single_lru_cap);
-        for (size_t i = 0; i < plan->count; i++) {
-            if (dedup_master[i] == SIZE_MAX) {
-                continue;
-            }
-            source_target_entry *te = &plan->entries[i];
-            const source_target_entry *me = &plan->entries[dedup_master[i]];
-            int mdir = dirfd_lru_get(&lru, 0, dst_root_fd, me->path, me->dir_len);
-            int tdir = dirfd_lru_get(&lru, 0, dst_root_fd, te->path, te->dir_len);
-            if (mdir >= 0 && tdir >= 0 &&
-                clone_target(openat(mdir, entry_base(me), O_RDONLY | O_NOFOLLOW | O_CLOEXEC), tdir, te, me, NULL)) {
-                stats->dedup_cloned_files++;
-            } else if (tdir < 0 || materialize_at(cfg, odb, tdir, te, stats) != SOURCE_OK) {
-                rc = SOURCE_ERR_IO;
-                break;
-            }
-        }
-        dirfd_lru_free(&lru);
+        rc = finish_entries(cfg, odb, dst_root_fd, plan, stats, single_lru_cap, dedup_master);
     }
-
     if (rc == SOURCE_OK && plan->has_case_collisions) {
-        dirfd_lru lru;
-        dirfd_lru_init(&lru, single_lru_cap);
-        for (size_t i = 0; i < plan->count; i++) {
-            source_target_entry *te = &plan->entries[i];
-            if (!te->case_collision || te->action == SOURCE_ACT_SKIP_SPARSE || te->action == SOURCE_ACT_ATTR_CHECKOUT) {
-                continue;
-            }
-            int tdir = dirfd_lru_get(&lru, 0, dst_root_fd, te->path, te->dir_len);
-            rc = tdir < 0 ? SOURCE_ERR_IO : materialize_at(cfg, odb, tdir, te, stats);
-            if (rc != SOURCE_OK) {
-                break;
-            }
-        }
-        dirfd_lru_free(&lru);
+        rc = finish_entries(cfg, odb, dst_root_fd, plan, stats, single_lru_cap, NULL);
     }
-
     free(chunks);
     free(dedup_master);
     close_donor_roots(donor_root_fds, donor_count);
