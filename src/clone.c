@@ -13,7 +13,11 @@
 #include <string.h>
 
 #define HEADS "refs/heads/"
-#define TAGS "refs/tags/"
+
+bool source_visit_loose_refs(const char *dir, const char *prefix, size_t local_limit,
+                             bool (*visit)(void *, const char *, const source_oid *), void *ctx);
+bool source_net_branch_ref(const char *name);
+bool source_net_tag_ref(const char *name);
 
 extern const char *source_clone_filter;
 
@@ -26,7 +30,7 @@ static int add_local_ref(source_clone *c, size_t *capacity, size_t loose, const 
     if (strlen(name) >= sizeof c->refs->remote_ref || !source_refs_is_valid_branch_name(name) ||
         !source_vec_grow((void **)&c->refs, capacity, c->count + 1, sizeof *c->refs, 8)) return -1;
     source_fetch_ref_update *u = &c->refs[c->count];
-    *u = (source_fetch_ref_update){.is_tag = !strncmp(name, TAGS, sizeof TAGS - 1)};
+    *u = (source_fetch_ref_update){.is_tag = source_net_tag_ref(name)};
     strcpy(u->remote_ref, name);
     if (loose && bsearch(u, c->refs, loose, sizeof *u, compare_refs)) return 0;
     if (source_oid_from_hex(hex, strlen(hex), c->odb->hash_alg, &u->new_oid) || source_oid_is_zero(&u->new_oid)) return -1;
@@ -34,42 +38,25 @@ static int add_local_ref(source_clone *c, size_t *capacity, size_t loose, const 
     return 0;
 }
 
-static int loose_refs(source_clone *c, size_t *capacity, const char *git, int parent, const char *entry, char *name) {
-    DIR *d = source_opendir_at(parent, entry);
-    if (!d) return errno == ENOENT && parent == AT_FDCWD ? 0 : -1;
-    size_t n = strlen(name);
-    int rc = 0;
-    while (!rc) {
-        errno = 0;
-        struct dirent *e = readdir(d);
-        if (!e) {
-            if (errno) rc = -1;
-            break;
-        }
-        size_t len = strlen(e->d_name);
-        if (*e->d_name == '.' || (len >= 5 && !strcmp(e->d_name + len - 5, ".lock"))) continue;
-        name[n] = 0;
-        struct stat st;
-        if (source_path_join(name, sizeof c->refs->remote_ref, name, e->d_name) ||
-            fstatat(dirfd(d), e->d_name, &st, AT_SYMLINK_NOFOLLOW)) rc = -1;
-        else if (S_ISDIR(st.st_mode)) rc = loose_refs(c, capacity, git, dirfd(d), e->d_name, name);
-        else if (S_ISREG(st.st_mode)) {
-            char *hex = source_read_joined_trimmed_alloc(git, name);
-            rc = hex ? add_local_ref(c, capacity, 0, name, hex) : -1;
-            free(hex);
-        } else rc = -1;
-    }
-    closedir(d);
-    return rc;
+typedef struct {
+    source_clone *clone;
+    const char *git;
+    size_t capacity;
+} local_walk;
+
+static bool add_loose_ref(void *ctx, const char *name, const source_oid *oid) {
+    (void)oid;
+    local_walk *walk = ctx;
+    char *hex = source_read_joined_trimmed_alloc(walk->git, name);
+    bool ok = hex && !add_local_ref(walk->clone, &walk->capacity, 0, name, hex);
+    free(hex);
+    return ok;
 }
 
 static int local_refs(source_clone *c, const char *git) {
-    size_t capacity = 0;
-    for (const char *p = "refs/heads\0refs/tags\0"; *p; p += strlen(p) + 1) {
-        char path[SOURCE_PATH_MAX], name[sizeof c->refs->remote_ref];
-        strcpy(name, p);
-        if (source_path_join(path, sizeof path, git, name) || loose_refs(c, &capacity, git, AT_FDCWD, path, name)) return -1;
-    }
+    local_walk walk = {.clone = c, .git = git};
+    for (const char *p = "refs/heads\0refs/tags\0"; *p; p += strlen(p) + 1)
+        if (!source_visit_loose_refs(git, p, sizeof c->refs->remote_ref, add_loose_ref, &walk)) return -1;
     size_t loose = c->count;
     if (loose) qsort(c->refs, loose, sizeof *c->refs, compare_refs);
     uint8_t *raw;
@@ -85,8 +72,8 @@ static int local_refs(source_clone *c, const char *git) {
             break;
         }
         *name++ = 0;
-        if (strncmp(name, HEADS, sizeof HEADS - 1) && strncmp(name, TAGS, sizeof TAGS - 1)) continue;
-        rc = add_local_ref(c, &capacity, loose, name, line);
+        if (!source_net_branch_ref(name) && !source_net_tag_ref(name)) continue;
+        rc = add_local_ref(c, &walk.capacity, loose, name, line);
         if (rc) break;
     }
     free(raw);
@@ -343,7 +330,7 @@ static int populate(source_clone *c, const char *root, const char *url, char *di
 }
 
 int source_cmd_clone(source_clone *c, source_net_url *u, const char *dest, char *dir) {
-    char absolute[SOURCE_PATH_MAX], name[SOURCE_PATH_MAX];
+    char absolute[SOURCE_PATH_MAX];
     if (u->scheme == SOURCE_NET_LOCAL && *u->path != '/') {
         if (source_path_make_abs(u->path, absolute, sizeof absolute)) return -1;
         u->url = u->path = absolute;
@@ -352,18 +339,7 @@ int source_cmd_clone(source_clone *c, source_net_url *u, const char *dest, char 
     if (u->scheme == SOURCE_NET_LOCAL && (!stat(u->path, &st) && !S_ISDIR(st.st_mode))) return SOURCE_ERR_FALLBACK;
     if (strpbrk(u->url, "\"\\\r\n#;")) return SOURCE_ERR_FALLBACK;
     char stage[SOURCE_PATH_MAX];
-    if (!dest) {
-        size_t n = source_path_trim_len(u->path);
-        if (n >= 4 && !memcmp(u->path + n - 4, ".git", 4)) n -= 4;
-        while (n && u->path[n - 1] == '/') n--;
-        size_t start = n;
-        while (start && u->path[start - 1] != '/') start--;
-        if (n == start || n - start + sizeof ".git" > sizeof name) return SOURCE_ERR_FALLBACK;
-        memcpy(name, u->path + start, n - start);
-        strcpy(name + (n - start), c->bare ? ".git" : "");
-        dest = name;
-    }
-    if (!*dest || source_path_dirname(dest, stage, sizeof stage) ||
+    if (source_path_dirname(dest, stage, sizeof stage) ||
         source_path_join(stage, sizeof stage, stage, ".src-clone-XXXXXX")) return SOURCE_ERR_FALLBACK;
     DIR *d = source_opendir_at(AT_FDCWD, dest);
     if (d) {

@@ -4,7 +4,6 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "lane.h"
-#include "sync.h"
 #include "tree.h"
 #include "refs.h"
 #include "util.h"
