@@ -17,6 +17,8 @@ int source_refs_resolve_commitish(
     char *resolved_branch_out,
     size_t resolved_branch_sz
 );
+bool source_refs_take_oid(source_odb *odb, const uint8_t **data, size_t *len, const char *key, source_oid *oid);
+int source_refs_peel_tip(source_odb *odb, source_oid *oid);
 int source_refs_commit_tree(source_odb *odb, const source_oid *commit_oid, source_oid *tree_oid_out, source_oid *first_parent_out, bool *has_parent_out);
 bool source_refs_is_valid_branch_name(const char *branch);
 bool source_refs_has_df_conflict(const char *common_dir, const char *full_ref);
@@ -30,6 +32,14 @@ int source_refs_check_worktrees(
     bool *locked,
     char *holder
 );
+
+typedef struct {
+    char *path;
+    source_buf lock;
+} source_ref_lock;
+
+int source_refs_stage(source_ref_lock *ref, const char *dir, const char *name, const void *data, size_t len);
+int source_refs_finish(source_ref_lock *ref, bool publish);
 int source_refs_write_branch(const char *common_dir, const char *full_ref, const source_oid *oid, bool allow_overwrite);
 
 #endif

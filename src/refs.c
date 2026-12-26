@@ -109,19 +109,14 @@ SOURCE_REF_COLD int source_refs_resolve_ref(const char *git_dir, const char *com
     return resolve_ref_depth(git_dir, common_dir, alg, refname, oid_out, NULL, 0, false);
 }
 
-static SOURCE_REF_COLD __attribute__((noinline)) int parse_oid_hdr(
-    const uint8_t *line,
-    size_t l,
-    const char *pref,
-    source_hash_alg alg,
-    source_oid *out
-) {
-    size_t plen = strlen(pref);
-    size_t hexsz = source_oid_hexsz(alg);
-    if (l != plen + hexsz || memcmp(line, pref, plen) != 0) {
-        return 0;
-    }
-    return (out == NULL || source_oid_from_hex((const char *)(line + plen), hexsz, alg, out) == SOURCE_OK) ? 1 : -1;
+SOURCE_REF_COLD bool source_refs_take_oid(source_odb *odb, const uint8_t **data, size_t *len, const char *key, source_oid *oid) {
+    size_t prefix = strlen(key), hex = source_oid_hexsz(odb->hash_alg), n = prefix + hex;
+    if (*len <= n || (*data)[n] != '\n' || memcmp(*data, key, prefix) ||
+        source_oid_from_hex((const char *)*data + prefix, hex, odb->hash_alg, oid))
+        return false;
+    *data += n + 1;
+    *len -= n + 1;
+    return true;
 }
 
 static SOURCE_REF_COLD int peel_to_commit(
@@ -130,69 +125,41 @@ static SOURCE_REF_COLD int peel_to_commit(
     source_oid *commit_oid_out,
     source_oid *tree_oid_out,
     source_oid *first_parent_out,
-    bool *has_parent_out
+    bool *has_parent_out,
+    unsigned limit
 ) {
     source_oid cur = *start_oid;
-    for (int depth = 0; depth < 16; depth++) {
-        source_obj_type otype = SOURCE_OBJ_NONE;
-        uint8_t *data = NULL;
-        size_t len = 0;
-        int rc = source_odb_read(odb, &cur, &otype, &data, &len);
-        if (rc != SOURCE_OK) {
-            return rc;
+    for (unsigned depth = 0; depth < limit; depth++) {
+        source_obj_type type;
+        uint8_t *raw;
+        size_t len;
+        int rc = source_odb_read(odb, &cur, &type, &raw, &len);
+        if (rc) return rc;
+        const uint8_t *p = raw;
+        if (type == SOURCE_OBJ_TAG) {
+            bool ok = source_refs_take_oid(odb, &p, &len, "object ", &cur);
+            free(raw);
+            if (!ok) return SOURCE_ERR_FORMAT;
+            continue;
         }
-        if (otype != SOURCE_OBJ_COMMIT && otype != SOURCE_OBJ_TAG) {
-            free(data);
-            return SOURCE_ERR_FORMAT;
-        }
-        bool found = false;
-        bool got_parent = false;
-        size_t pos = 0;
-        while (pos < len) {
-            const uint8_t *line = data + pos;
-            const uint8_t *nl = memchr(line, '\n', len - pos);
-            size_t l = nl != NULL ? (size_t)(nl - line) : (len - pos);
-            pos += l + (nl != NULL ? 1u : 0u);
-            if (l == 0) {
-                break;
-            }
-            int r = !found
-                ? parse_oid_hdr(line, l, otype == SOURCE_OBJ_TAG ? "object " : "tree ",
-                                odb->hash_alg, otype == SOURCE_OBJ_TAG ? &cur : tree_oid_out)
-                : 0;
-            if (r != 0) {
-                found = r > 0;
-                if (r < 0 || otype == SOURCE_OBJ_TAG) {
-                    break;
-                }
-            } else if (otype == SOURCE_OBJ_COMMIT && !got_parent) {
-                r = parse_oid_hdr(line, l, "parent ", odb->hash_alg, first_parent_out);
-                if (r < 0) {
-                    found = false;
-                    break;
-                }
-                got_parent = r > 0;
-            }
-        }
-        free(data);
-        if (!found) {
-            return SOURCE_ERR_FORMAT;
-        }
-        if (otype == SOURCE_OBJ_COMMIT) {
-            if (has_parent_out != NULL) {
-                *has_parent_out = got_parent;
-            }
-            if (commit_oid_out != NULL) {
-                *commit_oid_out = cur;
-            }
-            return SOURCE_OK;
-        }
+        bool ok = type == SOURCE_OBJ_COMMIT && source_refs_take_oid(odb, &p, &len, "tree ", tree_oid_out);
+        bool parent = ok && len >= 7 && !memcmp(p, "parent ", 7);
+        if (parent) ok = source_refs_take_oid(odb, &p, &len, "parent ", first_parent_out);
+        free(raw);
+        if (!ok) return SOURCE_ERR_FORMAT;
+        if (has_parent_out) *has_parent_out = parent;
+        if (commit_oid_out) *commit_oid_out = cur;
+        return SOURCE_OK;
     }
     return SOURCE_ERR_FORMAT;
 }
 
+SOURCE_REF_COLD int source_refs_peel_tip(source_odb *odb, source_oid *oid) {
+    return peel_to_commit(odb, oid, oid, NULL, NULL, NULL, 2);
+}
+
 SOURCE_REF_COLD int source_refs_commit_tree(source_odb *odb, const source_oid *commit_oid, source_oid *tree_oid_out, source_oid *first_parent_out, bool *has_parent_out) {
-    return peel_to_commit(odb, commit_oid, NULL, tree_oid_out, first_parent_out, has_parent_out);
+    return peel_to_commit(odb, commit_oid, NULL, tree_oid_out, first_parent_out, has_parent_out, 16);
 }
 
 static SOURCE_REF_COLD int scan_ref_cands(
@@ -315,7 +282,7 @@ SOURCE_REF_COLD int source_refs_resolve_commitish(
             source_oid parent_oid;
             bool has_parent = false;
             for (unsigned long s = 0;; s++) {
-                if (peel_to_commit(odb, &base_oid, &base_oid, tree_oid_out, &parent_oid, &has_parent) != SOURCE_OK) {
+                if (peel_to_commit(odb, &base_oid, &base_oid, tree_oid_out, &parent_oid, &has_parent, 16) != SOURCE_OK) {
                     break;
                 }
                 if (s == steps) {
@@ -349,7 +316,7 @@ SOURCE_REF_COLD int source_refs_resolve_commitish(
     if (prc != SOURCE_OK) {
         return SOURCE_ERR_NOTFOUND;
     }
-    return peel_to_commit(odb, &base_oid, commit_oid_out, tree_oid_out, NULL, NULL);
+    return peel_to_commit(odb, &base_oid, commit_oid_out, tree_oid_out, NULL, NULL, 16);
 }
 
 SOURCE_REF_COLD bool source_refs_is_valid_branch_name(const char *branch) {
@@ -580,54 +547,61 @@ SOURCE_REF_COLD int source_refs_check_worktrees(
     return rc;
 }
 
-SOURCE_REF_COLD int source_refs_write_branch(const char *common_dir, const char *full_ref, const source_oid *oid, bool allow_overwrite) {
-    if (source_refs_has_df_conflict(common_dir, full_ref) ||
-        (!allow_overwrite && source_refs_branch_exists(common_dir, full_ref))) {
-        return SOURCE_ERR_EXISTS;
-    }
-    char *ref_path = source_path_join_alloc(common_dir, full_ref);
-    if (ref_path == NULL) {
-        return SOURCE_ERR_FORMAT;
-    }
-    source_buf lock = {0};
+SOURCE_REF_COLD int source_refs_finish(source_ref_lock *ref, bool publish) {
     int rc = SOURCE_OK;
-    char *slash = strrchr(ref_path, '/');
-    if (slash != NULL && slash > ref_path) {
-        *slash = '\0';
-        rc = source_mkdir_p(ref_path, 0777);
+    if (publish && rename(ref->lock.data, ref->path))
+        rc = SOURCE_ERR_IO;
+    if (!publish || rc)
+        unlink(ref->lock.data);
+    source_buf_free(&ref->lock);
+    free(ref->path);
+    return rc;
+}
+
+SOURCE_REF_COLD int source_refs_stage(source_ref_lock *ref, const char *dir, const char *name, const void *data, size_t len) {
+    ref->path = source_path_join_alloc(dir, name);
+    if (!ref->path)
+        return SOURCE_ERR_NOMEM;
+    char *slash = strrchr(ref->path, '/');
+    int rc = SOURCE_OK;
+    if (slash && slash > ref->path) {
+        *slash = 0;
+        rc = source_mkdir_p(ref->path, 0777);
         *slash = '/';
     }
-    if (rc != SOURCE_OK) {
-        goto done;
+    if (!rc)
+        rc = source_buf_appendf(&ref->lock, "%s.lock", ref->path);
+    if (!rc) {
+        int fd = open(ref->lock.data, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+        if (fd >= 0) {
+            rc = source_write_all(fd, data, len);
+            if (!rc && fsync(fd)) rc = SOURCE_ERR_IO;
+            if (close(fd)) rc = SOURCE_ERR_IO;
+            if (!rc) return SOURCE_OK;
+            source_refs_finish(ref, false);
+            return rc;
+        }
+        rc = errno == EEXIST ? SOURCE_ERR_EXISTS : SOURCE_ERR_IO;
     }
-    if (source_buf_appendf(&lock, "%s.lock", ref_path) != SOURCE_OK) {
-        rc = SOURCE_ERR_FORMAT;
-        goto done;
-    }
-    int fd = open(lock.data, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
-    if (fd < 0) {
-        rc = SOURCE_ERR_EXISTS;
-        goto done;
-    }
+    source_buf_free(&ref->lock);
+    free(ref->path);
+    return rc;
+}
+
+SOURCE_REF_COLD int source_refs_write_branch(const char *common_dir, const char *full_ref, const source_oid *oid, bool allow_overwrite) {
+    if (source_refs_has_df_conflict(common_dir, full_ref) ||
+        (!allow_overwrite && source_refs_branch_exists(common_dir, full_ref)))
+        return SOURCE_ERR_EXISTS;
     char hex[SOURCE_OID_MAX_HEXSZ + 2];
     source_oid_to_hex(oid, hex);
-    size_t hlen = (size_t)oid->len * 2;
-    hex[hlen++] = '\n';
-    rc = source_write_all(fd, hex, hlen);
-    if (close(fd) != 0 && rc == SOURCE_OK) {
-        rc = SOURCE_ERR_IO;
+    size_t len = (size_t)oid->len * 2;
+    hex[len++] = '\n';
+    source_ref_lock ref = {0};
+    int rc = source_refs_stage(&ref, common_dir, full_ref, hex, len);
+    if (rc) return rc;
+    if (!allow_overwrite && source_refs_branch_exists(common_dir, full_ref)) {
+        source_refs_finish(&ref, false);
+        return SOURCE_ERR_EXISTS;
     }
-    if (rc == SOURCE_OK && !allow_overwrite && source_refs_branch_exists(common_dir, full_ref)) {
-        rc = SOURCE_ERR_EXISTS;
-    }
-    if (rc == SOURCE_OK && rename(lock.data, ref_path) != 0) {
-        rc = SOURCE_ERR_IO;
-    }
-    if (rc != SOURCE_OK) {
-        unlink(lock.data);
-    }
-done:
-    source_buf_free(&lock);
-    free(ref_path);
-    return rc;
+    return source_refs_finish(&ref, true);
 }
