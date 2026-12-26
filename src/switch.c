@@ -143,12 +143,15 @@ static bool supported(const source_index_entry *e) {
     return indexable(e) && source_word_index_ci(leaf, ".gitattributes\0.gitmodules\0") < 0;
 }
 
+static const source_index_entry *tracked_path(const source_index *idx, const char *path, size_t len) {
+    size_t pos = source_index_lower_bound(idx, path, len);
+    if (pos == idx->count) return NULL;
+    const source_index_entry *e = &idx->entries[pos];
+    return e->path_len == len && !memcmp(e->path, path, len) ? e : NULL;
+}
+
 static bool attributes_safe(const char *path, const source_index *idx) {
-    const source_index_entry *tracked = NULL;
-    if (idx) {
-        size_t pos = source_index_lower_bound(idx, path, strlen(path));
-        if (pos < idx->count && !strcmp(idx->entries[pos].path, path)) tracked = &idx->entries[pos];
-    }
+    const source_index_entry *tracked = idx ? tracked_path(idx, path, strlen(path)) : NULL;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT && !tracked;
     struct stat st;
@@ -177,7 +180,7 @@ static bool attributes_safe(const char *path, const source_index *idx) {
 static int open_parent(switch_state *state, const source_index *idx, source_diff *diff,
                        const source_change *change, replacement *file) {
     const char *path = change->after.path;
-    if (!source_path_is_safe(path, strlen(path))) return SOURCE_ERR_FALLBACK;
+    if (!source_path_is_safe(path, change->after.path_len)) return SOURCE_ERR_FALLBACK;
     directory *dir = state->dirs;
     while (dir && (strncmp(path, dir->path, dir->len) || path[dir->len] != '/')) dir = dir->parent;
     file->fd = dir ? dir->fd : AT_FDCWD;
@@ -188,9 +191,7 @@ static int open_parent(switch_state *state, const source_index *idx, source_diff
 #endif
         if (*p != '/') continue;
         size_t len = (size_t)(p - path);
-        size_t pos = source_index_lower_bound(idx, path, len);
-        if (pos < idx->count && idx->entries[pos].path_len == len &&
-            !memcmp(path, idx->entries[pos].path, len)) return SOURCE_ERR_FALLBACK;
+        if (tracked_path(idx, path, len)) return SOURCE_ERR_FALLBACK;
         directory *next = source_arena_alloc(&diff->paths, sizeof(*next), alignof(directory));
         char *name = source_arena_strndup(&diff->paths, file->leaf, (size_t)(p - file->leaf));
         if (!next || !name) return SOURCE_ERR_NOMEM;

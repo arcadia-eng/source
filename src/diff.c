@@ -184,9 +184,11 @@ static bool emit(source_buf *out, char sign, const Text *text, int from, int to)
     return count != 0;
 }
 
-bool source_diff_ids(source_odb *odb, const source_oid *old, const source_oid *new, char *ids);
+bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
+                       source_buf *work, source_oid *oid);
 
-static bool file_patch(source_buf *out, source_odb *odb, const source_index_entry *e, source_buf *work) {
+bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
+                       source_buf *work, source_oid *oid) {
     const char *name = e->path;
     if (!S_ISREG(e->mode))
         return false;
@@ -206,38 +208,17 @@ static bool file_patch(source_buf *out, source_odb *odb, const source_index_entr
         return false;
 
     Text old, new;
-    source_oid oid;
     source_obj_type type;
     uint8_t *base = NULL;
     size_t len, size = (size_t)st.st_size;
     uint64_t bytes;
-    char ids[2 * SOURCE_OID_MAX_HEXSZ + 3];
-    const char *tab = strchr(name, ' ') ? "\t" : "";
     const uint8_t *data = (const uint8_t *)work->data;
     ok = split(&new, data, size) &&
-         !source_odb_index(odb) && !odb->alt_count && !odb->midx &&
          !source_odb_blob_size(odb, &e->oid, &bytes) && bytes && bytes <= MAX_BYTES &&
          !source_odb_read(odb, &e->oid, &type, &base, &len) && type == SOURCE_OBJ_BLOB &&
          split(&old, base, len) &&
-         !source_hash_git_object(odb->hash_alg, "blob", data, size, false, &oid) &&
-         source_diff_ids(odb, &e->oid, &oid, ids) &&
-         !source_buf_appendf(out, "diff --git a/%s b/%s\nindex %s %o\n--- a/%s%s\n+++ b/%s%s\n",
-                             name, name, ids, e->mode, name, tab, name, tab) &&
+         !source_hash_git_object(odb->hash_alg, "blob", data, size, false, oid) &&
          hunks(out, &old, &new);
     free(base);
-    return ok;
-}
-
-bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg alg,
-                       const source_index_entry *const *entries, size_t count) {
-    source_odb odb;
-    if (source_odb_prepare(&odb, common_dir, alg))
-        return false;
-    source_buf work = {0};
-    bool ok = true;
-    for (size_t i = 0; ok && i < count; i++)
-        ok = file_patch(out, &odb, entries[i], &work);
-    source_buf_free(&work);
-    source_odb_close(&odb);
     return ok;
 }
