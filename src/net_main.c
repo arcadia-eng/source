@@ -66,7 +66,8 @@ static size_t count, capacity;
 static selection *wanted;
 static size_t nwanted;
 static advertised *tags;
-static char *remote, *url, *mapping, *merge_ref, *head, *result_path;
+static char *remote, *url, *merge_ref, *head, *result_path;
+static const char *mapping;
 static char **git_args;
 static enum { FOLLOW_TAGS, NO_TAGS, ALL_TAGS } tag_mode;
 bool source_hooks_disabled;
@@ -228,6 +229,7 @@ typedef struct {
     const char *name, *branch;
     char *address;
     source_hash_alg format;
+    bool local_clone;
 } remote_config;
 
 static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *out) {
@@ -271,8 +273,13 @@ static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *
             source_trim_ws_end(p);
             value += strspn(value, " \t");
         } else value = "true";
-        if (!cfg->fetch_key && source_str_eq_ci(section, "core") && !source_push_core(p, value)) return false;
-        if (!cfg->fetch_key && source_word_index_ci(p, "refstorage\0worktreeconfig\0pushurl\0receivepack\0mirror\0"
+        if (cfg->local_clone && !source_str_eq_ci(section, "extensions")) {
+            if (source_word_index_ci(section, "uploadpack\0transfer\0") >= 0 || source_str_eq_ci(p, "promisor") ||
+                (source_str_eq_ci(p, "repositoryformatversion") && !eq(value, "0") && !eq(value, "1"))) return false;
+            continue;
+        }
+        if (!cfg->fetch_key && !cfg->local_clone && source_str_eq_ci(section, "core") && !source_push_core(p, value)) return false;
+        if (!cfg->fetch_key && !cfg->local_clone && source_word_index_ci(p, "refstorage\0worktreeconfig\0pushurl\0receivepack\0mirror\0"
                                                 "push\0pushdefault\0pushremote\0sshcommand\0") >= 0) return false;
         if (source_str_eq_ci(section, "remote") && eq(subsection, cfg->name)) {
             if (strpbrk(value, "\\\"#;")) return false;
@@ -413,6 +420,15 @@ static void hash_environment(source_hash_ctx *ctx) {
     for (char **e = environ; *e; e++) if (!shell_entry(*e)) hash_text(ctx, *e);
 }
 
+static bool parse_endpoint(const char *address) {
+    if (!source_net_parse_url(address, &endpoint)) return true;
+    struct stat st;
+    if (!address || *address == '-' || strstr(address, "://") || strlen(address) >= SOURCE_PATH_MAX ||
+        strpbrk(address, "\r\n") || stat(address, &st) || !S_ISDIR(st.st_mode)) return false;
+    endpoint = (source_net_url){.url = address, .path = address, .scheme = SOURCE_NET_LOCAL};
+    return true;
+}
+
 static bool configure(char *key) {
     if (source_env_any("GIT_OBJECT_DIRECTORY\0"
                        "GIT_ALLOW_PROTOCOL\0GIT_PROTOCOL_FROM_USER\0GIT_SHALLOW_FILE\0") ||
@@ -421,10 +437,16 @@ static bool configure(char *key) {
     source_hash_ctx ctx;
     hash_environment(&ctx);
     hash_text(&ctx, repo.common_dir);
-    hash_text(&ctx, remote);
     char current[512] = {0};
     source_read_head_symref(repo.git_dir, current, sizeof current, NULL, 0);
     remote_config cfg = {.storage = &arena, .fetch_key = &ctx, .name = remote, .branch = current};
+    if (!remote) {
+        if (*current && !config_file(&cfg, str("%s/config", repo.common_dir), NULL)) return false;
+        remote = branch_remote ? branch_remote : "origin";
+        if (!source_refs_is_valid_branch_name(remote)) return false;
+        cfg.name = remote;
+    }
+    hash_text(&ctx, remote);
     if (!read_config(&cfg, repo.common_dir)) return false;
     alg = cfg.format;
     url = cfg.address;
@@ -444,7 +466,7 @@ static bool configure(char *key) {
         if (!nwanted || !strpbrk(remote, "/:")) return false;
         url = remote;
     }
-    if (source_net_parse_url(url, &endpoint)) return false;
+    if (!parse_endpoint(url)) return false;
     if (endpoint.scheme == SOURCE_NET_SSH && (custom_ssh || source_env_any("GIT_SSH\0GIT_SSH_COMMAND\0GIT_SSH_VARIANT\0")))
         return false;
     return hash_end(&ctx, key);
@@ -1034,9 +1056,35 @@ static int transfer_refs(Result *r, const char *key, source_clone *c) {
 }
 
 int source_clone_fetch(source_clone *c) {
+    if (!c->single && endpoint.scheme == SOURCE_NET_LOCAL && endpoint.path == endpoint.url) {
+        if (source_env_any("GIT_OBJECT_DIRECTORY\0GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_SHALLOW_FILE\0GIT_ALLOW_PROTOCOL\0"))
+            return SOURCE_ERR_FALLBACK;
+        const char *git = endpoint.path;
+        if (source_joined_stat(git, ".git", NULL, false)) git = str("%s/.git", git);
+        struct stat st;
+        if (lstat(git, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || source_repo_env() ||
+            source_joined_stat(endpoint.path, ".gitmodules", NULL, false)) return SOURCE_ERR_FALLBACK;
+        for (const char *p = "shallow\0modules\0reftable\0commondir\0objects/info/alternates\0objects/info/http-alternates\0";
+             *p; p += strlen(p) + 1)
+            if (source_joined_stat(git, p, NULL, false) || errno != ENOENT) return SOURCE_ERR_FALLBACK;
+        for (const char *p = "refs\0HEAD\0packed-refs\0"; *p; p += strlen(p) + 1) {
+            if (!source_joined_stat(git, p, &st, false)) {
+                if (eq(p, "packed-refs") && errno == ENOENT) continue;
+                return SOURCE_ERR_FALLBACK;
+            }
+            if (eq(p, "refs") ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode)) return SOURCE_ERR_FALLBACK;
+        }
+        remote_config cfg = {.storage = &arena, .format = SOURCE_HASH_SHA1, .local_clone = true};
+        if (!source_joined_stat(git, "config", &st, false) || !S_ISREG(st.st_mode) ||
+            !config_file(&cfg, str("%s/config", git), NULL)) return SOURCE_ERR_FALLBACK;
+        c->odb = &odb;
+        int rc = source_clone_local(c, git, repo.common_dir, cfg.format);
+        updates = c->refs;
+        return rc;
+    }
     alg = SOURCE_HASH_SHA1;
     tag_mode = c->single ? FOLLOW_TAGS : ALL_TAGS;
-    if (c->single) mapping = "refs/remotes/origin/";
+    if (c->single) mapping = c->tracking;
     source_hash_ctx ctx;
     char key[65];
     hash_environment(&ctx);
@@ -1131,7 +1179,7 @@ static int run(int argc, char **argv) {
     git_args = argv;
     argv[0] = "git";
     int out = 2;
-    source_clone c = {0};
+    source_clone c = {.origin = "origin"};
     const char *dest = NULL;
     if (!cloning && !pushing) {
         wanted = calloc((size_t)argc, sizeof(*wanted));
@@ -1168,7 +1216,14 @@ static int run(int argc, char **argv) {
                 unshallow = true;
                 depth = INT_MAX;
             } else if (cloning && !strncmp(a, "--branch=", 9)) c.branch = a + 9;
-            else if (cloning) {
+            else if (cloning && (eq(a, "-o") || eq(a, "--origin") || !strncmp(a, "--origin=", 9))) {
+                if (!strchr(a, '=')) {
+                    if (i + 1 == argc) return 129;
+                    c.origin = git_args[out++] = argv[++i];
+                } else c.origin = a + 9;
+                if (!source_refs_is_valid_branch_name(c.origin) || strpbrk(c.origin, "\"#;"))
+                    return source_error(json, "Invalid remote name", 128);
+            } else if (cloning) {
                 switch (source_word_index(a, "--bare\0-n\0--no-checkout\0--single-branch\0-b\0--branch\0")) {
                 case 0: c.bare = true; break;
                 case 1: case 2: c.skip = true; break;
@@ -1198,17 +1253,18 @@ static int run(int argc, char **argv) {
     }
     signal(SIGPIPE, SIG_IGN);
     if (cloning) {
-        if (unsupported || !remote || source_net_parse_url(remote, &endpoint)) return delegate();
+        if (unsupported || !remote || !parse_endpoint(remote)) return delegate();
         c.json = json;
+        c.tracking = str("refs/remotes/%s/", c.origin);
         int rc = source_cmd_clone(&c, &endpoint, dest, repo.common_dir);
         return rc == SOURCE_ERR_FALLBACK ? delegate() : rc;
     }
     if (source_repo_env() || source_repo_discover(NULL, &repo))
         return delegate();
     head = str("%s/FETCH_HEAD", repo.git_dir);
-    if (!remote) remote = "origin";
-    if (unsupported || (empty_refmap && !nwanted) || strpbrk(remote, " \t\r\n") ||
-        (!strpbrk(remote, "/:") && !source_refs_is_valid_branch_name(remote))) return delegate();
+    if (unsupported || (empty_refmap && !nwanted)) return delegate();
+    if (remote && (strpbrk(remote, " \t\r\n") ||
+                   (!strpbrk(remote, "/:") && !source_refs_is_valid_branch_name(remote)))) return delegate();
     for (size_t i = 0; i < nwanted; i++) {
         selection *s = &wanted[i];
         char *ref = s->branch;
