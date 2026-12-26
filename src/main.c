@@ -203,10 +203,10 @@ SOURCE_COLD int main(int argc, char **argv) {
     }
     int ci = cmd < argc ? source_word_index(argv[cmd],
         "-h\0--help\0help\0-V\0--version\0version\0add\0dedupe\0doctor\0include\0gc\0attic\0prune\0"
-        "clone\0fetch\0push\0lane\0ls-remote\0switch\0status\0diff\0diff-tree\0ls-files\0rev-list\0log\0merge-base\0rev-parse\0"
-        "symbolic-ref\0show-ref\0check-ref-format\0cat-file\0show\0branch\0tag\0ls-tree\0for-each-ref\0") : -1;
-    if (ci > 12 && ci < 30) {
-        bool network = ci < 18;
+        "clone\0fetch\0push\0lane\0ls-remote\0for-each-ref\0switch\0status\0diff\0diff-tree\0ls-files\0rev-list\0log\0merge-base\0rev-parse\0"
+        "symbolic-ref\0show-ref\0check-ref-format\0cat-file\0show\0branch\0tag\0ls-tree\0") : -1;
+    if (ci > 12 && ci < 31) {
+        bool network = ci < 19;
         char path[SOURCE_PATH_MAX];
 #ifdef __APPLE__
         uint32_t size = sizeof(path);
@@ -242,7 +242,7 @@ SOURCE_COLD int main(int argc, char **argv) {
     argv += cmd - 1;
     argc -= cmd - 1;
 
-    if (ci >= 30) {
+    if (ci >= 31) {
         int show_rc = source_show_main(argv + 1);
         if (show_rc >= 0) return show_rc;
         argv[0] = "git";
