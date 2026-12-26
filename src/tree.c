@@ -157,7 +157,7 @@ static int parse_tree_items(const uint8_t *buf, size_t len, source_hash_alg alg,
         if (rawsz > len - pos || nlen == 0 || memchr(name, '/', nlen) != NULL || !source_path_is_safe(name, nlen)) {
             goto fail;
         }
-        if (!source_vec_grow((void **)&items, &cap, cnt + 1, sizeof(raw_tree_item), 64)) {
+        if (cnt == cap && !source_vec_grow((void **)&items, &cap, cnt + 1, sizeof(*items), 16)) {
             rc = SOURCE_ERR_NOMEM;
             goto fail;
         }
@@ -290,8 +290,7 @@ static int walk_tree_diff(
         if (prefix_len > 0) {
             path_buf[prefix_len] = '/';
         }
-        memcpy(path_buf + off, d->name, d->name_len);
-        path_buf[cplen] = '\0';
+        memcpy(path_buf + off, d->name, d->name_len + 1);
 
         if (d->mode == 040000u) {
             rc = walk_tree_diff(odb, src_idx, src_idx_matches_src_tree, matched_src_sub, &d->oid, path_buf, cplen, depth + 1, plan);
@@ -1090,7 +1089,7 @@ static int build_donor_map(oid_map *omap, const source_donor_wt *donors, size_t 
     return SOURCE_OK;
 }
 
-int source_plan_build(
+__attribute__((noinline)) int source_plan_build(
     const source_config *cfg,
     source_odb *odb,
     const char *common_dir,
@@ -1244,11 +1243,11 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
         int cmp = i == nl ? 1 : j == nr ? -1 : raw_tree_item_cmp(left + i, right + j);
         raw_tree_item *a = cmp <= 0 ? &left[i++] : NULL;
         raw_tree_item *b = cmp >= 0 ? &right[j++] : NULL;
-        if (a && b && a->mode == b->mode && source_oid_eq(&a->oid, &b->oid)) continue;
+        bool same_oid = a && b && source_oid_eq(&a->oid, &b->oid);
+        if (same_oid && a->mode == b->mode) continue;
         raw_tree_item *item = b ? b : a;
         size_t len = prefix + item->name_len;
-        if (len + 1 >= SOURCE_PATH_MAX || strchr(item->name, '/') ||
-            !source_path_is_safe(item->name, item->name_len)) {
+        if (len + 1 >= SOURCE_PATH_MAX) {
             rc = SOURCE_ERR_FORMAT;
             break;
         }
@@ -1267,7 +1266,7 @@ static int diff_walk(source_odb *odb, const source_oid *from, const source_oid *
         *change = (source_change){
             .kind = !a ? SOURCE_ADD : !b ? SOURCE_DELETE :
                     ((a->mode ^ b->mode) & 0170000) ? SOURCE_TYPE_CHANGE :
-                    source_oid_eq(&a->oid, &b->oid) ? SOURCE_MODE_CHANGE : SOURCE_MODIFY,
+                    same_oid ? SOURCE_MODE_CHANGE : SOURCE_MODIFY,
             .before = {.path = name, .path_len = (uint32_t)len},
             .after = {.path = name, .path_len = (uint32_t)len}
         };

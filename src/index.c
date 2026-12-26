@@ -30,24 +30,6 @@ static void copy_be32_10(void *dst, const void *src) {
     }
 }
 
-static int decode_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *val_out) {
-    if (*pos >= len) {
-        return SOURCE_ERR_FORMAT;
-    }
-    uint8_t c = buf[(*pos)++];
-    uint64_t val = (uint64_t)(c & 0x7fu);
-    while ((c & 0x80u) != 0u) {
-        if (*pos >= len || val >= (UINT64_MAX >> 7)) {
-            return SOURCE_ERR_FORMAT;
-        }
-        val += 1u;
-        c = buf[(*pos)++];
-        val = (val << 7) | (uint64_t)(c & 0x7fu);
-    }
-    *val_out = val;
-    return SOURCE_OK;
-}
-
 static uint8_t *encode_varint(uint64_t value, uint8_t buf[16], size_t *len_out) {
     size_t pos = 15;
     buf[pos] = (uint8_t)(value & 0x7fu);
@@ -83,7 +65,8 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
     memset(idx, 0, sizeof(*idx));
     idx->arena = (source_arena){.default_block_size = 262144};
 
-    source_buf prev_path = {0};
+    const char *prev_path = "";
+    size_t prev_len = 0;
     size_t rawsz = source_oid_rawsz(alg);
     struct stat st;
     int rc = source_mmap_readonly(path, 12 + rawsz, &idx->mmap_base, &idx->mmap_len, &st);
@@ -148,46 +131,44 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
             e->ext_flags = source_get_be16(buf + pos);
             pos += 2;
         }
-        uint64_t strip_len = 0;
-        if (ver >= 4 &&
-            (decode_varint(buf, end_data, &pos, &strip_len) != SOURCE_OK || strip_len > prev_path.len)) {
+        size_t prefix = 0;
+        if (ver == 4) {
+            uint64_t strip;
+            if (source_decode_varint(buf, end_data, &pos, &strip) || strip > prev_len) {
+                goto fail;
+            }
+            prefix = prev_len - (size_t)strip;
+        }
+        const char *suffix = (const char *)buf + pos;
+        const char *nul = memchr(suffix, 0, end_data - pos);
+        if (!nul) {
             goto fail;
         }
-        const uint8_t *nul = memchr(buf + pos, '\0', end_data - pos);
-        if (nul == NULL) {
+        size_t len = (size_t)(nul - suffix);
+        if (len >= SOURCE_PATH_MAX - prefix || prefix + len == 0) {
             goto fail;
         }
-        size_t plen = (size_t)(nul - (buf + pos));
-        if (ver < 4) {
-            if (plen == 0 || plen >= SOURCE_PATH_MAX) {
-                goto fail;
-            }
-            e->path = (const char *)(buf + pos);
-            e->path_len = (uint32_t)plen;
-            size_t entry_len = (pos - entry_start) + plen;
-            pos = entry_start + entry_len + (8 - (entry_len & 7u));
-            if (pos > end_data) {
-                goto fail;
-            }
-        } else {
-            prev_path.len -= (size_t)strip_len;
-            if (plen >= SOURCE_PATH_MAX || prev_path.len + plen == 0 || prev_path.len + plen >= SOURCE_PATH_MAX) {
-                goto fail;
-            }
-            char *stored;
-            if (source_buf_append(&prev_path, buf + pos, plen) != SOURCE_OK ||
-                (stored = source_arena_strndup(&idx->arena, prev_path.data, prev_path.len)) == NULL) {
+        e->path_len = (uint32_t)(prefix + len);
+        pos += len + 1;
+        if (ver == 4) {
+            char *stored = source_arena_alloc(&idx->arena, e->path_len + 1u, 1);
+            if (!stored) {
                 rc = SOURCE_ERR_NOMEM;
                 goto fail;
             }
-            pos = (size_t)(nul - buf) + 1;
-            e->path = stored;
-            e->path_len = (uint32_t)prev_path.len;
+            memcpy(stored, prev_path, prefix);
+            memcpy(stored + prefix, suffix, len + 1);
+            e->path = prev_path = stored;
+            prev_len = e->path_len;
+        } else {
+            e->path = suffix;
+            pos += (8 - ((pos - entry_start) & 7u)) & 7u;
+            if (pos > end_data) {
+                goto fail;
+            }
         }
     }
     idx->entries_end = pos;
-    source_buf_free(&prev_path);
-
     while (pos < end_data) {
         if (end_data - pos < 8) {
             goto fail;
@@ -209,7 +190,6 @@ int source_index_read(const char *path, source_hash_alg alg, source_index *idx) 
 
     return SOURCE_OK;
 fail:
-    source_buf_free(&prev_path);
     source_index_free(idx);
     return rc;
 }
@@ -313,42 +293,26 @@ struct ct_node {
     size_t name_len;
     size_t entry_count;
     source_oid tree_oid;
-    ct_node **children;
+    ct_node *children;
     size_t child_count;
     size_t child_cap;
 };
 
 static int ct_child_name_cmp(const void *va, const void *vb) {
-    const ct_node *a = *(const ct_node *const *)va;
-    const ct_node *b = *(const ct_node *const *)vb;
+    const ct_node *a = va, *b = vb;
     return source_plan_sort_cmp_paths(a->name, a->name_len, b->name, b->name_len);
-}
-
-static ct_node *ct_add_child(ct_node *parent, const char *name, size_t name_len, source_arena *arena) {
-    ct_node *ch = source_arena_alloc(arena, sizeof(ct_node), 8);
-    if (ch == NULL) {
-        return NULL;
-    }
-    memset(ch, 0, sizeof(*ch));
-    ch->name = name;
-    ch->name_len = name_len;
-    if (!source_vec_grow((void **)&parent->children, &parent->child_cap, parent->child_count + 1, sizeof(ct_node *), 8)) {
-        return NULL;
-    }
-    parent->children[parent->child_count++] = ch;
-    return ch;
 }
 
 static void ct_free_arrays(ct_node *node) {
     for (size_t i = 0; i < node->child_count; i++) {
-        ct_free_arrays(node->children[i]);
+        ct_free_arrays(&node->children[i]);
     }
     free(node->children);
 }
 
 static int ct_build_range(
     ct_node *node, const source_index_entry *entries, size_t count,
-    size_t start, size_t prefix, size_t depth, source_hash_alg alg, source_arena *arena
+    size_t start, size_t prefix, size_t depth, source_hash_alg alg
 ) {
     if (depth >= 256) {
         return SOURCE_ERR_UNSUPPORTED;
@@ -377,12 +341,13 @@ static int ct_build_range(
                 rc = SOURCE_ERR_UNSUPPORTED;
                 break;
             }
-            ct_node *child = ct_add_child(node, name, len, arena);
-            if (child == NULL) {
+            if (!source_vec_grow((void **)&node->children, &node->child_cap, node->child_count + 1, sizeof(ct_node), 4)) {
                 rc = SOURCE_ERR_NOMEM;
                 break;
             }
-            rc = ct_build_range(child, entries, count, i, prefix + len + 1, depth + 1, alg, arena);
+            ct_node *child = &node->children[node->child_count++];
+            *child = (ct_node){.name = name, .name_len = len};
+            rc = ct_build_range(child, entries, count, i, prefix + len + 1, depth + 1, alg);
             if (rc != SOURCE_OK) {
                 break;
             }
@@ -404,7 +369,7 @@ static int ct_build_range(
     }
     source_buf_free(&raw);
     if (node->child_count > 1) {
-        qsort(node->children, node->child_count, sizeof(ct_node *), ct_child_name_cmp);
+        qsort(node->children, node->child_count, sizeof(ct_node), ct_child_name_cmp);
     }
     return rc;
 }
@@ -415,7 +380,7 @@ static int ct_serialize(const ct_node *node, source_buf *out) {
         return SOURCE_ERR_NOMEM;
     }
     for (size_t i = 0; i < node->child_count; i++) {
-        int rc = ct_serialize(node->children[i], out);
+        int rc = ct_serialize(&node->children[i], out);
         if (rc != SOURCE_OK) {
             return rc;
         }
@@ -424,15 +389,12 @@ static int ct_serialize(const ct_node *node, source_buf *out) {
 }
 
 static int build_cache_tree_ext(const source_index_entry *entries, size_t count, source_hash_alg alg, source_buf *ext_out) {
-    source_arena arena = {.default_block_size = 65536};
-    ct_node root;
-    memset(&root, 0, sizeof(root));
-    int rc = ct_build_range(&root, entries, count, 0, 0, 0, alg, &arena);
+    ct_node root = {0};
+    int rc = ct_build_range(&root, entries, count, 0, 0, 0, alg);
     if (rc == SOURCE_OK) {
         rc = ct_serialize(&root, ext_out);
     }
     ct_free_arrays(&root);
-    source_arena_free(&arena);
     return rc;
 }
 
@@ -447,17 +409,9 @@ int source_index_write(
     if (version < 2 || version > 4 || count > UINT32_MAX) {
         return SOURCE_ERR_UNSUPPORTED;
     }
-    if (version < 3) {
-        for (size_t i = 0; i < count; i++) {
-            if (entries[i].ext_flags != 0) {
-                version = 3;
-                break;
-            }
-        }
-    }
     size_t rawsz = source_oid_rawsz(alg);
     source_buf out = {0};
-    size_t per_entry = 48 + rawsz + 24;
+    size_t per_entry = 72 + rawsz;
     if (count > (SIZE_MAX - 12) / per_entry) {
         return SOURCE_ERR_NOMEM;
     }
@@ -466,25 +420,24 @@ int source_index_write(
         return rc;
     }
 
-    uint8_t hdr[12];
-    source_put_be32(hdr, 0x44495243u);
-    source_put_be32(hdr + 4, (uint32_t)version);
-    source_put_be32(hdr + 8, (uint32_t)count);
-    (void)source_buf_append(&out, hdr, 12);
-
-    uint64_t zeros = 0;
+    out.len = 12;
     const char *prev_path = "";
     size_t prev_len = 0;
 
     for (size_t i = 0; i < count; i++) {
         const source_index_entry *e = &entries[i];
-        uint8_t fixed[40 + SOURCE_OID_MAX_RAWSZ + 4 + 16];
+        if (source_buf_reserve(&out, 44 + rawsz + 16 + (size_t)e->path_len) != SOURCE_OK) {
+            rc = SOURCE_ERR_NOMEM;
+            goto done;
+        }
+        uint8_t *fixed = (uint8_t *)out.data + out.len;
         copy_be32_10(fixed, &e->ctime_sec);
         memcpy(fixed + 40, e->oid.bytes, rawsz);
         uint16_t flags = (uint16_t)(e->path_len < SOURCE_CE_NAMEMASK ? e->path_len : SOURCE_CE_NAMEMASK);
         flags = (uint16_t)(flags | (e->flags & (SOURCE_CE_STAGEMASK | SOURCE_CE_VALID)));
         size_t flen = 40 + rawsz + 2;
         if (e->ext_flags != 0) {
+            if (version == 2) version = 3;
             flags = (uint16_t)(flags | SOURCE_CE_EXTENDED);
             source_put_be16(fixed + 40 + rawsz + 2, e->ext_flags);
             flen += 2;
@@ -505,14 +458,14 @@ int source_index_write(
             prev_len = e->path_len;
         }
         size_t pad = version < 4 ? (8 - ((flen + e->path_len) & 7u)) : 1u;
-        if (source_buf_append(&out, fixed, flen) != SOURCE_OK ||
-            source_buf_append(&out, e->path + common, e->path_len - common) != SOURCE_OK ||
-            source_buf_append(&out, &zeros, pad) != SOURCE_OK) {
-            rc = SOURCE_ERR_NOMEM;
-            goto done;
-        }
+        size_t tail = e->path_len - common;
+        memcpy(fixed + flen, e->path + common, tail);
+        memset(fixed + flen + tail, 0, pad);
+        out.len += flen + tail + pad;
     }
-
+    source_put_be32((uint8_t *)out.data, 0x44495243u);
+    source_put_be32((uint8_t *)out.data + 4, (uint32_t)version);
+    source_put_be32((uint8_t *)out.data + 8, (uint32_t)count);
     if (emit_cache_tree && count > 0) {
         size_t start = out.len;
         int tree_rc = source_buf_append(&out, "TREE\0\0\0\0", 8);

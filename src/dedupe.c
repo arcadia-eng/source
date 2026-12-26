@@ -66,7 +66,6 @@ typedef struct {
     bool trust_ctime;
     bool cow_ok;
     bool probe_reliable;
-    bool loaded;
     bool index_dirty;
     source_index index;
 } dedupe_wt;
@@ -159,12 +158,8 @@ static SOURCE_DEDUPE_NOINLINE void close_fd_pair(int fd, int dirfd, int root_fd)
 }
 
 static SOURCE_DEDUPE_NOINLINE void free_dedupe_wt(dedupe_wt *w) {
-    if (w->loaded) {
-        source_index_free(&w->index);
-    }
-    if (w->root_fd >= 0) {
-        close(w->root_fd);
-    }
+    source_index_free(&w->index);
+    close(w->root_fd);
     free(w->root_dir);
     free(w->git_dir);
     free(w->index_path);
@@ -321,14 +316,11 @@ static SOURCE_DEDUPE_NOINLINE int open_rel_nofollow(
         if (slen == 0 || slen > NAME_MAX) {
             goto fail;
         }
-        char *seg = source_strdup_n(p, slen);
-        if (seg == NULL) {
-            saved = ENOMEM;
-            goto fail;
-        }
+        char seg[NAME_MAX + 1];
+        memcpy(seg, p, slen);
+        seg[slen] = '\0';
         int next_fd = openat(dir_fd, seg, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         saved = errno;
-        free(seg);
         close_fd_pair(-1, dir_fd, root_fd);
         dir_fd = next_fd;
         if (dir_fd < 0) {
@@ -343,8 +335,7 @@ static SOURCE_DEDUPE_NOINLINE int open_rel_nofollow(
     if (leaf_out != NULL) {
         *leaf_out = p;
     }
-    int res;
-    res = leaf_flags < 0
+    int res = leaf_flags < 0
         ? fstatat(dir_fd, p, lstat_out, AT_SYMLINK_NOFOLLOW)
         : openat(dir_fd, p, leaf_flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (res < 0) {
@@ -1328,7 +1319,6 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
     char (*scratch)[SOURCE_PATH_MAX] = rs->scratch;
     struct stat st;
 
-    bool has_index_override = false;
     const char *env_idx = source_getenv_nonempty("GIT_INDEX_FILE");
     bool repo_ok = false;
     if (!env_idx && !source_repo_env()) {
@@ -1350,7 +1340,6 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
     if (repo_ok && env_idx != NULL) {
         static const char *const k_idx_argv[] = {"rev-parse", "--git-path", "index", NULL};
         repo_ok = run_git_resolve_one(rs, start_dir, k_idx_argv, env_idx, false, rs->index_override);
-        has_index_override = repo_ok;
     }
 
     if (!repo_ok) {
@@ -1361,7 +1350,7 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
     (void)source_config_load(repo->git_dir, repo->common_dir, repo->is_bare ? repo->git_dir : repo->top_level, NULL, &rs->base_cfg, NULL);
 
     size_t sort_start = 0;
-    if (!has_index_override && !rs->base_cfg.is_bare) {
+    if (!env_idx && !rs->base_cfg.is_bare) {
         const char *cw_argv[] = {"--git-dir", repo->common_dir, "config", "--get", "core.worktree", NULL};
         const char *cw_line = NULL;
         int cw_rc = 0;
@@ -1389,10 +1378,10 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
         sort_start = main_rc > 0 ? 1 : 0;
     }
     if (!repo->is_bare && repo->top_level[0] != '\0' &&
-        add_wt_unique(rs, repo->top_level, repo->git_dir, has_index_override ? rs->index_override : NULL) < 0) {
+        add_wt_unique(rs, repo->top_level, repo->git_dir, env_idx ? rs->index_override : NULL) < 0) {
         goto fail_oom;
     }
-    if (!has_index_override) {
+    if (!env_idx) {
         DIR *d = source_opendir_joined(repo->common_dir, "worktrees", scratch[0], SOURCE_PATH_MAX);
         if (d != NULL) {
             while (source_readdir_joined(d, scratch[0], scratch[1], SOURCE_PATH_MAX) != NULL) {
@@ -1504,7 +1493,6 @@ SOURCE_DEDUPE_COLD int source_dedupe_run(
             fatal_msg = "failed to read git index";
             break;
         }
-        wt->loaded = true;
         if (wt->index.has_split_or_sparse) {
             fatal_msg = "split or sparse index is not supported by src dedupe";
             break;
