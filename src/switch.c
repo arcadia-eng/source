@@ -12,7 +12,6 @@
 
 #include <errno.h>
 #include <signal.h>
-#include <stdalign.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
@@ -46,15 +45,14 @@ typedef struct {
     const source_repo *repo;
     const char *branch, *start;
     enum { SWITCH, CREATE, RESET, DETACH } mode;
-    char ref[SOURCE_PATH_MAX];
-    bool current;
-    char cwd[SOURCE_PATH_MAX];
-    char path[SWITCH_PATHS][SOURCE_PATH_MAX];
+    bool current, ignore_case;
     int index_fd, head_fd;
-    source_config_extra extra;
     source_oid head, target;
     directory *dirs;
-    bool ignore_case;
+    source_config_extra extra;
+    char path[SWITCH_PATHS][SOURCE_PATH_MAX];
+    char ref[SOURCE_PATH_MAX];
+    char cwd[SOURCE_PATH_MAX];
 } switch_state;
 
 __attribute__((noinline)) static int path_byte(unsigned char c) {
@@ -71,7 +69,7 @@ static int path_order(const void *a, const void *b, bool overlap) {
             y++;
         }
         int l = path_byte((unsigned char)*x++), r = path_byte((unsigned char)*y++);
-        if (overlap && l <= 1 && r <= 1 && (!l || !r)) return 0;
+        if (overlap && l + r <= 1) return 0;
         if (l != r || !l) return l - r;
     }
 }
@@ -147,15 +145,16 @@ static bool supported(const source_index_entry *e) {
     return indexable(e) && source_word_index_ci(leaf, ".gitattributes\0.gitmodules\0") < 0;
 }
 
-static const source_index_entry *tracked_path(const source_index *idx, const char *path, size_t len) {
+static const source_index_entry *tracked_path(const source_index *idx, const char *path, size_t len, size_t *index_pos) {
     size_t pos = source_index_lower_bound(idx, path, len);
+    if (index_pos) *index_pos = pos;
     if (pos == idx->count) return NULL;
     const source_index_entry *e = &idx->entries[pos];
     return e->path_len == len && !memcmp(e->path, path, len) ? e : NULL;
 }
 
 static bool attributes_safe(const char *path, const source_index *idx) {
-    const source_index_entry *tracked = idx ? tracked_path(idx, path, strlen(path)) : NULL;
+    const source_index_entry *tracked = idx ? tracked_path(idx, path, strlen(path), NULL) : NULL;
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT && !tracked;
     struct stat st;
@@ -195,8 +194,8 @@ static int open_parent(switch_state *state, const source_index *idx, source_diff
 #endif
         if (*p != '/') continue;
         size_t len = (size_t)(p - path);
-        if (tracked_path(idx, path, len)) return SOURCE_ERR_FALLBACK;
-        directory *next = source_arena_alloc(&diff->paths, sizeof(*next), alignof(directory));
+        if (tracked_path(idx, path, len, NULL)) return SOURCE_ERR_FALLBACK;
+        directory *next = source_arena_alloc(&diff->paths, sizeof(*next), _Alignof(directory));
         char *name = source_arena_strndup(&diff->paths, file->leaf, (size_t)(p - file->leaf));
         if (!next || !name) return SOURCE_ERR_NOMEM;
         int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
@@ -229,12 +228,10 @@ static int open_parent(switch_state *state, const source_index *idx, source_diff
 
 static int prepare(const source_index *idx, source_hash_alg alg, source_change *c, replacement *file) {
     const char *path = c->after.path;
-    size_t i = source_index_lower_bound(idx, path, c->after.path_len);
-    c->index_pos = i;
-    const source_index_entry *e = i < idx->count ? &idx->entries[i] : NULL;
+    const source_index_entry *e = tracked_path(idx, path, c->after.path_len, &c->index_pos);
     if (c->kind == SOURCE_ADD) {
         struct stat st;
-        if ((e && !strcmp(e->path, path)) || !fstatat(file->fd, file->leaf, &st, AT_SYMLINK_NOFOLLOW) ||
+        if (e || !fstatat(file->fd, file->leaf, &st, AT_SYMLINK_NOFOLLOW) ||
             errno != ENOENT) return SOURCE_ERR_FALLBACK;
         char prefix[SOURCE_PATH_MAX];
         size_t len = c->after.path_len;
@@ -244,7 +241,7 @@ static int prepare(const source_index *idx, source_hash_alg alg, source_change *
         if (lo < idx->count && !strncmp(idx->entries[lo].path, prefix, len)) return SOURCE_ERR_FALLBACK;
         return SOURCE_OK;
     }
-    if (!e || strcmp(e->path, path) || e->mode != c->before.mode ||
+    if (!e || e->mode != c->before.mode ||
         !source_oid_eq(&e->oid, &c->before.oid) || (e->flags & SOURCE_CE_VALID) ||
         e->ext_flags) return SOURCE_ERR_FALLBACK;
     if (!matches(file->fd, file->leaf, e, alg, &file->expected, idx)) {
@@ -254,10 +251,10 @@ static int prepare(const source_index *idx, source_hash_alg alg, source_change *
     return SOURCE_OK;
 }
 
-static bool donor_safe(const char *path) {
+static bool donor_safe(const source_index_entry *entry) {
     char buf[SOURCE_PATH_MAX];
-    if (!source_path_is_safe(path, strlen(path))) return false;
-    strcpy(buf, path);
+    if (!source_path_is_safe(entry->path, entry->path_len)) return false;
+    memcpy(buf, entry->path, entry->path_len + 1u);
     for (char *p = buf; *p; p++) {
 #ifdef __APPLE__
         if ((unsigned char)*p >= 128) return false;
@@ -275,7 +272,7 @@ static bool stage_file(source_odb *odb, source_change *c, replacement *file) {
     source_index_entry *entry = &c->after;
     const char *temp = file->temp;
     struct stat st;
-    if (c->donor && donor_safe(c->donor->path) &&
+    if (c->donor && donor_safe(c->donor) &&
         !lstat(c->donor->path, &st) && S_ISREG(st.st_mode) && (st.st_mode & 07777) == (entry->mode & 0777) &&
         !source_cow_clone_file_simple(c->donor->path, temp, (mode_t)(entry->mode & 0777))) {
         if (matches(AT_FDCWD, temp, entry, odb->hash_alg, &st, NULL)) {
@@ -452,8 +449,8 @@ static int rebuild_index(const switch_state *state, const source_index *idx,
     return rc;
 }
 
-static int update_index(const switch_state *state, const source_index *idx,
-                        const source_diff *diff, source_hash_alg alg) {
+static SWITCH_SETUP int update_index(const switch_state *state, const source_index *idx,
+                                     const source_diff *diff, source_hash_alg alg) {
     for (size_t j = 0; j < diff->count; j++) {
         source_change_kind kind = diff->items[j].kind;
         if (kind == SOURCE_ADD || kind == SOURCE_DELETE) return rebuild_index(state, idx, diff, alg);
@@ -599,6 +596,10 @@ static bool ref_path(char *path, const char *dir, const char *prefix, const char
     return true;
 }
 
+static void close_fd(int fd) {
+    if (fd >= 0) close(fd);
+}
+
 static bool regular_file(int fd) {
     struct stat st;
     return !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_nlink == 1;
@@ -652,62 +653,74 @@ static SWITCH_SETUP int plan_switch(switch_state *state, source_odb *odb, const 
     return preflight(state, odb, &from, &to, idx, diff);
 }
 
+typedef struct {
+    const char *action;
+    bool locked;
+    char prior[65], target[65];
+    char path[SOURCE_PATH_MAX], lock[SOURCE_PATH_MAX], log[SOURCE_PATH_MAX];
+} branch_update;
+
+static SWITCH_SETUP int lock_branch(const switch_state *state, source_hash_alg alg, branch_update *update) {
+    const source_repo *repo = state->repo;
+    bool create = state->mode == CREATE || state->mode == RESET;
+    if (!ref_path(update->path, repo->common_dir, "", state->ref) ||
+        snprintf(update->lock, SOURCE_PATH_MAX, "%s.lock", update->path) >= SOURCE_PATH_MAX) return SOURCE_ERR_FALLBACK;
+    int fd = create_lock(update->lock);
+    if (fd < 0) {
+        perror(update->lock);
+        return 1;
+    }
+    update->locked = true;
+    bool ready = !create || dprintf(fd, "%s\n", update->target) > 0;
+    if (close(fd) || !ready || source_read_symref_joined(repo->common_dir, state->ref, NULL, 0)) return SOURCE_ERR_FALLBACK;
+    source_oid current;
+    int found = source_refs_resolve_ref(repo->git_dir, repo->common_dir, alg, state->ref, &current);
+    if (!create) {
+        if (found || !source_oid_eq(&current, &state->target)) return SOURCE_ERR_FALLBACK;
+    } else {
+        if (!found && state->mode == CREATE) {
+            fprintf(stderr, "fatal: a branch named '%s' already exists\n", state->branch);
+            return 128;
+        }
+        if (found && (found != SOURCE_ERR_NOTFOUND || !access(update->path, F_OK) || errno != ENOENT ||
+            !source_scan_packed_refs(repo->common_dir, state->ref, 1, 0, NULL))) return SOURCE_ERR_FALLBACK;
+        if (found) source_oid_zero_hex(alg, update->prior);
+        else source_oid_to_hex(&current, update->prior);
+        update->action = found ? "Created from" : "Reset to";
+    }
+    return SOURCE_OK;
+}
+
 static int checkout(source_odb *odb, const source_index *idx, source_diff *diff, switch_state *state) {
     switch_work work = {.state = state, .odb = odb, .index = idx, .diff = diff};
-    int rc = SOURCE_ERR_FALLBACK;
     const source_repo *repo = state->repo;
     const char *log = state->path[HEAD_LOG];
-    char target_lock[SOURCE_PATH_MAX], branch_path[SOURCE_PATH_MAX], branch_log[SOURCE_PATH_MAX];
+    branch_update update;
+    update.locked = false;
+    update.action = NULL;
     int log_fd = -1, branch_fd = -1, guard = -1;
-    bool locked_target = false;
     source_buf ident = {0};
     char stage[] = ".source-XXXXXX";
     bool staged = false;
-    char old[65], target[65], prior[65];
+    char old[65];
     index_check check = {.index = idx, .alg = odb->hash_alg};
     pthread_t verifier;
     bool parallel = idx->mmap_len >= 262144 && !pthread_create(&verifier, NULL, verify_index, &check);
     if (!parallel) verify_index(&check);
     char sym[SOURCE_PATH_MAX];
-    rc = plan_switch(state, odb, idx, diff, sym);
+    int rc = plan_switch(state, odb, idx, diff, sym);
     if (rc || (!*sym && state->mode == DETACH && source_oid_eq(&state->head, &state->target))) goto done;
     rc = SOURCE_ERR_FALLBACK;
     source_oid_to_hex(&state->head, old);
-    source_oid_to_hex(&state->target, target);
-    bool create = state->mode == CREATE || state->mode == RESET;
-    const char *action = NULL;
+    source_oid_to_hex(&state->target, update.target);
     if (state->mode != DETACH) {
-        if (!ref_path(branch_path, repo->common_dir, "", state->ref) ||
-            snprintf(target_lock, sizeof(target_lock), "%s.lock", branch_path) >= SOURCE_PATH_MAX) goto done;
-        int fd = create_lock(target_lock);
-        if (fd < 0) {
-            perror(target_lock);
-            rc = 1;
-            goto done;
-        }
-        locked_target = true;
-        bool ready = !create || dprintf(fd, "%s\n", target) > 0;
-        if (close(fd) || !ready || source_read_symref_joined(repo->common_dir, state->ref, NULL, 0)) goto done;
-        source_oid current;
-        int found = source_refs_resolve_ref(repo->git_dir, repo->common_dir, odb->hash_alg, state->ref, &current);
-        if (!create) {
-            if (found || !source_oid_eq(&current, &state->target)) goto done;
-        } else {
-            if (!found && state->mode == CREATE) {
-                fprintf(stderr, "fatal: a branch named '%s' already exists\n", state->branch);
-                rc = 128;
-                goto done;
-            }
-            if (found && (found != SOURCE_ERR_NOTFOUND || !access(branch_path, F_OK) || errno != ENOENT ||
-                !source_scan_packed_refs(repo->common_dir, state->ref, 1, 0, NULL))) goto done;
-            if (found) source_oid_zero_hex(odb->hash_alg, prior);
-            else source_oid_to_hex(&current, prior);
-            action = found ? "Created from" : "Reset to";
-        }
+        rc = lock_branch(state, odb->hash_alg, &update);
+        if (rc) goto done;
+        rc = SOURCE_ERR_FALLBACK;
     }
     if (!committer_ident(&state->extra, &ident)) goto done;
     if (dprintf(state->head_fd, state->mode == DETACH ? "%s\n" : "ref: %s\n",
-                state->mode == DETACH ? target : state->ref) < 0) goto done;
+                state->mode == DETACH ? update.target : state->ref) < 0) goto done;
     if (diff->count) {
         work.files = calloc(diff->count, sizeof(*work.files));
         if (!work.files || !mkdtemp(stage)) goto done;
@@ -736,9 +749,9 @@ static int checkout(source_odb *odb, const source_index *idx, source_diff *diff,
     rc = 1;
     log_fd = open_log(state, log);
     if (log_fd == -2) goto done;
-    if (create && strcmp(prior, target)) {
-        if (!ref_path(branch_log, repo->common_dir, "logs/", state->ref)) goto done;
-        branch_fd = open_log(state, branch_log);
+    if (update.action && strcmp(update.prior, update.target)) {
+        if (!ref_path(update.log, repo->common_dir, "logs/", state->ref)) goto done;
+        branch_fd = open_log(state, update.log);
         if (branch_fd == -2) goto done;
     }
     if ((diff->count && run_phase(&work, INSTALL)) || cancelled) goto done;
@@ -752,8 +765,8 @@ static int checkout(source_odb *odb, const source_index *idx, source_diff *diff,
     int first = diff->count ? INDEX : HEAD_FILE;
     int slot = first;
     while (slot <= HEAD_FILE && !cancelled && !exchange(state, slot)) slot += 2;
-    if (slot <= HEAD_FILE || (create && (cancelled || rename(target_lock, branch_path)))) {
-        if (!cancelled) perror(slot <= HEAD_FILE ? state->path[slot] : branch_path);
+    if (slot <= HEAD_FILE || (update.action && (cancelled || rename(update.lock, update.path)))) {
+        if (!cancelled) perror(slot <= HEAD_FILE ? state->path[slot] : update.path);
         while ((slot -= 2) >= first) {
             if (exchange(state, slot)) {
                 fprintf(stderr, "cannot restore %s, original at %s\n", state->path[slot], state->path[slot + 1]);
@@ -762,20 +775,20 @@ static int checkout(source_odb *odb, const source_index *idx, source_diff *diff,
         }
         goto done;
     }
-    if (create) locked_target = false;
+    if (update.action) update.locked = false;
     rc = SOURCE_OK;
     for (int i = 0; i < 2; i++) {
         int fd = i ? log_fd : branch_fd;
         if (fd >= 0 && (!i || state->current) &&
-            dprintf(fd, "%s %s %s\tbranch: %s %s\n", prior, target, ident.data, action, state->start) < 0)
-            perror(i ? log : branch_log);
+            dprintf(fd, "%s %s %s\tbranch: %s %s\n", update.prior, update.target, ident.data, update.action, state->start) < 0)
+            perror(i ? log : update.log);
     }
     if (log_fd >= 0 && dprintf(log_fd, "%s %s %s\tcheckout: moving from %s to %s\n",
-            state->current ? target : old, target, ident.data, !strncmp(sym, "refs/heads/", 11) ? sym + 11 : old,
+            state->current ? update.target : old, update.target, ident.data, !strncmp(sym, "refs/heads/", 11) ? sym + 11 : old,
             state->branch ? state->branch : state->start) < 0) perror(log);
 done:
     if (parallel) pthread_join(verifier, NULL);
-    if (guard >= 0) close(guard);
+    close_fd(guard);
     if (staged && !rc) run_phase(&work, CLEAN);
     if (staged && rc) {
         for (size_t i = diff->count; i > 0;) {
@@ -791,9 +804,9 @@ done:
     }
     if (staged && rmdir(stage)) perror(stage);
     free(work.files);
-    if (locked_target) unlink(target_lock);
-    if (log_fd >= 0) close(log_fd);
-    if (branch_fd >= 0) close(branch_fd);
+    if (update.locked) unlink(update.lock);
+    close_fd(log_fd);
+    close_fd(branch_fd);
     source_buf_free(&ident);
     return rc;
 }
@@ -808,7 +821,7 @@ static SWITCH_SETUP bool switch_config(void) {
     };
     unsigned limit = (unsigned)(*count - '0');
     if (limit > sizeof(names) / sizeof(*names) || count[1]) return false;
-    static const char *const values[] = {"/dev/null", "false", "false", "0", "false", "true"};
+    static const char values[][sizeof("/dev/null")] = {"/dev/null", "false", "false", "0", "false", "true"};
     for (unsigned i = 0; i < limit; i++) {
         const char *key = getenv(names[i][0]);
         if (!key) return false;
@@ -831,8 +844,9 @@ static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, s
         !attributes_safe("/etc/gitattributes", NULL) ||
         source_path_join(attrs, sizeof(attrs), repo->common_dir, "info/attributes") ||
         !attributes_safe(attrs, NULL)) return false;
-    static const char *const states[] = {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply",
-                            "rebase-merge", "sequencer", "BISECT_LOG"};
+    static const char states[][sizeof("CHERRY_PICK_HEAD")] = {
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge", "sequencer", "BISECT_LOG"
+    };
     for (size_t i = 0; i < sizeof(states) / sizeof(*states); i++)
         if (source_joined_stat(repo->git_dir, states[i], NULL, false)) return false;
     state->ignore_case = cfg->ignore_case;
@@ -840,7 +854,9 @@ static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, s
     state->ignore_case = true;
 #endif
     if (cfg->hooks_path[0]) return !strcmp(cfg->hooks_path, "/dev/null");
-    static const char *const hooks[] = {"hooks/post-checkout", "hooks/reference-transaction", "hooks/post-index-change"};
+    static const char hooks[][sizeof("hooks/reference-transaction")] = {
+        "hooks/post-checkout", "hooks/reference-transaction", "hooks/post-index-change"
+    };
     for (size_t i = 0; i < sizeof(hooks) / sizeof(*hooks); i++)
         if (source_path_join(attrs, sizeof(attrs), repo->common_dir, hooks[i]) || !access(attrs, X_OK)) return false;
     return true;
@@ -865,7 +881,7 @@ static int native_switch(switch_state *state) {
                                             "GIT_CONFIG\0GIT_CONFIG_PARAMETERS\0") ||
         !switch_config() || source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, state) ||
         !getcwd(state->cwd, sizeof(state->cwd))) return SOURCE_ERR_FALLBACK;
-    static const char *const paths[SWITCH_PATHS] = {
+    static const char paths[SWITCH_PATHS][sizeof("index.lock")] = {
         [INDEX] = "index", [INDEX_LOCK] = "index.lock", [HEAD_LOCK] = "HEAD.lock",
         [HEAD_FILE] = "HEAD", [HEAD_LOG] = "logs/HEAD"
     };
@@ -892,7 +908,7 @@ static int native_switch(switch_state *state) {
     close(state->head_fd);
     if (state->path[HEAD_LOCK][0]) unlink(state->path[HEAD_LOCK]);
 unlock_index:
-    if (state->index_fd >= 0) close(state->index_fd);
+    close_fd(state->index_fd);
     if (state->path[INDEX_LOCK][0]) unlink(state->path[INDEX_LOCK]);
     return rc;
 }
@@ -912,7 +928,7 @@ static int interruptible_switch(switch_state *state) {
     return cancelled ? 128 + cancelled : rc;
 }
 
-int source_cmd_switch(int argc, char **argv) {
+SWITCH_SETUP int source_cmd_switch(int argc, char **argv) {
     bool quiet = false, json = false, delegate = false;
     switch_state state = {0};
     const char *options = "--json\0--\0--no-guess\0--no-recurse-submodules\0-q\0--quiet\0"
@@ -928,11 +944,11 @@ int source_cmd_switch(int argc, char **argv) {
         argv[out++] = arg;
         if (opt > 5) {
             if (state.mode || state.branch || (opt < 10 && argv[i + 1] && *argv[i + 1] == '-')) delegate = true;
-            state.mode = opt < 8 ? CREATE : opt < 10 ? RESET : DETACH;
+            state.mode = CREATE + (unsigned)(opt - 6) / 2;
         } else if (opt > 3) quiet = true;
         else if (opt == 1) options = "";
         else if (opt > 0) continue;
-        else if (*arg == '-' && strcmp(arg, "-")) delegate = true;
+        else if (*arg == '-' && arg[1]) delegate = true;
         else if (!state.branch && state.mode != DETACH) state.branch = arg;
         else if (state.mode && !state.start) state.start = arg;
         else delegate = true;
