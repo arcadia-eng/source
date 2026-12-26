@@ -18,13 +18,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#if defined(__clang__)
-#define SOURCE_MAIN_COLD __attribute__((minsize))
-#else
-#define SOURCE_MAIN_COLD
-#endif
-
-static SOURCE_MAIN_COLD void print_usage(void) {
+static SOURCE_COLD void print_usage(void) {
     puts(
         "Run Arcadia Source as 'src' or 'arcadia source'. Bash and zsh have a 'source' builtin.\n"
         "usage: src [-C <dir>] <cmd> [args]\n"
@@ -35,7 +29,7 @@ static SOURCE_MAIN_COLD void print_usage(void) {
     );
 }
 
-static SOURCE_MAIN_COLD bool opt_val(char ***arg, const char *name, const char **out) {
+static SOURCE_COLD bool opt_val(char ***arg, const char *name, const char **out) {
     const char *a = **arg;
     while (*name != '\0') {
         if (*a++ != *name++) {
@@ -53,7 +47,7 @@ static SOURCE_MAIN_COLD bool opt_val(char ***arg, const char *name, const char *
     return true;
 }
 
-static SOURCE_MAIN_COLD int delegate_cli_add(const source_add_opts *o, char **rest, const char *reason) {
+static SOURCE_COLD int delegate_cli_add(const source_add_opts *o, char **rest, const char *reason) {
     bool require_cow = o->require_cow;
     bool json_out = o->json_output;
     for (; *rest; rest++) {
@@ -73,7 +67,7 @@ static SOURCE_MAIN_COLD int delegate_cli_add(const source_add_opts *o, char **re
     source_exec_git_worktree(o->orig_argc, o->orig_argv);
 }
 
-static SOURCE_MAIN_COLD int parse_and_run_add(int argc, char **argv) {
+static SOURCE_COLD int parse_and_run_add(int argc, char **argv) {
     source_add_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.orig_argc = argc;
@@ -203,7 +197,9 @@ bad129: {
 }
 }
 
-SOURCE_MAIN_COLD int main(int argc, char **argv) {
+static int run_local(int ci, int argc, char **argv);
+
+SOURCE_COLD int main(int argc, char **argv) {
     for (int fd = 0; fd < 3; fd++) {
         if (fcntl(fd, F_GETFD) < 0 && open("/dev/null", O_RDWR) != fd) {
             return 128;
@@ -216,8 +212,8 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     int ci = cmd < argc ? source_word_index(argv[cmd],
         "-h\0--help\0help\0-V\0--version\0version\0add\0dedupe\0doctor\0include\0gc\0attic\0prune\0"
         "clone\0fetch\0push\0switch\0status\0diff\0lane\0rev-list\0log\0merge-base\0rev-parse\0"
-        "symbolic-ref\0show-ref\0check-ref-format\0") : -1;
-    if (ci > 12) {
+        "symbolic-ref\0show-ref\0check-ref-format\0cat-file\0show\0branch\0tag\0ls-tree\0") : -1;
+    if (ci > 12 && ci < 27) {
         bool network = ci < 16;
         char path[SOURCE_PATH_MAX];
 #ifdef __APPLE__
@@ -237,26 +233,24 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         execv(path, argv);
         return source_error(false, network ? "cannot execute src-net" : "cannot execute src-sync", 1);
     }
-    int argi = 1;
-    while (argi < cmd) {
+    for (int argi = 1; argi < cmd; argi++) {
         const char *dir = argv[argi][2] != '\0' ? argv[argi] + 2 : argv[++argi];
         if (dir == NULL) {
             return source_error(false, "No directory given for -C.", 129);
         }
-        argi++;
         if (dir[0] != '\0' && chdir(dir) != 0) {
             return source_error(false, strerror(errno), 128);
         }
     }
-    if (argi >= argc) {
+    if (cmd >= argc) {
         print_usage();
         return 1;
     }
-    argv[argi - 1] = argv[0];
-    argv += argi - 1;
-    argc -= argi - 1;
+    argv[cmd - 1] = argv[0];
+    argv += cmd - 1;
+    argc -= cmd - 1;
 
-    if (ci < 0 && (!strcmp(argv[1], "cat-file") || !strcmp(argv[1], "show"))) {
+    if (ci >= 27) {
         int show_rc = source_show_main(argv + 1);
         if (show_rc >= 0) return show_rc;
         argv[0] = "git";
@@ -296,6 +290,10 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
         }
         return 0;
     }
+    return run_local(ci, argc, argv);
+}
+
+static SOURCE_COLD __attribute__((noinline)) int run_local(int ci, int argc, char **argv) {
     if (ci == 6) {
         return parse_and_run_add(argc, argv);
     }

@@ -17,8 +17,9 @@ ENV.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C",
            GIT_COMMITTER_EMAIL="l@example.org", GIT_COMMITTER_DATE="1704293200 +0100")
 
 
-def run(cmd, *args, data=b""):
-    env = ENV if cmd == GIT else ENV | {"PATH": ""}
+def run(cmd, *args, data=b"", env=ENV):
+    if cmd != GIT:
+        env = env | {"PATH": ""}
     p = subprocess.run([cmd, *args], input=data, capture_output=True, env=env, close_fds=False)
     return p.returncode, p.stdout, p.stderr
 
@@ -29,9 +30,9 @@ def git(*args):
     return out.strip().decode()
 
 
-def parity(*args, data=b""):
-    want = run(GIT, *args, data=data)
-    got = run(SRC, *args, data=data)
+def parity(*args, data=b"", env=ENV):
+    want = run(GIT, *args, data=data, env=env)
+    got = run(SRC, *args, data=data, env=env)
     assert want == got, (args, repr(want)[:500], repr(got)[:500], got[2][:500])
 
 
@@ -50,6 +51,12 @@ def check(alg):
         f.write(b"next")
     git("commit", "-qam", "First line\nnext line\n\nBody")
     git("tag", "-a", "v1", "-m", "Release")
+    git("tag", "packed", base)
+    git("worktree", "add", "-q", "-b", "other", "linked", base)
+    git("branch", "feature/one", base)
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("update-ref", "refs/remotes/origin/alias", base)
+    git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
     names = ["HEAD", "HEAD^{tree}", "HEAD:sub/dir/file", "v1"]
     ids = [git("rev-parse", name) for name in names]
     bad = ["unknown", "0" * len(base), "HEAD:absent", "bad:sub", "HEAD:sub/dir/file/",
@@ -61,6 +68,27 @@ def check(alg):
     for packed in (False, True):
         if packed:
             git("gc", "--quiet")
+            git("branch", "-f", "feature/one", "HEAD")
+            git("branch", "feature/two", base)
+            git("tag", "-f", "packed", "HEAD")
+            git("symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/main")
+            git("tag", "build/one", base)
+            git("update-ref", "refs/remotes/origin/next", base)
+        for args in [(), ("--show-current",), ("-r",), ("--remotes",), ("-a",), ("--all",)]:
+            parity("branch", *args)
+        parity("-C", "linked", "branch")
+        for args in [(), ("-l",), ("--list",)]:
+            parity("tag", *args)
+        git("switch", "-q", "--detach")
+        parity("branch", "--show-current")
+        parity("branch", "-r")
+        assert run(SRC, "branch")[0] == 127
+        git("switch", "-q", "main")
+        for args in [("HEAD",), ("-d", "HEAD"), ("--name-only", "HEAD"), ("-z", "HEAD:sub"),
+                     ("-r", "-z", "HEAD"), ("-r", "-t", "--name-only", "-z", "HEAD"),
+                     ("-r", "-d", "HEAD"), ("-r", "HEAD", "sub/dir"), ("v1", "sub/dir/file"),
+                     ("-r", "--name-only", "HEAD", "sub/dir/"), ("HEAD", "missing")]:
+            parity("ls-tree", *args)
         for option in ("--batch-check", "--batch"):
             parity("cat-file", option, data=data)
         for rev in names + bad[:3]:
@@ -73,8 +101,19 @@ def check(alg):
         parity("show", "-s")
         for fmt in ("raw", "oneline", "%H", "%s", "%H %s"):
             parity("show", "--no-patch", "--format=" + fmt, "main")
-        for args in [("show", "-s", "--format=%an %P"), ("cat-file", "--batch", "--buffer")]:
-            assert run(SRC, *args)[0] == 127, args
+        for args in [("show", "-s", "--format=%an %P"), ("cat-file", "--batch", "--buffer"),
+                     ("branch", "-v"), ("branch", "--list", "feature/*"), ("branch", "new"),
+                     ("tag", "new"), ("tag", "-d", "v1"), ("ls-tree", "-r", "HEAD")]:
+            assert run(SRC, *args)[:2] == (127, b""), args
+
+    pairs = [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"), ("maintenance.auto", "false"),
+             ("gc.auto", "0"), ("core.quotepath", "false"), ("core.lockfilePid", "true")]
+    sandbox = {"GIT_CONFIG_COUNT": str(len(pairs))}
+    for i, (key, value) in enumerate(pairs):
+        sandbox[f"GIT_CONFIG_KEY_{i}"] = key
+        sandbox[f"GIT_CONFIG_VALUE_{i}"] = value
+    for args in [("branch", "--show-current"), ("branch", "-a"), ("tag",), ("ls-tree", "-r", "--name-only", "-z", "HEAD")]:
+        parity(*args, env=ENV | sandbox)
 
 
 for algorithm in ("sha1", "sha256"):
