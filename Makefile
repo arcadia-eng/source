@@ -16,12 +16,9 @@ STRIP_BINARY ?= yes
 
 ifeq ($(UNAME_S),Linux)
   LDLIBS := -lpthread
-  STRIP_FLAGS := --strip-all -R .comment
-  REL_GC_CFLAGS := -flto -fno-plt -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
-  REL_GC_LDFLAGS := -flto -Wl,--gc-sections,-z,now,-z,max-page-size=4096
-  ifeq ($(findstring clang,$(shell $(CC) --version)),)
-    REL_GC_LDFLAGS += -flto-partition=one
-  endif
+  STRIP_FLAGS := --strip-all -R .comment $(filter --strip-section-headers,$(shell $(STRIP) --help))
+  REL_GC_CFLAGS := -flto -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
+  REL_GC_LDFLAGS := -flto -Wl,--gc-sections -Wl,-z,max-page-size=4096
   COLD_OPT_FLAGS := $(shell printf 'int x;\n' | $(CC) -Oz -Werror -x c -fsyntax-only - 2>/dev/null && printf '%s' -Oz || printf '%s' -Os)
   HOT_TARGETS = src/hash.o src/inflate.o src/tree.o src/odb.o src/index.o src/cow_linux.o
 else ifeq ($(UNAME_S),Darwin)
@@ -88,13 +85,13 @@ bin:
 	mkdir -p bin
 
 $(SYNC_TARGET): $(SYNC_OBJS) $(CORE_OBJS) | bin
-	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
 endif
 
 $(TARGET): $(OBJS) | $(SYNC_TARGET) bin
-	$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
 endif
