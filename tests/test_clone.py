@@ -1,4 +1,6 @@
+import gzip
 import http.server
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -77,6 +79,7 @@ class Upload(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def reply(self, option, kind, data=b""):
+        self.server.requests += 1
         name, fault = self.path.split("/")[1:3]
         protocol = "" if fault == "v0" else self.headers.get("Git-Protocol", "")
         body = subprocess.check_output(["git", "upload-pack", option, root / name], input=data,
@@ -99,19 +102,73 @@ class Upload(http.server.BaseHTTPRequestHandler):
         self.reply("--advertise-refs", "advertisement")
 
     def do_POST(self):
-        self.reply("--stateless-rpc", "result", self.rfile.read(int(self.headers["Content-Length"])))
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.headers.get("Content-Encoding") == "gzip":
+            data = gzip.decompress(data)
+        self.reply("--stateless-rpc", "result", data)
 
     def log_message(self, *args):
         pass
 
 
 def native(url, dest, *args, status=0):
-    path = "" if isinstance(url, Path) or any(a.startswith(("--depth", "--origin")) for a in args) else str(guard)
+    path = "" if isinstance(url, Path) or any(a.startswith(("--depth", "--origin", "--filter")) for a in args) else str(guard)
     p = subprocess.run([src, "-C", root, "clone", "-q", *args, url, dest], timeout=20,
                        env=dict(os.environ, PATH=path, GIT_EXEC_PATH=str(guard)))
     assert not denied.exists(), denied.read_text()
     assert p.returncode == status, (args, p.returncode)
     assert not list(root.glob(".src-clone-*"))
+
+
+def partial_clones(source, url, fmt):
+    def delegated(name, *flags):
+        dest = root / f"{name}-{fmt}"
+        result = subprocess.check_output([src, "clone", "--json", "-q", *flags, url, dest], timeout=20)
+        assert json.loads(result) == {"outcome": "delegated", "exit_code": 0}
+        assert git(dest, "rev-parse", "HEAD") == git(source, "rev-parse", "HEAD")
+        assert not list(root.glob(".src-clone-*"))
+        return dest
+
+    delegated("no-support", "--filter=blob:none", "-n")
+    git(source, "config", "uploadpack.allowFilter", "true")
+    delegated("limit", "--filter=blob:limit=1k", "-n")
+    checkout = delegated("checkout", "--filter=blob:none")
+    assert (checkout / "dir/run").read_bytes() == b"second\n"
+    cases = (
+        ("blob:none", "origin", ("--filter=blob:none", "--no-checkout")),
+        ("blob:none", "origin", ("--filter=blob:none", "--bare")),
+        ("tree:0", "upstream", ("--filter", "tree:0", "-n", "-o", "upstream")),
+        ("tree:0", "origin", ("--filter=tree:0", "--bare")),
+        ("blob:none", "origin", ("--filter=blob:none", "--depth=1", "-n")),
+        ("blob:none", "upstream", ("--filter=blob:none", "--depth=1", "--bare", "--origin=upstream")),
+    )
+    for i, (spec, origin, flags) in enumerate(cases):
+        dest = root / f"partial-{fmt}-{i}"
+        native(url, dest, *flags)
+        requests = server.requests
+        bare = "--bare" in flags
+        metadata = dest if bare else dest / ".git"
+        pack = metadata / "objects/pack"
+        packs = list(pack.glob("*.pack"))
+        assert packs and all(p.with_suffix(".idx").is_file() and p.with_suffix(".promisor").read_bytes() == b""
+                             for p in packs)
+        assert bare or not (metadata / "index").exists()
+        settings = config(dest)
+        assert "core.repositoryformatversion=1" in settings
+        assert f"extensions.partialclone={origin}" in settings
+        assert f"remote.{origin}.promisor=true" in settings
+        assert f"remote.{origin}.partialclonefilter={spec}" in settings
+        assert git(dest, "rev-parse", "--show-object-format") == fmt
+        git(dest, "fsck", "--strict")
+        git(dest, "rev-list", "--all", "--objects", "--missing=allow-promisor")
+        missing = git(source, "rev-parse", "HEAD^{tree}" if spec == "tree:0" else "HEAD:dir/run")
+        assert "?" + missing in git(dest, "rev-list", "--all", "--objects", "--missing=print").splitlines()
+        limit = ("-1",) if "--depth=1" in flags else ()
+        assert git(dest, "log", "--oneline") == git(source, "log", "--oneline", *limit)
+        assert server.requests == requests
+        assert subprocess.check_output(["git", "-C", dest, "show", "HEAD:dir/run"]) == b"second\n"
+        assert server.requests > requests
+    git(source, "config", "--unset", "uploadpack.allowFilter")
 
 
 with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upload) as server:
@@ -127,6 +184,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
         shim.write_text(f'#!/bin/sh\necho "$0 $*" >> "{denied}"\nexit 91\n')
         shim.chmod(0o755)
     (guard / "git-upload-pack").symlink_to(Path(git(root, "--exec-path")) / "git-upload-pack")
+    server.requests = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     for fmt in ("sha1", "sha256"):
@@ -198,6 +256,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
         assert git(tag, "show-ref") == git(source, "show-ref", "--tags", "v1", "release")
         assert git(tag, "config", "remote.origin.fetch") == "+refs/tags/release:refs/tags/release"
         assert (tag / "dir/run").read_text() == "first\n"
+        partial_clones(source, url, fmt)
         local_clones(source, fmt)
     for invalid in ("", "-bad", "a..b", "a:b", "a.lock", "a\nb"):
         native(source, root / "invalid", "-o", invalid, status=128)

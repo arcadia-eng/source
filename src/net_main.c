@@ -74,6 +74,7 @@ static const char *mapping, *pattern, *tracking_map;
 static bool force, map_force, tag_pattern, prune_tags, prune;
 static enum { DEFAULT, ENABLE, DISABLE } prune_option;
 bool source_fetch_append;
+const char *source_clone_filter;
 static char **git_args;
 static enum { FOLLOW_TAGS, NO_TAGS, ALL_TAGS } tag_mode;
 bool source_hooks_disabled;
@@ -651,8 +652,8 @@ static int save_advert(void *ctx, const uint8_t *data, size_t size) {
 }
 
 static bool exchange(int fd, source_buf *advert) {
-    if (!reader.conn) {
-        if (source_net_connect(&reader.conn, &endpoint, NULL, TIMEOUT)) return false;
+    if (!reader.conn || source_clone_filter) {
+        if (!reader.conn && source_net_connect(&reader.conn, &endpoint, NULL, TIMEOUT)) return false;
         source_buf_reset(advert);
         if (source_net_http(reader.conn, NULL, save_advert, advert, TIMEOUT)) return false;
     }
@@ -778,7 +779,7 @@ static bool connect_remote(const char *key) {
     if (!runtime_dir(dir, sizeof dir)) return false;
     if (endpoint.scheme > SOURCE_NET_HTTPS)
         return !source_net_connect(&reader.conn, &endpoint, str("%s/ssh-%.32s", dir, key), TIMEOUT);
-    reader.peer = connect_http(dir, str("fetch-%.24s", key));
+    reader.peer = connect_http(dir, str("%s-%.24s", source_clone_filter ? "filter" : "fetch", key));
     return reader.peer >= 0;
 }
 
@@ -848,15 +849,18 @@ static int capabilities(bool cloning) {
     if (n == 30 && !memcmp(line, "# service=git-upload-pack\n", 26) && !packet(false)) n = packet(true);
     if (n < 0) return ERROR;
     if (n != 14 || memcmp(line, "version 2\n", 10)) return DELEGATE;
-    bool refs = false, fetch = false, match = alg == SOURCE_HASH_SHA1;
+    bool refs = false, fetch = false, filter = false, match = alg == SOURCE_HASH_SHA1;
     while ((n = packet(false)) > 4) {
         char *value = strchr(line, '=');
         if (value) *value++ = 0;
         if (eq(line, "ls-refs")) refs = true;
         if (eq(line, "fetch")) {
             fetch = true;
-            while (value)
-                if (eq(strsep(&value, " "), "shallow")) supports_shallow = true;
+            while (value) {
+                const char *feature = strsep(&value, " ");
+                if (eq(feature, "shallow")) supports_shallow = true;
+                if (eq(feature, "filter")) filter = true;
+            }
         }
         if (eq(line, "object-format")) {
             format_advertised = true;
@@ -866,6 +870,7 @@ static int capabilities(bool cloning) {
     }
     if (n || !response_end()) return ERROR;
     if ((depth || shallow.len) && !supports_shallow) return DELEGATE;
+    if (source_clone_filter && !filter) return DELEGATE;
     return refs && fetch && match ? UNCHANGED : DELEGATE;
 }
 
@@ -1145,7 +1150,14 @@ static bool receive_pack(void) {
         source_pack_writer_abort(writer);
         return false;
     }
-    if (source_pack_writer_finish(writer, &odb, NULL, NULL)) return false;
+    source_oid pack;
+    uint32_t objects = 0;
+    if (source_pack_writer_finish(writer, &odb, &pack, &objects)) return false;
+    if (source_clone_filter && objects) {
+        char hex[SOURCE_OID_MAX_HEXSZ + 1];
+        source_oid_to_hex(&pack, hex);
+        if (source_write_file_atomic(str("%s/pack/pack-%s.promisor", odb.objects_dir, hex), "", 0, 0666)) return false;
+    }
     source_odb_close(&odb);
     return !source_odb_open(&odb, repo.common_dir, alg);
 }
@@ -1166,6 +1178,7 @@ static bool download(Result *r, size_t first, advertised *follow, bool deepen) {
                 emit("thin-pack", "");
                 if (quiet || json) emit("no-progress", "");
                 if (follow) emit("include-tag", "");
+                if (source_clone_filter) emit("filter ", source_clone_filter);
                 for (size_t j = 0; j < shallow.len; j++) emit_oid("shallow ", shallow.ids + j);
                 if (deepen) emit("deepen ", str("%d", depth));
                 need_pack = true;
@@ -1552,6 +1565,12 @@ static int run(int argc, char **argv) {
                 if (depth) return 129;
                 unshallow = true;
                 depth = INT_MAX;
+            } else if (cloning && (eq(a, "--filter") || !strncmp(a, "--filter=", 9))) {
+                const char *value = a + 8;
+                if (*value) value++;
+                else if (i + 1 < argc) value = git_args[out++] = argv[++i];
+                if (source_clone_filter || (!eq(value, "blob:none") && !eq(value, "tree:0"))) unsupported = true;
+                source_clone_filter = value;
             } else if (cloning && !strncmp(a, "--branch=", 9)) c.branch = a + 9;
             else if (cloning && (eq(a, "-o") || eq(a, "--origin") || !strncmp(a, "--origin=", 9))) {
                 if (!strchr(a, '=')) {
@@ -1595,7 +1614,9 @@ static int run(int argc, char **argv) {
     }
     signal(SIGPIPE, SIG_IGN);
     if (cloning) {
-        if (unsupported || !remote || !parse_endpoint(remote) || !clone_config(dest, c.bare)) return delegate();
+        if (unsupported || !remote || !parse_endpoint(remote) ||
+            (source_clone_filter && ((!c.skip && !c.bare) || endpoint.scheme == SOURCE_NET_LOCAL)) ||
+            !clone_config(dest, c.bare)) return delegate();
         c.json = json;
         c.tracking = str("refs/remotes/%s/", c.origin);
         int rc = source_cmd_clone(&c, &endpoint, dest, repo.common_dir);
