@@ -10,11 +10,10 @@ typedef enum {
 } source_net_scheme;
 
 typedef struct {
-    const char *url;
+    const char *url, *authority, *path;
     source_net_scheme scheme;
     char host[256];
     char port[16];
-    char path[SOURCE_PATH_MAX];
     char user[128];
 } source_net_url;
 

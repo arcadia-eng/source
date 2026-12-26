@@ -19,6 +19,9 @@ ifeq ($(UNAME_S),Linux)
   STRIP_FLAGS := --strip-all -R .comment $(filter --strip-section-headers,$(shell $(STRIP) --help))
   REL_GC_CFLAGS := -flto -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
   REL_GC_LDFLAGS := -flto -Wl,--gc-sections -Wl,-z,max-page-size=4096
+  ifeq ($(findstring clang,$(shell $(CC) --version)),)
+    SYNC_LDFLAGS := -flto-partition=one
+  endif
   COLD_OPT_FLAGS := $(shell printf 'int x;\n' | $(CC) -Oz -Werror -x c -fsyntax-only - 2>/dev/null && printf '%s' -Oz || printf '%s' -Os)
   HOT_TARGETS = src/hash.o src/inflate.o src/tree.o src/odb.o src/index.o src/cow_linux.o
 else ifeq ($(UNAME_S),Darwin)
@@ -27,6 +30,9 @@ else ifeq ($(UNAME_S),Darwin)
   REL_GC_CFLAGS := -flto -fomit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables -fvisibility=hidden
   REL_GC_LDFLAGS := -flto -Wl,-dead_strip
   ifneq ($(filter arm64-%,$(shell $(CC) $(ARCH_FLAGS) -dumpmachine)),)
+    SYNC_LDFLAGS := -Wl,-mllvm,-homogeneous-prolog-epilog,-no_compact_unwind
+    SYNC_LDFLAGS += -Wl,-mllvm,-global-merge-on-const,-mllvm,-machine-outliner-reruns=1
+    SYNC_LDFLAGS += -Wl,-mllvm,-split-spill-mode=size,-mllvm,-regalloc-csr-first-time-cost=1
     REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__cstring,__DATA_CONST,__cstring
     REL_GC_LDFLAGS += -Wl,-rename_section,__TEXT,__const,__DATA_CONST,__const,-no_function_starts
   else
@@ -85,7 +91,7 @@ bin:
 	mkdir -p bin
 
 $(SYNC_TARGET): $(SYNC_OBJS) $(CORE_OBJS) | bin
-	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(if $(GC_LDFLAGS),$(SYNC_LDFLAGS)) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
 endif

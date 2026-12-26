@@ -35,10 +35,6 @@ struct source_net_conn {
     bool reused;
 };
 
-static const char *default_port(source_net_scheme scheme) {
-    return scheme == SOURCE_NET_HTTP ? "80" : scheme == SOURCE_NET_HTTPS ? "443" : "";
-}
-
 static bool copy_part(char *out, size_t cap, const char *start, const char *end) {
     size_t n = (size_t)(end - start);
     if (!n || n >= cap || *start == '-') return false;
@@ -66,7 +62,7 @@ int source_net_parse_url(const char *url, source_net_url *u) {
     if (!url || !u || unsafe(url) || strpbrk(url, "?#")) return SOURCE_ERR_FORMAT;
     *u = (source_net_url){.url = url};
     const char *end = url + strlen(url);
-    if (!*url || *url == '-' || (size_t)(end - url) >= sizeof u->path) return SOURCE_ERR_FORMAT;
+    if (!*url || *url == '-' || (size_t)(end - url) >= SOURCE_PATH_MAX) return SOURCE_ERR_FORMAT;
     const char *p = strstr(url, "://");
     bool scp = !p && url[strcspn(url, ":/")] == ':';
     if (scp || !strncasecmp(url, "ssh://", 6)) u->scheme = SOURCE_NET_SSH;
@@ -75,10 +71,11 @@ int source_net_parse_url(const char *url, source_net_url *u) {
     else {
         if (p && strncasecmp(url, "file:///", 8)) return SOURCE_ERR_FORMAT;
         u->scheme = SOURCE_NET_LOCAL;
-        strcpy(u->path, p ? p + 3 : url);
+        u->path = p ? p + 3 : url;
         return SOURCE_OK;
     }
     p = scp ? url : p + 3;
+    u->authority = p;
     const char *path = strchr(p, scp ? ':' : '/');
     if (!path) path = end;
     const char *at = memchr(p, '@', (size_t)(path - p));
@@ -98,7 +95,7 @@ int source_net_parse_url(const char *url, source_net_url *u) {
         port = p + strcspn(p, ":/");
         if (!copy_part(u->host, sizeof u->host, p, port) || !safe_name(u->host)) return SOURCE_ERR_FORMAT;
     }
-    if (port == path) strcpy(u->port, default_port(u->scheme));
+    if (port == path) strcpy(u->port, u->scheme == SOURCE_NET_HTTP ? "80" : u->scheme == SOURCE_NET_HTTPS ? "443" : "");
     else {
         if (*port != ':' || !copy_part(u->port, sizeof u->port, port + 1, path) ||
             u->port[strspn(u->port, "0123456789")]) return SOURCE_ERR_FORMAT;
@@ -108,7 +105,7 @@ int source_net_parse_url(const char *url, source_net_url *u) {
     }
     path += scp;
     if (u->scheme == SOURCE_NET_SSH && !safe_path(path)) return SOURCE_ERR_FORMAT;
-    strcpy(u->path, path);
+    u->path = path;
     return SOURCE_OK;
 }
 
@@ -501,14 +498,12 @@ typedef int (*sink_fn)(void *, const uint8_t *, size_t);
 static int send_request(source_net_conn *c, const source_buf *request) {
     const source_net_url *u = &c->url;
     source_buf b = {0};
-    bool ipv6 = strchr(u->host, ':') != NULL;
-    bool port = strcmp(u->port, default_port(u->scheme)) != 0;
     int rc = SOURCE_ERR_NOMEM;
-    if (!source_buf_appendf(&b, "%s %.*s/%s HTTP/1.1\r\nHost: %s%s%s%s%s\r\nUser-Agent: git/source\r\n"
+    if (!source_buf_appendf(&b, "%s %.*s/%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: git/source\r\n"
                             "Git-Protocol: version=2\r\nConnection: keep-alive\r\n%s",
                             request ? "POST" : "GET", (int)source_path_trim_len(u->path), u->path,
                             request ? "git-upload-pack" : "info/refs?service=git-upload-pack",
-                            ipv6 ? "[" : "", u->host, ipv6 ? "]" : "", port ? ":" : "", port ? u->port : "",
+                            (int)(u->path - u->authority), u->authority,
                             c->auth.len ? c->auth.data : "") &&
         (!request || !source_buf_appendf(&b, "Content-Type: application/x-git-upload-pack-request\r\nContent-Length: %zu\r\n", request->len)) &&
         !source_buf_append_str(&b, "\r\n")) {
