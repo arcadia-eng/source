@@ -834,24 +834,8 @@ static bool record_v2(source_buf *out, const Path *p, const char *name, char end
     size_t n = strlen(name);
     if (source_buf_reserve(out, 4 * n + 3))
         return false;
-    char *start = out->data + out->len, *q = start + 1;
-    for (const unsigned char *s = (const unsigned char *)name; *s; s++) {
-        unsigned c = *s;
-        if (c == '"' || c == '\\' || (c >= 7 && c <= 13)) {
-            *q++ = '\\';
-            *q++ = c < 32 ? "abtnvfr"[c - 7] : (char)c;
-        } else if (c < 32 || c == 127 || (quote_path && c >= 128)) {
-            q += snprintf(q, 5, "\\%03o", c);
-        } else
-            *q++ = (char)c;
-    }
-    if (q == start + n + 1) {
-        memcpy(start, name, n);
-        q--;
-    } else
-        *start = *q++ = '"';
-    *q++ = end;
-    out->len = (size_t)(q - out->data);
+    out->len += source_quote_path(out->data + out->len, name, 0, quote_path);
+    out->data[out->len++] = end;
     return true;
 }
 
@@ -1342,7 +1326,8 @@ SOURCE_COLD int main(int argc, char **argv) {
     char **args = argv + i;
     bool history = source_word_index_ci(*args,
         "rev-list\0log\0merge-base\0rev-parse\0symbolic-ref\0show-ref\0check-ref-format\0") >= 0;
-    bool diff = !strcmp(*args, "diff"), json = false, fast = true;
+    bool tree = !strcmp(*args, "diff-tree");
+    bool diff = tree || !strcmp(*args, "diff"), json = false, fast = true;
     if (!history && !diff && strcmp(*args, "status"))
         return source_fetch_main(argc - i + 1, args - 1);
     const char *params = getenv("GIT_CONFIG_PARAMETERS");
@@ -1359,9 +1344,11 @@ SOURCE_COLD int main(int argc, char **argv) {
         goto delegate;
     }
     if (diff) {
-        int diff_result = source_diff_main(args, query);
+        if (!source_safe_config_keys(false)) goto delegate;
+        int diff_result = source_diff_main(args, query, tree, raw_paths);
         if (diff_result >= 0)
             return diff_result;
+        if (tree) goto delegate;
     }
 
     char mode = 0, flags = 0;
