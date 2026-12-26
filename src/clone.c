@@ -15,6 +15,8 @@
 #define HEADS "refs/heads/"
 #define TAGS "refs/tags/"
 
+extern const char *source_clone_filter;
+
 static int compare_refs(const void *a, const void *b) {
     const source_fetch_ref_update *x = a, *y = b;
     return strcmp(x->remote_ref, y->remote_ref);
@@ -251,14 +253,21 @@ static int setup(source_clone *c, source_buf *b, const char *dir, const char *ur
     char probe[SOURCE_PATH_MAX];
     bool ignore_case = !source_path_join(probe, sizeof probe, dir, "OBJECTS") && !access(probe, F_OK);
     bool sha256 = c->odb->hash_alg == SOURCE_HASH_SHA256;
+    bool extensions = sha256 || source_clone_filter;
     const char *pattern = c->single ? c->branch : "*";
     if (source_buf_appendf(b, "[core]\n\trepositoryformatversion = %d\n\tfilemode = true\n\tbare = %s\n%s%s"
 #ifdef __APPLE__
                            "\tprecomposeunicode = true\n"
 #endif
-                           "%s[remote \"%s\"]\n\turl = %s\n", sha256, c->bare ? "true" : "false",
+                           "%s%s", extensions, c->bare ? "true" : "false",
                            c->bare ? "" : "\tlogallrefupdates = true\n", ignore_case ? "\tignorecase = true\n" : "",
-                           sha256 ? "[extensions]\n\tobjectformat = sha256\n" : "", c->origin, url)) return -1;
+                           extensions ? "[extensions]\n" : "", sha256 ? "\tobjectformat = sha256\n" : "")) return -1;
+    if (source_clone_filter && source_buf_appendf(b, "\tpartialclone = %s\n", c->origin)) return -1;
+    if (c->bare && source_clone_filter && !strcmp(source_clone_filter, "tree:0") &&
+        source_buf_append_str(b, "[log]\n\tmailmap = false\n")) return -1;
+    if (source_buf_appendf(b, "[remote \"%s\"]\n\turl = %s\n", c->origin, url)) return -1;
+    if (source_clone_filter && source_buf_appendf(b, "\tpromisor = true\n\tpartialclonefilter = %s\n", source_clone_filter))
+        return -1;
     bool detached = c->tip && c->tip->is_tag;
     if (!c->bare) {
         if (detached && c->single) {

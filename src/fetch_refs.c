@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 extern bool source_fetch_append;
+extern const char *source_clone_filter;
 bool source_fetch_is_shallow(const source_oid *oid);
 bool source_fetch_publish_shallow(void);
 bool source_is_ancestor(source_odb *odb, const source_oid *old, const source_oid *tip);
@@ -27,7 +28,13 @@ typedef struct {
     size_t count, limit;
 } have_list;
 
+static bool promised(source_obj_type type) {
+    return source_clone_filter && (type == SOURCE_OBJ_BLOB ||
+           (type == SOURCE_OBJ_TREE && !strcmp(source_clone_filter, "tree:0")));
+}
+
 static bool has_type(source_odb *odb, const source_oid *oid, source_obj_type want) {
+    if (promised(want)) return true;
     source_obj_type type;
     return !source_odb_read_header(odb, oid, &type) && type == want;
 }
@@ -226,7 +233,7 @@ static int walk(source_odb *odb, const source_fetch_ref_update *u, commit_queue 
         } else if (ok && type == SOURCE_OBJ_TREE) ok = check_entries(odb, raw, len);
         free(raw);
         if (!ok) return SOURCE_ERR_FORMAT;
-        if (type == SOURCE_OBJ_TAG || (type == SOURCE_OBJ_COMMIT && tip)) {
+        if ((type == SOURCE_OBJ_TAG || (type == SOURCE_OBJ_COMMIT && tip)) && !promised(want)) {
             oid = &next;
             continue;
         }
