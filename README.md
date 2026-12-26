@@ -90,7 +90,23 @@ The [benchmark](bench/bench.py) compared Source 0.2.1 with Apple Git 2.54.0 on `
 | `git` | 1.104 | 1.00x | 66.00 | 26.954 | 1.00x |
 | `git-twig` | 1.977 | 0.56x | 3.50 | 12.872 | 2.09x |
 
-See the [benchmark guide](bench/README.md) for the comparison commands and pinned competitors.
+The [native command suite](bench/bench_arcadia.py) compared Source `ea2a7bd65ffe` with Apple Git 2.54.0 on macOS 27.3 arm64 (7 shuffled pairs per operation on an isolated APFS disk image, 16,962 tracked files and 64,141 commits at `93722d816b8a`, and public `arcadia-eng/source` at `ea2a7bd65ffe` for live GitHub HTTPS). Source beat Git on all 27 operations with full output, ref, and strict `git fsck` parity:
+
+| Operation | Git (ms) | Source (ms) | Speedup |
+| --- | ---: | ---: | ---: |
+| `add` (16,962 files) | 2,576.5 | 557.9 | 4.62x |
+| `fetch` HTTP 10-worktree swarm | 90.3 | 31.9 | 2.83x |
+| `fetch` warm GitHub HTTPS no-op | 468.0 | 176.4 | 2.65x |
+| `clone` live GitHub HTTPS | 1,007.8 | 551.7 | 1.83x |
+| `push` HTTP +1 commit | 73.5 | 47.8 | 1.54x |
+| `status` clean / dirty warm | 42.8 / 42.8 | 11.1 / 11.2 | 3.85x / 3.81x |
+| `status` clean / dirty cold | 49.0 / 49.1 | 30.1 / 29.9 | 1.63x / 1.64x |
+| `diff --cached` / `diff --stat` | 10.5 / 22.5 | 3.3 / 14.3 | 3.23x / 1.56x |
+| `switch` (20 changed files) | 34.1 | 10.4 | 3.29x |
+| `merge-base` / `rev-list --count` | 12.9 / 52.6 | 3.1 / 16.5 | 4.18x / 3.18x |
+| `log -n 50 --upstream` | 113.1 | 29.6 | 3.82x |
+
+See the [benchmark guide](bench/README.md) for all 27 native results, comparison commands, and pinned competitors.
 
 ## Coding agents
 
