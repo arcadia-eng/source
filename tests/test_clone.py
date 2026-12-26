@@ -75,6 +75,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
         script.write_text("first\n")
         script.chmod(0o755)
         (source / "link").symlink_to("dir/run")
+        for n in range(192):
+            path = source / "dir" / str(n % 8) / str(n)
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(bytes([n]) * (n * 32))
         git(source, "add", ".")
         git(source, "commit", "-qm", "first")
         git(source, "branch", "topic/first")
@@ -101,8 +105,29 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
             if not bare:
                 assert git(dest, "status", "--porcelain") == git(control, "status", "--porcelain")
                 assert (metadata / "index").exists() == ("--no-checkout" not in flags)
+                if "--no-checkout" not in flags:
+                    assert os.readlink(dest / "link") == os.readlink(control / "link")
+                    for path in (control / "dir").rglob("*"):
+                        if path.is_file():
+                            copy = dest / path.relative_to(control)
+                            assert copy.stat().st_mode == path.stat().st_mode
+                            assert copy.read_bytes() == path.read_bytes()
     native(url, source, status=128)
     assert script.read_text() == "second\n" and not git(source, "status", "--porcelain")
+    blob = git(source, "rev-parse", "HEAD:dir/run")
+    git(source, "update-index", "--add", "--cacheinfo", f"100644,{blob},DIR/4/other")
+    git(source, "commit", "-qm", "shared directory on a case-insensitive filesystem")
+    shared = root / "shared"
+    native(url, shared)
+    assert (shared / "DIR/4/other").read_bytes() == script.read_bytes()
+    assert not git(shared, "status", "--porcelain")
+    target = subprocess.check_output(["git", "-C", source, "hash-object", "-w", "--stdin"],
+                                     input=b"x" * 8192).decode().strip()
+    git(source, "update-index", "--add", "--cacheinfo", f"120000,{target},dir/4/invalid-link")
+    git(source, "commit", "-qm", "unrepresentable symlink")
+    native(url, root / "skip-invalid", "--no-checkout")
+    native(url, root / "failed-checkout", status=128)
+    assert not (root / "failed-checkout").exists()
     for fault in ("truncate", "corrupt"):
         dest = root / fault
         native(f"{base}/sha1/{fault}", dest, status=128)
