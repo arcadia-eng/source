@@ -194,6 +194,31 @@ fail:
     return rc;
 }
 
+bool source_tree_lookup(source_odb *odb, source_oid id, const char *path, source_tree_key *key) {
+    *key = (source_tree_key){0};
+    uint32_t mode = 040000;
+    do {
+        raw_tree tree;
+        if (load_tree_items(odb, &id, &tree)) return false;
+        size_t len = strcspn(path, "/");
+        bool found = !len && tree.count;
+        for (size_t i = 0; !found && i < tree.count; i++) {
+            raw_tree_item *item = tree.items + i;
+            if (item->name_len != len || memcmp(item->name, path, len)) continue;
+            mode = item->mode;
+            id = item->oid;
+            found = !path[len] || mode == 040000;
+            break;
+        }
+        free_tree(&tree);
+        if (!found) return true;
+        path += len + (path[len] == '/');
+    } while (*path);
+    key->mode = mode;
+    memcpy(key->bytes, id.bytes, id.len);
+    return true;
+}
+
 size_t source_index_lower_bound(const source_index *idx, const char *prefix, size_t plen) {
     size_t lo = 0;
     size_t hi = idx->count;

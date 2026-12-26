@@ -89,7 +89,13 @@ typedef struct {
     source_arena paths;
 } source_diff;
 
+typedef struct {
+    uint32_t mode;
+    uint8_t bytes[SOURCE_OID_MAX_RAWSZ];
+} source_tree_key;
+
 size_t source_index_lower_bound(const source_index *idx, const char *prefix, size_t plen);
+bool source_tree_lookup(source_odb *odb, source_oid id, const char *path, source_tree_key *key);
 int source_tree_diff(source_odb *odb, const source_oid *from, const source_oid *to, const source_index *idx, source_diff *diff);
 void source_diff_free(source_diff *diff);
 

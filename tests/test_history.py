@@ -123,7 +123,13 @@ def commit(name, when, *parents):
     return Path(".git/objects") / oid[:2] / oid[2:]
 
 
+def locations(*directory):
+    for flag in ("--show-prefix", "--show-cdup", "--is-inside-git-dir", "--absolute-git-dir"):
+        native(*directory, "rev-parse", flag)
+
+
 def queries(*directory):
+    locations(*directory)
     native(*directory, "rev-parse", "--git-dir", "--git-common-dir", "--is-inside-work-tree", "--is-bare-repository")
     for flag in ("--show-toplevel", "--abbrev-ref HEAD", "--symbolic-full-name HEAD", "--verify HEAD"):
         native(*directory, "rev-parse", *flag.split())
@@ -189,6 +195,62 @@ def answers():
     review("refs/heads/x")
 
 
+def path_history(alg):
+    git("init", "-q", "-b", "main", "--object-format=" + alg)
+    Path("dir/sub").mkdir(parents=True)
+    file = Path("dir/sub/file")
+    other = Path("dir/other")
+
+    def save(name, when):
+        git("add", "-A")
+        git("commit", "-qm", name, GIT_COMMITTER_DATE=f"@{1700000000 + when} +0000")
+
+    file.write_text("base")
+    save("root", 1)
+    git("checkout", "-qb", "side")
+    Path("same").touch()
+    file.write_text("side")
+    save("modify", 2)
+    file.chmod(0o755)
+    save("mode", 3)
+    git("checkout", "-q", "main")
+    Path("same").touch()
+    other.write_text("main")
+    save("add", 4)
+    git("merge", "-qm", "merge", "side", GIT_COMMITTER_DATE="@1700000005 +0000")
+    file.unlink()
+    save("delete", 6)
+    Path("unrelated").touch()
+    save("skip", 7)
+    for packed in (False, True):
+        if packed:
+            git("repack", "-ad")
+            git("commit-graph", "write", "--reachable")
+        for paths in ((str(file),), (str(other),), ("dir",), ("dir/sub/",), (str(file), str(other)), ("absent",)):
+            for opts in ((), ("--first-parent",)):
+                native("rev-list", *opts, "HEAD", "--", *paths)
+                native("log", *opts, "--format=%H %s", "--", *paths)
+            native("rev-list", "--count", "HEAD~3..HEAD", "--", *paths)
+            native("log", "--oneline", "-n", "2", "HEAD", "--", *paths)
+        native("rev-list", "HEAD", "--", "same")
+        native("log", "--", "dir")
+        native("log", "--first-parent", "--", str(file))
+        native("rev-list", "--oneline", "HEAD", "--", str(file))
+        native("rev-list", "--count", "HEAD", "--", str(file))
+        native("rev-list", "-n1", "HEAD", "side", "--", "dir")
+        native("-C", "dir/sub", "log", "--oneline", "--", "file", "../other")
+        native("-C", "dir", "rev-list", "HEAD", "--", ".")
+    git("worktree", "add", "-q", "--detach", "linked")
+    native("-C", "linked/dir", "log", "--oneline", "--", "sub/file")
+    git("clone", "-q", "--bare", ".", "bare")
+    native("-C", "bare", "rev-list", "HEAD", "--", "dir")
+    for pattern in (":(glob)dir/**", "dir/*", "d?r", "[d]ir"):
+        fallback("rev-list", "HEAD", "--", pattern)
+    fallback("log", "--oneline", "--follow", "--", str(file))
+    Path(".mailmap").write_text("Ada <a@example.org>\n")
+    fallback("log", "--", "dir")
+
+
 def exercise(alg):
     global TREE
     git("init", "-q", "-b", "main", "--object-format=" + alg)
@@ -212,8 +274,14 @@ def exercise(alg):
     queries("-C", "a/b")
     git("worktree", "add", "-q", "--detach", "linked")
     queries("-C", "linked")
+    Path("linked/sub/dir").mkdir(parents=True)
+    locations("-C", "linked/sub/dir")
+    locations("-C", ".git")
+    locations("-C", ".git/objects")
+    locations("-C", ".git/logs")
     git("clone", "-q", "--bare", ".", "bare")
     queries("-C", "bare")
+    locations("-C", "bare/objects")
     revisions()
     fallback("merge-base", "--is-ancestor", "HEAD", "missing")
     fallback("rev-list", "--left-right", "--count", "missing...HEAD")
@@ -332,6 +400,10 @@ for algorithm in ("sha1", "sha256"):
     with tempfile.TemporaryDirectory() as tmp:
         try:
             os.chdir(tmp)
+            Path("paths").mkdir()
+            os.chdir("paths")
+            path_history(algorithm)
+            os.chdir("..")
             exercise(algorithm)
             if algorithm == "sha1":
                 refuse()

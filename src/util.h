@@ -31,6 +31,7 @@ void source_put_be16(uint8_t *p, uint16_t v);
 void source_put_be32(uint8_t *p, uint32_t v);
 void source_put_be64(uint8_t *p, uint64_t v);
 
+bool source_author_header(source_buf *out, const char *author);
 void source_oid_to_hex(const source_oid *oid, char *out);
 int source_oid_from_hex(const char *hex, size_t hex_len, source_hash_alg alg, source_oid *out);
 bool source_oid_eq(const source_oid *a, const source_oid *b);
@@ -49,6 +50,7 @@ int source_path_dirname(const char *path, char *out, size_t out_sz);
 int source_path_realpath(const char *path, char *out, size_t out_sz);
 void source_canonicalize_path_best(const char *path, char *out, size_t out_sz);
 int source_path_make_abs(const char *path, char *out, size_t out_sz);
+void source_normalize_abs(char *buf);
 bool source_path_is_within(const char *root_abs, const char *candidate_abs);
 bool source_symlink_within_root(const char *root_real, const char *rel_path, const char *link_target);
 bool source_gitignore_match_path(const char *pattern, const char *rel_path, bool anchored, bool is_dir, bool dir_only);

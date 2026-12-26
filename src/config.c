@@ -343,42 +343,34 @@ static SOURCE_COLD void apply_dotted_kv(cfg_parse_ctx *ctx, char *key, const cha
     apply_config_kv(ctx, NULL, 0, key, sub ? sub : "", name, value);
 }
 
-static SOURCE_COLD void parse_config_file(const char *path, cfg_parse_ctx *ctx, int depth) {
-    if (!path || !*path) return;
-    uint8_t *raw;
-    size_t len;
-    int rc = source_read_entire_file(path, &raw, &len);
-    if (rc == SOURCE_ERR_NOTFOUND) return;
-    if (rc || depth > 10) goto invalid;
-
-    char *p = (char *)raw;
-    if (len >= 3 && !memcmp(p, "\xef\xbb\xbf", 3)) p += 3;
-    const char *section = "", *sub = "";
+SOURCE_COLD __attribute__((noinline)) bool source_config_read(source_config_cursor *it) {
+    char *p = it->next;
     for (;;) {
         p += strspn(p, " \t\r\n");
         if (!*p) {
-            if (p != (char *)raw + len) goto invalid;
-            break;
+            it->key = NULL;
+            return true;
         }
         if (*p == '[') {
-            section = ++p;
-            p += strcspn(p, "] \t\n");
+            it->section = ++p;
+            while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '-' || *p == '.') p++;
+            if (p == it->section) return false;
             char *stop = p;
-            sub = "";
-            if (*p != ']') {
+            it->sub = NULL;
+            if (*p == ' ' || *p == '\t') {
                 p += strspn(p, " \t");
-                if (*p != '"') goto invalid;
-                sub = ++p;
+                if (*p != '"') return false;
+                it->sub = ++p;
                 char *dst = p;
                 while (*p && *p != '"' && *p != '\n') {
                     if (*p == '\\' && p[1]) p++;
                     *dst++ = *p++;
                 }
-                if (*p != '"') goto invalid;
+                if (*p != '"') return false;
                 p++;
                 *dst = 0;
             }
-            if (*p != ']') goto invalid;
+            if (*p != ']') return false;
             p++;
             *stop = 0;
             continue;
@@ -391,6 +383,10 @@ static SOURCE_COLD void parse_config_file(const char *path, cfg_parse_ctx *ctx, 
             if (ch == '\r') continue;
             if (!quoted && (ch == ' ' || ch == '\t')) {
                 if (value) *dst++ = ch;
+                else {
+                    p += strspn(p, " \t");
+                    if (!strchr("=#;\r\n", *p)) return false;
+                }
                 continue;
             }
             if (!value) {
@@ -411,17 +407,40 @@ static SOURCE_COLD void parse_config_file(const char *path, cfg_parse_ctx *ctx, 
                 }
                 static const char escapes[] = "ntb\\\"";
                 const char *ep = strchr(escapes, ch);
-                if (!ch || !ep) goto invalid;
+                if (!ch || !ep) return false;
                 ch = "\n\t\b\\\""[ep - escapes];
             }
             *dst++ = ch;
             keep = dst;
         }
-        if (quoted) goto invalid;
+        if (quoted) return false;
         if (*p != '\n') p += strcspn(p, "\n");
         if (*p) p++;
         *keep = 0;
-        if (*key) apply_config_kv(ctx, path, depth, section, sub, key, value);
+        if (!*key) continue;
+        if ((unsigned)((*key | 32) - 'a') >= 26) return false;
+        it->next = p;
+        it->key = key;
+        it->value = value;
+        return true;
+    }
+}
+
+static SOURCE_COLD void parse_config_file(const char *path, cfg_parse_ctx *ctx, int depth) {
+    if (!path || !*path) return;
+    uint8_t *raw;
+    size_t len;
+    int rc = source_read_entire_file(path, &raw, &len);
+    if (rc == SOURCE_ERR_NOTFOUND) return;
+    if (rc || depth > 10 || memchr(raw, 0, len)) goto invalid;
+
+    char *p = (char *)raw;
+    if (len >= 3 && !memcmp(p, "\xef\xbb\xbf", 3)) p += 3;
+    source_config_cursor it = {.next = p, .section = ""};
+    for (;;) {
+        if (!source_config_read(&it)) goto invalid;
+        if (!it.key) break;
+        apply_config_kv(ctx, path, depth, it.section, it.sub ? it.sub : "", it.key, it.value);
     }
     free(raw);
     return;

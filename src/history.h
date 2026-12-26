@@ -20,7 +20,7 @@ struct commit {
 };
 
 typedef struct graph_layer graph_layer;
-typedef enum { IDS, COUNT, ONELINE, RAW, REVIEW, BASE } history_format;
+typedef enum { IDS, COUNT, RAW, MEDIUM, REVIEW, BASE } history_format;
 
 typedef struct {
     source_repo repo;
@@ -51,7 +51,8 @@ void source_graph_close(history *h);
 commit *source_graph_commit(history *h, const source_oid *oid);
 bool source_graph_load(history *h, commit *c);
 bool source_graph_text(history *h, commit *c, commit_text *text);
-bool source_history_log(history *h, commit **rows, size_t count);
+bool source_history_id(history *h, const source_oid *id, size_t width);
+bool source_history_pretty(history *h, commit **rows, size_t count, const char *format, bool separator);
 
 enum { POSITIVE = 1, NEGATIVE = 2, STALE = 4, PUSHED = 8, WANT = 16 };
 
