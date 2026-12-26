@@ -39,7 +39,7 @@ static source_index idx;
 static source_index_entry absent;
 static source_oid head_oid;
 static char branch[SOURCE_PATH_MAX];
-static bool upstream, copies, quote_path, detect_renames, raw_paths;
+static bool upstream, copies, detect_renames, raw_paths;
 static char root[SOURCE_PATH_MAX];
 
 enum { UNTRACKED_NO = 1, UNTRACKED_ALL, UNTRACKED_NORMAL, V2, BRANCH = 8, NUL = 16, NO_RENAMES = 32 };
@@ -234,7 +234,6 @@ static SOURCE_COLD bool remember_origin(const char *origin, const char *key, con
 static SOURCE_COLD bool parse_config(source_buf *list) {
     source_config_init(&cfg);
     untracked = UNTRACKED_NORMAL;
-    quote_path = true;
     upstream = copies = false;
     char merge_key[SOURCE_PATH_MAX + 16];
     snprintf(merge_key, sizeof(merge_key), "branch.%s.merge", branch);
@@ -304,7 +303,7 @@ static SOURCE_COLD bool parse_config(source_buf *list) {
             break;
         case 15: native_diff = false; break;
         case 16: native_diff &= value && source_str_eq_ci(value, "auto"); break;
-        case 17: quote_path = source_config_parse_bool(value, false); native_diff &= quote_path; break;
+        case 17: cfg.quote_path = source_config_parse_bool(value, false); native_diff &= cfg.quote_path; break;
         case 18: cfg.symlinks = source_config_parse_bool(value, true); break;
         default: return false;
         }
@@ -829,6 +828,10 @@ static bool record_v2(source_buf *out, const Path *p, const char *name, char end
                                head->mode, index->mode, p->y == 'D' ? 0 : p->work_mode, h, i))
             return false;
     }
+    return source_append_path(out, name, end, cfg.quote_path);
+}
+
+bool source_append_path(source_buf *out, const char *name, char end, bool quote_path) {
     if (!end)
         return !append_name(out, name);
     size_t n = strlen(name);
@@ -1324,12 +1327,13 @@ SOURCE_COLD int main(int argc, char **argv) {
     if (i >= argc)
         return 129;
     char **args = argv + i;
-    bool history = source_word_index_ci(*args,
-        "rev-list\0log\0merge-base\0rev-parse\0symbolic-ref\0show-ref\0check-ref-format\0") >= 0;
-    bool tree = !strcmp(*args, "diff-tree");
-    bool diff = tree || !strcmp(*args, "diff"), json = false, fast = true;
-    if (!history && !diff && strcmp(*args, "status"))
+    enum { STATUS, DIFF, TREE, FILES };
+    int command = source_word_index(*args,
+        "status\0diff\0diff-tree\0ls-files\0rev-list\0log\0merge-base\0rev-parse\0symbolic-ref\0show-ref\0check-ref-format\0");
+    if (command < 0)
         return source_fetch_main(argc - i + 1, args - 1);
+    bool tree = command == TREE;
+    bool diff = tree || command == DIFF, json = false, fast = true;
     const char *params = getenv("GIT_CONFIG_PARAMETERS");
     if (params) {
         char *copy = strdup(params);
@@ -1337,8 +1341,8 @@ SOURCE_COLD int main(int argc, char **argv) {
             number_parameters(copy);
         free(copy);
     }
-    if (history) {
-        int result = source_history_main(args);
+    if (command >= FILES) {
+        int result = command == FILES ? source_cmd_ls_files(args) : source_history_main(args);
         if (result >= 0)
             return result;
         goto delegate;

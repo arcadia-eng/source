@@ -70,7 +70,7 @@ OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 
 SYNC_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
-SYNC_OBJS := src/graph.o src/history.o src/log.o src/sync.o src/switch.o src/status.o src/diff.o src/monitor_$(DIST_OS).o
+SYNC_OBJS := src/graph.o src/history.o src/log.o src/sync.o src/switch.o src/status.o src/ls_files.o src/diff.o src/monitor_$(DIST_OS).o
 
 NET_CORE_OBJS := $(filter-out src/dedupe.o src/gc.o,$(CORE_OBJS))
 NET_OBJS := src/net_main.o src/net.o src/pack_index.o src/fetch_refs.o src/clone.o src/push.o src/lane.o

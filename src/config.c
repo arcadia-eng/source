@@ -29,6 +29,7 @@ SOURCE_COLD __attribute__((noinline)) void source_config_init(source_config *cfg
     memset(cfg, 0, sizeof(*cfg));
     cfg->index_version = 4;
     cfg->file_mode = true;
+    cfg->quote_path = true;
     cfg->trust_ctime = true;
     cfg->symlinks = true;
     cfg->auto_include = true;
@@ -156,6 +157,7 @@ static SOURCE_COLD void include_config_path(const char *base_file, const char *v
 #define CFG_KEYS(X) \
     X(4, "worktree", "", offsetof(source_config_extra, has_worktree), 0x85) \
     X(4, "bare", "", offsetof(source_config, is_bare), 2) \
+    X(4, "quotepath", "", offsetof(source_config, quote_path), 2) \
     X(4, "ignorecase", "", offsetof(source_config, ignore_case), 2) \
     X(4, "filemode", "", offsetof(source_config, file_mode), 2) \
     X(4, "trustctime", "", offsetof(source_config, trust_ctime), 2) \

@@ -6,6 +6,8 @@
 int source_cmd_switch(int argc, char **argv);
 bool source_safe_config_keys(bool history);
 typedef bool source_query(char, source_buf *);
+int source_cmd_ls_files(char **argv);
+bool source_append_path(source_buf *out, const char *name, char end, bool quote_path);
 int source_diff_main(char **args, source_query *query, bool tree, bool raw_paths);
 int source_history_main(char **args);
 int source_fetch_main(int argc, char **argv);
