@@ -24,8 +24,8 @@ def git(*args, **kwargs):
     return out
 
 
-def native(*args):
-    want, got = run("git", *args), run(SRC, *args, PATH="")
+def native(*args, **env):
+    want, got = run("git", *args, **env), run(SRC, *args, PATH="", **env)
     assert want == got, (args, want, got)
 
 
@@ -36,14 +36,36 @@ def fallback(*args):
     assert want == got, (args, want, got)
 
 
-def review(upstream):
+def review(upstream, **env):
     fields = git(*REVIEW, "HEAD", "--").split(b"\0")[:-1]
     pushed = git("rev-list", upstream).split()
     want = []
     for i in range(0, len(fields), 4):
         want += [*fields[i:i + 4], b"%d" % (fields[i] in pushed)]
-    got = run(SRC, *REVIEW, "--upstream=" + upstream, "HEAD", "--", PATH="")
+    got = run(SRC, *REVIEW, "--upstream=" + upstream, "HEAD", "--", PATH="", **env)
     assert got == (0, b"\0".join([*want, b""]), b""), got
+
+
+def sandbox():
+    pairs = [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"),
+             ("maintenance.auto", "false"), ("gc.auto", "0"),
+             ("core.quotepath", "false"), ("core.lockfilePid", "true")]
+    env = {"GIT_CONFIG_COUNT": str(len(pairs))}
+    for i, (key, value) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{i}"] = key
+        env[f"GIT_CONFIG_VALUE_{i}"] = value
+    count = ("rev-list", "--count", "HEAD")
+    review("refs/heads/x", **env)
+    native(*count, **env)
+    native("merge-base", "--is-ancestor", "x", "HEAD", **env)
+    params = " ".join(f"'{key}'='{value}'" for key, value in pairs)
+    native(*count, GIT_CONFIG_PARAMETERS=params)
+    native(*count, GIT_CONFIG_PARAMETERS="'CORE.HOOKSPATH=/dev/null'", **env)
+    for bad in (dict(GIT_CONFIG_VALUE_0="/tmp/evil"), dict(GIT_CONFIG_VALUE_1="/tmp/evil"),
+                dict(GIT_CONFIG_VALUE_1="true"), dict(GIT_CONFIG_KEY_5="foo.bar", GIT_CONFIG_VALUE_5="1"),
+                dict(GIT_CONFIG_COUNT="7", GIT_CONFIG_KEY_6="gc.auto"), dict(GIT_CONFIG_COUNT="6x"),
+                dict(GIT_CONFIG_PARAMETERS="'core.hooksPath'='/dev/null=evil'")):
+        assert run(SRC, *count, PATH="", **(env | bad))[0] == 127, bad
 
 
 def commit(name, when, *parents):
@@ -102,6 +124,7 @@ def exercise(alg):
     commit("main", 9, "above", "right")
     fallback("rev-list", "--count", "HEAD..topic")
     if alg == "sha1":
+        sandbox()
         answers()
         git("commit-graph", "write", "--reachable", "--split=no-merge")
         answers()
