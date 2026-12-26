@@ -905,7 +905,7 @@ static bool wait_ready(const char *path, const struct stat *bound, int removed) 
     return false;
 }
 
-[[noreturn]] static void serve_status(const char *runtime, const char *socket_path, const struct stat *bound) {
+_Noreturn static void serve_status(const char *runtime, const char *socket_path, const struct stat *bound) {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
