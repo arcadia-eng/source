@@ -1210,6 +1210,11 @@ int main(int argc, char **argv) {
     bool diff = !strcmp(*args, "diff"), json = false, fast = true;
     if (!diff && strcmp(*args, "status"))
         return source_fetch_main(argc - i + 1, args - 1);
+    if (diff) {
+        int diff_result = source_diff_main(args, query);
+        if (diff_result >= 0)
+            return diff_result;
+    }
 
     char mode = diff ? 'd' : 0;
     if (diff && !args[1] && !isatty(STDOUT_FILENO) &&
