@@ -26,7 +26,9 @@
 
 struct source_net_conn {
     source_net_url url;
-    source_buf auth;
+    source_buf auth, credentials;
+    char redirected[SOURCE_PATH_MAX];
+    bool approved;
     int fd;
     pid_t child;
     void *tls;
@@ -469,6 +471,7 @@ void source_net_close(source_net_conn *c) {
         kill(-c->child, SIGKILL);
         while (waitpid(c->child, NULL, 0) < 0 && errno == EINTR) {}
     }
+    source_buf_free(&c->credentials);
     source_buf_free(&c->auth);
     free(c);
 }
@@ -495,14 +498,16 @@ ssize_t source_net_stream_read(source_net_conn *c, void *buf, size_t cap, int ti
 
 typedef int (*sink_fn)(void *, const uint8_t *, size_t);
 
+static const char discovery[] = "/info/refs?service=git-upload-pack";
+
 static int send_request(source_net_conn *c, const source_buf *request) {
     const source_net_url *u = &c->url;
     source_buf b = {0};
     int rc = SOURCE_ERR_NOMEM;
-    if (!source_buf_appendf(&b, "%s %.*s/%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: git/source\r\n"
+    if (!source_buf_appendf(&b, "%s %.*s%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: git/source\r\n"
                             "Git-Protocol: version=2\r\nConnection: keep-alive\r\n%s",
                             request ? "POST" : "GET", (int)source_path_trim_len(u->path), u->path,
-                            request ? "git-upload-pack" : "info/refs?service=git-upload-pack",
+                            request ? "/git-upload-pack" : discovery,
                             (int)(u->path - u->authority), u->authority,
                             c->auth.len ? c->auth.data : "") &&
         (!request || !source_buf_appendf(&b, "Content-Type: application/x-git-upload-pack-request\r\nContent-Length: %zu\r\n", request->len)) &&
@@ -515,6 +520,7 @@ static int send_request(source_net_conn *c, const source_buf *request) {
 }
 
 struct response {
+    char location[SOURCE_PATH_MAX];
     char data[16384];
     size_t pos, end;
     uint64_t length;
@@ -575,7 +581,7 @@ static int read_headers(source_net_conn *c, struct response *b) {
             value += strspn(value, " \t");
             source_trim_ws_end(value);
             if (status < 200) continue;
-            switch (source_word_index_ci(s, "Content-Length\0Transfer-Encoding\0Connection\0")) {
+            switch (source_word_index_ci(s, "Content-Length\0Transfer-Encoding\0Connection\0Location\0")) {
             case 0:
                 if (b->sized || !number(value, 10, &b->length)) return -1;
                 b->sized = true;
@@ -586,6 +592,10 @@ static int read_headers(source_net_conn *c, struct response *b) {
                 break;
             case 2:
                 if (!strcasecmp(value, "close")) b->close = true;
+                break;
+            case 3:
+                if (*b->location || strlen(value) >= sizeof b->location) return -1;
+                strcpy(b->location, value);
                 break;
             }
         }
@@ -631,11 +641,13 @@ static bool authenticate(source_net_conn *c) {
     const char *args[] = {"credential", "fill", NULL};
     char query[SOURCE_PATH_MAX + 8];
     snprintf(query, sizeof(query), "url=%s\n\n", c->url.url);
-    source_buf credentials = {0};
+    source_buf *credentials = &c->credentials;
     bool ok = false;
-    if (!source_run_git(NULL, args, &credentials, NULL, query, strlen(query)) && credentials.len) {
+    if (!source_run_git(NULL, args, credentials, NULL, query, strlen(query)) && credentials->len) {
         char *user = NULL, *pass = NULL, *save;
-        for (char *p = strtok_r(credentials.data, "\n", &save); p; p = strtok_r(NULL, "\n", &save)) {
+        char *data = source_strdup_n(credentials->data, credentials->len);
+        if (!data) return false;
+        for (char *p = strtok_r(data, "\n", &save); p; p = strtok_r(NULL, "\n", &save)) {
             if (!strncmp(p, "username=", 9)) user = p + 9;
             if (!strncmp(p, "password=", 9)) pass = p + 9;
         }
@@ -659,13 +671,35 @@ static bool authenticate(source_net_conn *c) {
             }
             source_buf_free(&login);
         }
+        free(data);
     }
-    source_buf_free(&credentials);
     return ok;
+}
+
+static bool redirect(source_net_conn *c, char *location) {
+    char *suffix = strstr(location, discovery);
+    if (!suffix || suffix[sizeof discovery - 1]) return false;
+    source_net_url *u = &c->url;
+    size_t prefix = 0;
+    if (*location == '/') {
+        const char *end = location[1] == '/' ? u->authority - 2 : u->path;
+        prefix = (size_t)(end - u->url);
+    }
+    *suffix = 0;
+    if (prefix + strlen(location) >= sizeof c->redirected) return false;
+    memmove(c->redirected, u->url, prefix);
+    strcpy(c->redirected + prefix, location);
+    source_net_scheme scheme = u->scheme;
+    if (source_net_parse_url(c->redirected, u) || u->scheme > SOURCE_NET_HTTPS || u->scheme < scheme) return false;
+    source_buf_reset(&c->auth);
+    source_buf_reset(&c->credentials);
+    c->approved = false;
+    return true;
 }
 
 int source_net_http(source_net_conn *c, const source_buf *request, sink_fn consume, void *context, int timeout_ms) {
     c->until = deadline(timeout_ms);
+    unsigned hops = 0;
     for (;;) {
         if (c->fd < 0 && open_http(c, &c->url)) return SOURCE_ERR_IO;
         struct response b = {0};
@@ -674,6 +708,16 @@ int source_net_http(source_net_conn *c, const source_buf *request, sink_fn consu
             if (!c->reused || b.started || (errno != EPIPE && errno != ECONNRESET)) return SOURCE_ERR_IO;
             disconnect(c);
             continue;
+        }
+        if (code == 301 || code == 302 || code == 307 || code == 308) {
+            if (request || ++hops > 10 || !redirect(c, b.location)) return SOURCE_ERR_IO;
+            disconnect(c);
+            continue;
+        }
+        if (c->auth.len && (code == 401 || (!c->approved && code == 200))) {
+            const char *args[] = {"credential", code == 401 ? "reject" : "approve", NULL};
+            source_run_git(NULL, args, NULL, NULL, c->credentials.data, c->credentials.len);
+            c->approved = true;
         }
         if (code == 401 && !c->auth.len) {
             disconnect(c);
