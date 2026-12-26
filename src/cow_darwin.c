@@ -29,7 +29,7 @@
 #define SOURCE_COLD_FN __attribute__((cold))
 #endif
 #define APFS_CHUNK_LIMIT 65536u
-#define APFS_MAX_CONCURRENT_CLONES 1u
+#define APFS_PIPELINE_WORKERS 4
 #define APFS_MAX_FILE_CLONES 4
 #define APFS_BULK_BUFSZ 65536u
 #define APFS_SUB_BUFSZ (NAME_MAX * 2 + 2)
@@ -712,7 +712,7 @@ typedef struct {
 
     raw_vec q[2];
     size_t q_head[2];
-    size_t active_clones;
+    bool cloning;
     size_t producers;
 
     int err;
@@ -1033,51 +1033,58 @@ static ssize_t listxattr_any(int fd, const char *path, char *buf, size_t cap) {
     return fd >= 0 ? flistxattr(fd, buf, cap, 0) : listxattr(path, buf, cap, XATTR_NOFOLLOW);
 }
 
-SOURCE_COLD_FN bool source_darwin_xattrs_op(int fd, const char *path, ssize_t sz, bool strip, bool ignore_provenance) {
-    if (sz < 0) {
-        sz = listxattr_any(fd, path, NULL, 0);
-    }
-    char *buf = NULL;
-    bool res = !strip;
-    for (int attempt = 0; attempt < 3; attempt++) {
-        if (sz <= 0) {
-            res = sz == 0 ? strip : !strip;
-            break;
-        }
-        char *nb = realloc(buf, (size_t)sz + 1);
-        if (nb == NULL) {
-            break;
-        }
-        buf = nb;
-        ssize_t got = listxattr_any(fd, path, buf, (size_t)sz);
+static SOURCE_COLD_FN int process_xattrs(int fd, const char *path, bool strip, bool ignore_provenance) {
+    char small[256];
+    char *large = NULL;
+    size_t cap = sizeof(small) - 1;
+    int result = -1;
+    for (int attempt = 0; ; attempt++) {
+        char *buf = large != NULL ? large : small;
+        ssize_t got = listxattr_any(fd, path, buf, cap);
         if (got < 0) {
-            if (errno == ERANGE) {
-                sz = listxattr_any(fd, path, NULL, 0);
-                continue;
+            if (errno != ERANGE || attempt == 3) {
+                if (errno == ENOTSUP && attempt == 0 && fd < 0 && strip) {
+                    result = 0;
+                }
+                break;
             }
-            break;
+            ssize_t sz = listxattr_any(fd, path, NULL, 0);
+            if (sz <= 0) {
+                result = (int)sz;
+                break;
+            }
+            cap = (size_t)sz;
+            char *next = realloc(large, cap + 1);
+            if (next == NULL) {
+                break;
+            }
+            large = next;
+            continue;
         }
         buf[got] = '\0';
-        res = strip;
-        for (size_t pos = 0; pos < (size_t)got; ) {
-            const char *name = buf + pos;
-            size_t nlen = strlen(name);
-            if (nlen > 0 && (!ignore_provenance || strcmp(name, "com.apple.provenance") != 0)) {
-                if (!strip) {
-                    res = true;
-                    break;
-                }
-                int rrc = fd >= 0 ? fremovexattr(fd, name, 0) : removexattr(path, name, XATTR_NOFOLLOW);
-                if (rrc != 0 && errno != ENOATTR) {
-                    res = false;
-                }
+        result = strip && got > 0;
+        for (const char *name = buf; name < buf + got; name += strlen(name) + 1) {
+            if (!*name || (ignore_provenance && strcmp(name, "com.apple.provenance") == 0)) {
+                continue;
             }
-            pos += nlen + 1;
+            if (!strip) {
+                result = 1;
+                break;
+            }
+            int rc = fd >= 0 ? fremovexattr(fd, name, 0) : removexattr(path, name, XATTR_NOFOLLOW);
+            if (rc != 0 && errno != ENOATTR) {
+                result = -1;
+            }
         }
         break;
     }
-    free(buf);
-    return res;
+    free(large);
+    return result;
+}
+
+SOURCE_COLD_FN bool source_darwin_xattrs_op(int fd, const char *path, ssize_t sz, bool strip, bool ignore_provenance) {
+    int rc = sz == 0 ? 0 : process_xattrs(fd, path, strip, ignore_provenance);
+    return strip ? rc >= 0 : rc != 0;
 }
 
 static SOURCE_COLD_FN bool clear_flags_at(int fd_base, const char *rel, uint32_t flags, uint32_t clear_mask) {
@@ -1198,15 +1205,11 @@ static __attribute__((noinline)) bool verify_and_finalize_cloned(
         if (join_path_buf(path_buf, SOURCE_PATH_MAX, ctx->dest_root, ctx->dest_root_len, te->path, te->path_len) == 0) {
             goto bad;
         }
-        ssize_t sz = listxattr(path_buf, NULL, 0, XATTR_NOFOLLOW);
-        if (sz > 0) {
-            if (!source_darwin_xattrs_op(-1, path_buf, sz, true, false)) {
-                goto bad;
-            }
-            need_restat = true;
-        } else if (sz < 0 && errno != ENOTSUP) {
+        int changed = process_xattrs(-1, path_buf, true, false);
+        if (changed < 0) {
             goto bad;
         }
+        need_restat |= changed > 0;
     }
     if (need_restat && !lstat_at(fd_base, rel, st)) {
         goto bad;
@@ -1333,10 +1336,7 @@ static int harvest_dir_fd(darwin_worker_arg *wa, int dirfd, apfs_dir *d) {
         ((dst_st.st_mode & 07777u) != p->c.target_dir_mode && fchmod(dirfd, p->c.target_dir_mode) != 0)) {
         return SOURCE_ERR_IO;
     }
-    ssize_t xsz = listxattr_any(dirfd, NULL, NULL, 0);
-    if (xsz > 0) {
-        (void)source_darwin_xattrs_op(dirfd, NULL, xsz, true, false);
-    }
+    (void)process_xattrs(dirfd, NULL, true, false);
     d->flags |= APFS_F_DIR_CREATED;
     return harvest_dir_entries(wa, dirfd, d);
 }
@@ -1493,7 +1493,7 @@ static SOURCE_COLD_FN void pipeline_finish_vec(
     }
     p->producers--;
     if (stage == APFS_CLONE) {
-        p->active_clones--;
+        p->cloning = false;
     }
     pipeline_notify_locked(p, lrc, src->count, stage == APFS_CLONE);
     free(src->items);
@@ -1517,17 +1517,9 @@ static void *darwin_pipeline_worker(void *arg) {
             if (p->err != SOURCE_OK) {
                 goto stop;
             }
-            if (p->q_head[1] < p->q[1].count && p->active_clones < APFS_MAX_CONCURRENT_CLONES) {
-                apfs_dir **cq = (apfs_dir **)p->q[1].items;
-                size_t best = p->q_head[1];
-                for (size_t ci = best + 1; ci < p->q[1].count; ci++) {
-                    if (cq[ci]->subtree_nodes > cq[best]->subtree_nodes) {
-                        best = ci;
-                    }
-                }
-                clone_dir = cq[best];
-                cq[best] = cq[p->q_head[1]++];
-                p->active_clones++;
+            if (p->q_head[1] < p->q[1].count && !p->cloning) {
+                clone_dir = ((apfs_dir **)p->q[1].items)[p->q_head[1]++];
+                p->cloning = true;
                 p->producers++;
                 stage = APFS_CLONE;
                 break;
@@ -1650,8 +1642,7 @@ static SOURCE_COLD_FN int run_apfs_subtree_pipeline(
     const source_donor_wt *primary_donor,
     int donor_root_fd,
     apfs_dir *root,
-    source_stats *stats,
-    int nw
+    source_stats *stats
 ) {
     if (root->child_count == 0) {
         return SOURCE_OK;
@@ -1659,11 +1650,6 @@ static SOURCE_COLD_FN int run_apfs_subtree_pipeline(
 
     if (root->child_count > 1) {
         qsort(root->children, root->child_count, sizeof(apfs_dir *), apfs_dir_trans_desc_cmp);
-        if (root->children[0]->subtree_nodes > root->children[1]->subtree_nodes * 2u) {
-            apfs_dir *tmp = root->children[0];
-            root->children[0] = root->children[1];
-            root->children[1] = tmp;
-        }
     }
 
     raw_vec scan_tasks = {NULL, 0, 0};
@@ -1697,7 +1683,7 @@ static SOURCE_COLD_FN int run_apfs_subtree_pipeline(
     pthread_mutex_init(&pool.mu, NULL);
     pthread_cond_init(&pool.cv, NULL);
 
-    rc = run_darwin_workers(nw, &pool, NULL, 0, stats);
+    rc = run_darwin_workers(APFS_PIPELINE_WORKERS, &pool, NULL, 0, stats);
     pthread_cond_destroy(&pool.cv);
     pthread_mutex_destroy(&pool.mu);
     free(pool.q[0].items);
@@ -1942,7 +1928,7 @@ SOURCE_COLD_FN __attribute__((noinline)) int source_cow_materialize(
         if (acl != NULL) {
             acl_free(acl);
         } else {
-            rc = run_apfs_subtree_pipeline(&cctx, &donors[0], donor_root_fds[0], &root, stats, nw);
+            rc = run_apfs_subtree_pipeline(&cctx, &donors[0], donor_root_fds[0], &root, stats);
         }
     }
 
