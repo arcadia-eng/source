@@ -28,12 +28,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#if defined(__clang__)
-#define SOURCE_GC_COLD __attribute__((cold, minsize))
-#else
-#define SOURCE_GC_COLD __attribute__((cold))
-#endif
-
 typedef struct {
     uint64_t stats[6];
     char head[SOURCE_OID_MAX_HEXSZ + 1];
@@ -77,18 +71,8 @@ typedef struct {
     char main_ref[256];
 } gc_ws_head;
 
-typedef struct {
-    source_buf b[3];
-    uint8_t *mraw;
-    size_t mlen;
-    source_add_opts aopts;
-    struct stat st;
-    char main_oid[SOURCE_OID_MAX_HEXSZ + 1];
-    char hex[SOURCE_OID_MAX_HEXSZ + 1];
-} gc_ws_rt;
-
 #define GC_STRTAB_LEN 1857u
-enum { S_ARTS = 67 };
+enum { S_ARTS = 67, GC_PATH_COUNT = 9 };
 enum {
     OFF_UNTRACKED = 203u,
     OFF_LOCKED = 261u,
@@ -116,6 +100,8 @@ enum {
 };
 #if defined(__APPLE__) && defined(__aarch64__)
 __attribute__((section("__DATA_CONST,__const")))
+#elif defined(__APPLE__)
+__attribute__((section("__DATA,__const")))
 #endif
 static const uint8_t k_zstr[1046] = {
     120u, 218u, 141u, 84u, 91u, 111u, 27u, 69u, 20u, 62u, 110u, 108u, 167u, 244u, 34u, 33u, 181u,
@@ -192,30 +178,30 @@ typedef struct {
 } gc_zdata;
 
 typedef struct {
-    gc_ws_rt rt;
+    source_buf b[3];
+    char *p[GC_PATH_COUNT];
+    uint8_t *mraw;
+    size_t mlen;
+    struct stat st;
+    char main_oid[SOURCE_OID_MAX_HEXSZ + 1];
+    char hex[SOURCE_OID_MAX_HEXSZ + 1];
     gc_zdata z;
     gc_ws_head h;
     attic_meta m;
     void *entries;
     size_t count;
-} gc_ws_lo;
-
-typedef struct {
-    gc_ws_lo lo;
-    char _pad[2 * SOURCE_PATH_MAX - 1 - sizeof(gc_ws_lo)];
-    source_repo repo;
-    char p[9][SOURCE_PATH_MAX];
     const char *argv[24];
     char *strings[S_ARTS + 6];
+    char reason[64];
+    source_add_opts aopts;
+    source_repo repo;
+    char paths[GC_PATH_COUNT][SOURCE_PATH_MAX];
 } gc_ws;
 
 _Static_assert(offsetof(gc_wt_entry, admin_name) == 453 && offsetof(gc_wt_entry, path) == 965, "worktree JSON offsets");
 _Static_assert(offsetof(gc_zdata, str) == 168u, "zdata hdr");
 _Static_assert(sizeof(gc_zdata) >= 168u + GC_STRTAB_LEN, "zdata sz");
-_Static_assert(offsetof(gc_ws_lo, m) - offsetof(gc_ws_lo, h) == sizeof(gc_ws_head), "hm adj");
-_Static_assert(offsetof(gc_ws, repo.top_level) == 2 * SOURCE_PATH_MAX, "repo align");
-_Static_assert(offsetof(gc_ws, p) == 5 * SOURCE_PATH_MAX, "p align");
-_Static_assert(offsetof(gc_ws_lo, m.original_path) < 4096u, "res off");
+_Static_assert(offsetof(gc_ws, m) - offsetof(gc_ws, h) == sizeof(gc_ws_head), "hm adj");
 
 enum {
     MF_S32 = 0,
@@ -235,7 +221,7 @@ enum {
     TBL_RES = 3
 };
 
-#define ZS(w, off) ((w)->lo.z.str + (off))
+#define ZS(w, off) ((w)->z.str + (off))
 
 enum {
     S_LOCKED = 23,
@@ -280,33 +266,33 @@ enum {
     G_APPLY = 12
 };
 
-static SOURCE_GC_COLD bool pjoin(char *out, const char *a, const char *b) {
+static SOURCE_COLD bool pjoin(char *out, const char *a, const char *b) {
     return source_path_join(out, SOURCE_PATH_MAX, a, b) == SOURCE_OK;
 }
 
-static SOURCE_GC_COLD __attribute__((noinline)) char *art_path(gc_ws *w, const char *dir, int idx) {
+static SOURCE_COLD __attribute__((noinline)) char *art_path(gc_ws *w, const char *dir, int idx) {
     char *rel = idx >= 0 ? w->strings[S_ARTS + idx] : w->p[6];
     return pjoin(w->p[4], dir, rel) ? rel : NULL;
 }
 
-static SOURCE_GC_COLD void realpath_or_copy(const char *src, char *dst) {
+static SOURCE_COLD void realpath_or_copy(const char *src, char *dst) {
     if (source_path_realpath(src, dst, SOURCE_PATH_MAX) != SOURCE_OK) {
         source_copy_cstr(dst, SOURCE_PATH_MAX, src);
     }
 }
 
-static SOURCE_GC_COLD __attribute__((noinline)) bool is_dir_st(gc_ws *w, const char *path, bool follow) {
-    return (follow ? stat(path, &w->lo.rt.st) : lstat(path, &w->lo.rt.st)) == 0 && S_ISDIR(w->lo.rt.st.st_mode);
+static SOURCE_COLD __attribute__((noinline)) bool is_dir_st(gc_ws *w, const char *path, bool follow) {
+    return (follow ? stat(path, &w->st) : lstat(path, &w->st)) == 0 && S_ISDIR(w->st.st_mode);
 }
 
-static SOURCE_GC_COLD const char *skip_ws(const char *p) {
+static SOURCE_COLD const char *skip_ws(const char *p) {
     while (*p != '\0' && (unsigned char)*p <= ' ') {
         p++;
     }
     return p;
 }
 
-static SOURCE_GC_COLD const char *parse_u64(const char *s, uint64_t *val_out) {
+static SOURCE_COLD const char *parse_u64(const char *s, uint64_t *val_out) {
     uint64_t v = 0;
     const char *p = s;
     for (; *p >= '0' && *p <= '9'; p++) {
@@ -323,20 +309,23 @@ static SOURCE_GC_COLD const char *parse_u64(const char *s, uint64_t *val_out) {
     return p;
 }
 
-static SOURCE_GC_COLD __attribute__((noinline)) gc_ws *ws_open(bool json_out, int *rc_out) {
+static SOURCE_COLD __attribute__((noinline)) gc_ws *ws_open(bool json_out, int *rc_out) {
     gc_ws *w = calloc(1, sizeof(*w));
     if (w == NULL) {
         *rc_out = source_error(json_out, "out of memory", 1);
         return NULL;
     }
-    if (source_zlib_inflate_into(k_zstr, sizeof(k_zstr), (uint8_t *)&w->lo.z, offsetof(gc_zdata, str) + GC_STRTAB_LEN) != SOURCE_OK ||
+    for (size_t i = 0; i < GC_PATH_COUNT; i++) {
+        w->p[i] = w->paths[i];
+    }
+    if (source_zlib_inflate_into(k_zstr, sizeof(k_zstr), (uint8_t *)&w->z, offsetof(gc_zdata, str) + GC_STRTAB_LEN) != SOURCE_OK ||
         source_repo_discover(NULL, &w->repo) != SOURCE_OK ||
         !pjoin(w->p[1], w->repo.common_dir, ZS(w, OFF_ATTIC_DIR))) {
         free(w);
         *rc_out = source_error(json_out, "not a git repository", 128);
         return NULL;
     }
-    char *s = w->lo.z.str;
+    char *s = w->z.str;
     for (size_t i = 0; i < sizeof(w->strings) / sizeof(w->strings[0]); i++) {
         w->strings[i] = s;
         s += strlen(s) + 1;
@@ -344,15 +333,15 @@ static SOURCE_GC_COLD __attribute__((noinline)) gc_ws *ws_open(bool json_out, in
     return w;
 }
 
-static SOURCE_GC_COLD void free_ws(gc_ws *w) {
+static SOURCE_COLD void free_ws(gc_ws *w) {
     for (int i = 0; i < 3; i++) {
-        source_buf_free(&w->lo.rt.b[i]);
+        source_buf_free(&w->b[i]);
     }
-    free(w->lo.entries);
+    free(w->entries);
     free(w);
 }
 
-static SOURCE_GC_COLD size_t unpack_argv(gc_ws *w, unsigned cid, size_t n) {
+static SOURCE_COLD size_t unpack_argv(gc_ws *w, unsigned cid, size_t n) {
     for (const char *p = ZS(w, OFF_GIT);; p += strlen(p) + 1) {
         if (*p == '\0') {
             if (cid-- == 0u) {
@@ -366,7 +355,7 @@ static SOURCE_GC_COLD size_t unpack_argv(gc_ws *w, unsigned cid, size_t n) {
     }
 }
 
-static SOURCE_GC_COLD int git_run(
+static SOURCE_COLD int git_run(
     gc_ws *w,
     const char *dir,
     unsigned cid,
@@ -386,42 +375,39 @@ static SOURCE_GC_COLD int git_run(
         snprintf(w->p[4], SOURCE_PATH_MAX, "%s^{commit}", a1);
         a1 = w->p[4];
     } else if (cid == G_MB || cid == G_BCREATE) {
-        av[n++] = cid == G_MB ? w->lo.rt.main_oid : w->p[4];
+        av[n++] = cid == G_MB ? w->main_oid : w->p[4];
     }
     if (a1 != NULL) {
         av[n++] = a1;
     }
     av[n] = NULL;
     if (cid <= G_REVLIST) {
-        return source_run_git_trimmed(cwd, av, true, &w->lo.rt.b[0]) ? 0 : 1;
+        return source_run_git_trimmed(cwd, av, true, &w->b[0]) ? 0 : 1;
     }
-    source_buf_reset(&w->lo.rt.b[0]);
-    return source_run_git_capture(cwd, av, true, &w->lo.rt.b[0]);
+    source_buf_reset(&w->b[0]);
+    return source_run_git_capture(cwd, av, true, &w->b[0]);
 }
 
-static SOURCE_GC_COLD void append_fields_json(gc_ws *w, const void *obj, unsigned tbl) {
-    source_buf *j = &w->lo.rt.b[0];
+static SOURCE_COLD void append_fields_json(gc_ws *w, const void *obj, unsigned tbl) {
+    source_buf *j = &w->b[0];
     if (tbl >= TBL_GC) {
         source_buf_reset(j);
     }
-    size_t st = w->lo.z.tbl[tbl];
-    size_t en = w->lo.z.tbl[tbl + 1];
+    size_t st = w->z.tbl[tbl];
+    size_t en = w->z.tbl[tbl + 1];
     for (size_t i = st; i < en; i++) {
-        unsigned desc = w->lo.z.fd[i];
+        unsigned desc = w->z.fd[i];
         unsigned kind = desc & 0xfu;
         const char *p = (const char *)obj + (desc >> 4);
-        (void)source_buf_appendf(j, "%c\"%s\":", i > st ? ',' : '{', w->strings[i < 19u ? i : w->lo.z.ki[i - 19u]]);
+        (void)source_buf_appendf(j, "%c\"%s\":", i > st ? ',' : '{', w->strings[i < 19u ? i : w->z.ki[i - 19u]]);
         if (kind <= MF_KSTR) {
             source_json_append_escaped(j, kind < MF_KSTR ? p : w->strings[*(const uint8_t *)p]);
         } else if (kind == MF_BOOL) {
             (void)source_buf_append_str(j, *(const bool *)p ? "true" : "false");
         } else {
             uint64_t v = *(const uint64_t *)(const void *)p;
-            if (kind == MF_I64 && (int64_t)v < 0) {
-                (void)source_buf_append_ch(j, '-');
-                v = 0u - v;
-            }
-            (void)source_buf_appendf(j, "%llu", (unsigned long long)v);
+            if (kind == MF_I64) (void)source_buf_appendf(j, "%lld", (long long)v);
+            else (void)source_buf_appendf(j, "%llu", (unsigned long long)v);
         }
     }
     if (tbl != TBL_GC) {
@@ -429,27 +415,25 @@ static SOURCE_GC_COLD void append_fields_json(gc_ws *w, const void *obj, unsigne
     }
 }
 
-static SOURCE_GC_COLD __attribute__((noinline)) void append_json_arr(gc_ws *w, const void *base, size_t count, unsigned tbl) {
-    (void)source_buf_append_str(&w->lo.rt.b[0], ZS(w, tbl ? OFF_JSON_WT : OFF_JSON_SNAPS));
+static SOURCE_COLD __attribute__((noinline)) void append_json_arr(gc_ws *w, unsigned tbl) {
+    (void)source_buf_append_str(&w->b[0], ZS(w, tbl ? OFF_JSON_WT : OFF_JSON_SNAPS));
     size_t stride = tbl ? sizeof(gc_wt_entry) : sizeof(attic_meta);
-    for (size_t i = 0; i < count; i++) {
+    for (size_t i = 0; i < w->count; i++) {
         if (i > 0) {
-            (void)source_buf_append_ch(&w->lo.rt.b[0], ',');
+            (void)source_buf_append_ch(&w->b[0], ',');
         }
-        append_fields_json(w, (const char *)base + i * stride, tbl);
+        append_fields_json(w, (const char *)w->entries + i * stride, tbl);
     }
 }
 
-SOURCE_GC_COLD int source_parse_duration(const char *s, uint64_t *secs_out) {
-    uint64_t val = 0;
+SOURCE_COLD int source_parse_duration(const char *s, uint64_t *secs_out) {
+    uint64_t val;
     const char *end = s != NULL && secs_out != NULL ? parse_u64(s, &val) : NULL;
     if (end == NULL) {
         return SOURCE_ERR_FORMAT;
     }
-    if (*end == '\0') {
-        if (val != 0 || end != s + 1) {
-            return SOURCE_ERR_FORMAT;
-        }
+    if (!*end) {
+        if (val || end != s + 1) return SOURCE_ERR_FORMAT;
         *secs_out = 0;
         return SOURCE_OK;
     }
@@ -466,7 +450,7 @@ SOURCE_GC_COLD int source_parse_duration(const char *s, uint64_t *secs_out) {
     return SOURCE_ERR_FORMAT;
 }
 
-SOURCE_GC_COLD bool source_attic_id_is_valid(const char *id) {
+SOURCE_COLD bool source_attic_id_is_valid(const char *id) {
     if (id == NULL || *id == '\0') {
         return false;
     }
@@ -480,7 +464,7 @@ SOURCE_GC_COLD bool source_attic_id_is_valid(const char *id) {
     return true;
 }
 
-static SOURCE_GC_COLD int open_rel_dir_nofollow(const char *root, char *rel, bool create_dirs, const char **leaf_out) {
+static SOURCE_COLD int open_rel_dir_nofollow(const char *root, char *rel, bool create_dirs, const char **leaf_out) {
     int dir_fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd < 0) {
         return -1;
@@ -515,7 +499,27 @@ static SOURCE_GC_COLD int open_rel_dir_nofollow(const char *root, char *rel, boo
     return dir_fd;
 }
 
-static SOURCE_GC_COLD int entry_op(
+static SOURCE_COLD __attribute__((noinline)) uint8_t *read_regular(int fd, struct stat *st) {
+    if (fstat(fd, st) || !S_ISREG(st->st_mode) || st->st_size < 0 || (uintmax_t)st->st_size >= SIZE_MAX) return NULL;
+    size_t left = (size_t)st->st_size + 1;
+    uint8_t *data = malloc(left);
+    if (!data) return NULL;
+    uint8_t *p = data;
+    while (left) {
+        ssize_t n = read(fd, p, left);
+        if (n > 0) {
+            p += n;
+            left -= (size_t)n;
+        } else if (!n) {
+            if (left == 1) return data;
+            break;
+        } else if (errno != EINTR) break;
+    }
+    free(data);
+    return NULL;
+}
+
+static SOURCE_COLD int entry_op(
     gc_ws *w,
     const char *src_root,
     char *src_rel,
@@ -532,10 +536,10 @@ static SOURCE_GC_COLD int entry_op(
     const char *dst_leaf = NULL;
     uint8_t *owned = NULL;
     int rc = SOURCE_ERR_IO;
-    if (fstatat(src_dir, src_leaf, &w->lo.rt.st, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (fstatat(src_dir, src_leaf, &w->st, AT_SYMLINK_NOFOLLOW) != 0) {
         goto out;
     }
-    mode_t mode = w->lo.rt.st.st_mode;
+    mode_t mode = w->st.st_mode;
     bool is_lnk = S_ISLNK(mode);
     if ((dst_root == NULL && is_lnk != want_link) || (!is_lnk && !S_ISREG(mode))) {
         goto out;
@@ -543,60 +547,37 @@ static SOURCE_GC_COLD int entry_op(
     if (dst_root != NULL && (dst_dir = open_rel_dir_nofollow(dst_root, dst_rel, true, &dst_leaf)) < 0) {
         goto out;
     }
+    size_t len;
+    const void *data;
     if (is_lnk) {
-        ssize_t n = readlinkat(src_dir, src_leaf, w->p[7], SOURCE_PATH_MAX - 1);
-        if (n < 0 || (size_t)n >= SOURCE_PATH_MAX - 1) {
-            goto out;
-        }
+        char *link = w->p[7];
+        ssize_t n = readlinkat(src_dir, src_leaf, link, SOURCE_PATH_MAX - 1);
+        if (n < 0 || (size_t)n >= SOURCE_PATH_MAX - 1) goto out;
+        link[n] = '\0';
         if (dst_dir >= 0) {
-            w->p[7][n] = '\0';
-            rc = symlinkat(w->p[7], dst_dir, dst_leaf) == 0 ? 1 : SOURCE_ERR_IO;
+            if (!symlinkat(link, dst_dir, dst_leaf)) rc = 1;
             goto out;
         }
-        rc = source_sha256_hex(w->p[7], (size_t)n, w->lo.rt.hex);
-        goto out;
-    }
-    int sfd = openat(src_dir, src_leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-    if (sfd < 0) {
-        goto out;
-    }
-    struct stat *st = &w->lo.rt.st;
-    size_t got = 0;
-    if (fstat(sfd, st) == 0 && S_ISREG(st->st_mode) && st->st_size >= 0 && (uintmax_t)st->st_size < SIZE_MAX) {
-        size_t cap = (size_t)st->st_size + 1;
-        owned = malloc(cap);
-        while (owned != NULL && got < cap) {
-            ssize_t n = read(sfd, owned + got, cap - got);
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            if (n <= 0) {
-                if (n == 0 && got == cap - 1) {
-                    rc = SOURCE_OK;
-                }
-                break;
-            }
-            got += (size_t)n;
-        }
-    }
-    close(sfd);
-    if (rc != SOURCE_OK) {
-        goto out;
+        len = (size_t)n;
+        data = link;
+    } else {
+        int fd = openat(src_dir, src_leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) goto out;
+        owned = read_regular(fd, &w->st);
+        close(fd);
+        if (!owned) goto out;
+        len = (size_t)w->st.st_size;
+        data = owned;
     }
     if (dst_dir < 0) {
-        rc = source_sha256_hex(owned, got, w->lo.rt.hex);
-        goto out;
+        rc = source_sha256_hex(data, len, w->hex);
+    } else {
+        int fd = openat(dst_dir, dst_leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) goto out;
+        if (!source_write_all(fd, data, len) && !fchmod(fd, mode & 07777)) rc = SOURCE_OK;
+        else (void)unlinkat(dst_dir, dst_leaf, 0);
+        close(fd);
     }
-    int dfd = openat(dst_dir, dst_leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (dfd < 0) {
-        rc = SOURCE_ERR_IO;
-        goto out;
-    }
-    if (source_write_all(dfd, owned, got) != SOURCE_OK || fchmod(dfd, mode & 07777) != 0) {
-        rc = SOURCE_ERR_IO;
-        (void)unlinkat(dst_dir, dst_leaf, 0);
-    }
-    close(dfd);
 out:
     free(owned);
     if (dst_dir >= 0) {
@@ -606,8 +587,8 @@ out:
     return rc;
 }
 
-static SOURCE_GC_COLD void scan_tree_stats(gc_ws *w, gc_wt_entry *e, size_t plen, int depth) {
-    char *path = e->path;
+static SOURCE_COLD void scan_tree_stats(gc_wt_entry *e, char *path, struct stat *st, int depth) {
+    size_t plen = strlen(path);
     DIR *d = depth <= 256 ? opendir(path) : NULL;
     if (d == NULL) {
         e->incomplete_scan = true;
@@ -629,34 +610,34 @@ static SOURCE_GC_COLD void scan_tree_stats(gc_ws *w, gc_wt_entry *e, size_t plen
             continue;
         }
         path[plen] = '\0';
-        if (!pjoin(path, path, name) || lstat(path, &w->lo.rt.st) != 0) {
+        if (!pjoin(path, path, name) || lstat(path, st) != 0) {
             e->incomplete_scan = true;
             continue;
         }
-        if ((int64_t)w->lo.rt.st.st_mtime > e->last_mtime) {
-            e->last_mtime = (int64_t)w->lo.rt.st.st_mtime;
+        if ((int64_t)st->st_mtime > e->last_mtime) {
+            e->last_mtime = (int64_t)st->st_mtime;
         }
-        mode_t ft = w->lo.rt.st.st_mode & S_IFMT;
+        mode_t ft = st->st_mode & S_IFMT;
         if (ft == S_IFDIR) {
-            scan_tree_stats(w, e, strlen(path), depth + 1);
+            scan_tree_stats(e, path, st, depth + 1);
         } else if (ft == S_IFREG || ft == S_IFLNK) {
-            e->c.stats[5] += (uint64_t)w->lo.rt.st.st_size;
+            e->c.stats[5] += (uint64_t)st->st_size;
         }
     }
     path[plen] = '\0';
     closedir(d);
 }
 
-static SOURCE_GC_COLD bool any_joined_nul(gc_ws *w, const char *dir, const char *names_nul) {
+static SOURCE_COLD bool any_joined_nul(gc_ws *w, const char *dir, const char *names_nul) {
     for (const char *p = names_nul; *p != '\0'; p += strlen(p) + 1) {
-        if (source_joined_stat(dir, p, &w->lo.rt.st, false)) {
+        if (source_joined_stat(dir, p, &w->st, false)) {
             return true;
         }
     }
     return false;
 }
 
-static SOURCE_GC_COLD uint8_t check_active_locks(gc_ws *w, const gc_wt_entry *wt) {
+static SOURCE_COLD uint8_t check_active_locks(gc_ws *w, const gc_wt_entry *wt) {
     int *ep = &errno;
     const char *n = ZS(w, OFF_WL);
     for (size_t i = 0; *n != '\0'; i++, n += strlen(n) + 1) {
@@ -665,7 +646,7 @@ static SOURCE_GC_COLD uint8_t check_active_locks(gc_ws *w, const gc_wt_entry *wt
             continue;
         }
         if (i < 3) {
-            if (lstat(w->p[3], &w->lo.rt.st) == 0) {
+            if (lstat(w->p[3], &w->st) == 0) {
                 return S_GIT_LOCK_FILE;
             }
             continue;
@@ -681,7 +662,7 @@ static SOURCE_GC_COLD uint8_t check_active_locks(gc_ws *w, const gc_wt_entry *wt
         uint8_t rsn = S_LIVE_LOCK;
         if (nr > 0) {
             w->p[3][nr] = '\0';
-            uint64_t v = 0;
+            uint64_t v;
             const char *end = parse_u64(w->p[3], &v);
             if (end != NULL && v > 0 && v <= INT32_MAX && (unsigned char)*end <= ' ') {
                 if (kill((pid_t)v, 0) == 0 || *ep == EPERM) {
@@ -699,31 +680,31 @@ static SOURCE_GC_COLD uint8_t check_active_locks(gc_ws *w, const gc_wt_entry *wt
     return 0;
 }
 
-static SOURCE_GC_COLD void resolve_main_ref(gc_ws *w) {
+static SOURCE_COLD void resolve_main_ref(gc_ws *w) {
     for (const char *c = ZS(w, OFF_CANDS); *c != '\0'; c += strlen(c) + 1) {
         const char *cand = c;
         if (c[0] == '\1') {
-            if (!source_read_symref_joined(w->repo.common_dir, ZS(w, OFF_ORIG_HEAD), w->lo.h.main_ref, sizeof(w->lo.h.main_ref))) {
+            if (!source_read_symref_joined(w->repo.common_dir, ZS(w, OFF_ORIG_HEAD), w->h.main_ref, sizeof(w->h.main_ref))) {
                 continue;
             }
-            cand = w->lo.h.main_ref;
+            cand = w->h.main_ref;
         }
         if (git_run(w, NULL, G_REVPARSE, cand) == 0) {
-            source_copy_cstr(w->lo.rt.main_oid, sizeof(w->lo.rt.main_oid), w->lo.rt.b[0].data);
+            source_copy_cstr(w->main_oid, sizeof(w->main_oid), w->b[0].data);
             if (strcmp(cand, ZS(w, OFF_HEAD)) == 0 &&
-                source_read_symref_joined(w->repo.common_dir, ZS(w, OFF_HEAD), w->lo.h.main_ref, sizeof(w->lo.h.main_ref))) {
+                source_read_symref_joined(w->repo.common_dir, ZS(w, OFF_HEAD), w->h.main_ref, sizeof(w->h.main_ref))) {
                 break;
             }
             if (c[0] != '\1') {
-                source_copy_cstr(w->lo.h.main_ref, sizeof(w->lo.h.main_ref), cand);
+                source_copy_cstr(w->h.main_ref, sizeof(w->h.main_ref), cand);
             }
             break;
         }
-        w->lo.h.main_ref[0] = '\0';
+        w->h.main_ref[0] = '\0';
     }
 }
 
-static SOURCE_GC_COLD const char *parse_json_str(const char *esc, const char *p, char *out, size_t out_sz) {
+static SOURCE_COLD const char *parse_json_str(const char *esc, const char *p, char *out, size_t out_sz) {
     if (*p++ != '"') {
         return NULL;
     }
@@ -761,12 +742,12 @@ static SOURCE_GC_COLD const char *parse_json_str(const char *esc, const char *p,
     return NULL;
 }
 
-static SOURCE_GC_COLD bool read_meta_file(gc_ws *w, const char *snap_dir, attic_meta *m) {
-    if (source_read_joined_file(snap_dir, ZS(w, OFF_META_JSON), &w->lo.rt.mraw, &w->lo.rt.mlen) != SOURCE_OK) {
+static SOURCE_COLD bool read_meta_file(gc_ws *w, const char *snap_dir, attic_meta *m) {
+    if (source_read_joined_file(snap_dir, ZS(w, OFF_META_JSON), &w->mraw, &w->mlen) != SOURCE_OK) {
         return false;
     }
     memset(m, 0, sizeof(*m));
-    const char *p = skip_ws((const char *)w->lo.rt.mraw);
+    const char *p = skip_ws((const char *)w->mraw);
     bool ok = false;
     if (*p++ != '{') {
         goto out;
@@ -781,12 +762,12 @@ static SOURCE_GC_COLD bool read_meta_file(gc_ws *w, const char *snap_dir, attic_
             goto out;
         }
         p = skip_ws(p + 1);
-        int i = source_word_index(w->p[7], w->lo.z.str);
-        unsigned desc = (unsigned)i < 19 ? w->lo.z.fd[i] : MF_KSTR;
+        int i = source_word_index(w->p[7], w->z.str);
+        unsigned desc = (unsigned)i < 19 ? w->z.fd[i] : MF_KSTR;
         unsigned kind = desc & 0xfu;
         char *slot = kind == MF_KSTR ? w->p[7] : (char *)m + (desc >> 4);
         if (kind <= MF_KSTR && *p == '"') {
-            p = parse_json_str(ZS(w, OFF_JSON_ESC), p, slot, w->lo.z.str_sz[kind]);
+            p = parse_json_str(ZS(w, OFF_JSON_ESC), p, slot, w->z.str_sz[kind]);
             if (p == NULL) {
                 goto out;
             }
@@ -802,7 +783,7 @@ static SOURCE_GC_COLD bool read_meta_file(gc_ws *w, const char *snap_dir, attic_
             }
         } else if (kind >= MF_U64) {
             bool neg = *p == '-';
-            uint64_t uv = 0;
+            uint64_t uv;
             if ((p = parse_u64(p + (neg ? 1 : 0), &uv)) == NULL) {
                 goto out;
             }
@@ -818,15 +799,15 @@ static SOURCE_GC_COLD bool read_meta_file(gc_ws *w, const char *snap_dir, attic_
         }
     }
 out:
-    free(w->lo.rt.mraw);
+    free(w->mraw);
     return ok;
 }
 
-static SOURCE_GC_COLD bool manifest_find_next(gc_ws *w, size_t *pos, const char *rel) {
+static SOURCE_COLD bool manifest_find_next(gc_ws *w, size_t *pos, const char *rel) {
     size_t rlen = strlen(rel);
-    const uint8_t *line = NULL;
-    size_t llen = 0;
-    while (source_next_line(w->lo.rt.mraw, w->lo.rt.mlen, pos, &line, &llen)) {
+    const uint8_t *line;
+    size_t llen;
+    while (source_next_line(w->mraw, w->mlen, pos, &line, &llen)) {
         if (llen == 66 + rlen && memcmp(line + 66, rel, rlen) == 0) {
             return true;
         }
@@ -834,13 +815,13 @@ static SOURCE_GC_COLD bool manifest_find_next(gc_ws *w, size_t *pos, const char 
     return false;
 }
 
-static SOURCE_GC_COLD bool add_manifest(gc_ws *w, int art_idx) {
+static SOURCE_COLD bool add_manifest(gc_ws *w, int art_idx) {
     char *rel = art_path(w, w->p[3], art_idx);
     if (rel == NULL) {
         return false;
     }
     if (art_idx >= 0 && art_idx != 2) {
-        const source_buf *b = &w->lo.rt.b[art_idx == 3 ? 1 : (art_idx == 4 ? 2 : 0)];
+        const source_buf *b = &w->b[art_idx == 3 ? 1 : (art_idx == 4 ? 2 : 0)];
         if (source_write_file_atomic(w->p[4], b->data != NULL ? b->data : "", b->len, 0644) != SOURCE_OK) {
             return false;
         }
@@ -850,18 +831,20 @@ static SOURCE_GC_COLD bool add_manifest(gc_ws *w, int art_idx) {
     }
     bool is_link = art_idx < -1;
     bool ok = entry_op(w, w->p[3], rel, NULL, NULL, is_link) == SOURCE_OK &&
-              source_buf_appendf(&w->lo.rt.b[2], "%s %c%s\n", w->lo.rt.hex, is_link ? '@' : ' ', rel) == SOURCE_OK;
+              source_buf_appendf(&w->b[2], "%s %c%s\n", w->hex, is_link ? '@' : ' ', rel) == SOURCE_OK;
     if (art_idx >= 0) {
-        w->lo.m.has[art_idx] = ok;
+        w->m.has[art_idx] = ok;
     }
     return ok;
 }
 
-static SOURCE_GC_COLD bool walk_untracked(gc_ws *w, int mode, const char *snap_dir, const char *wt_dir) {
+typedef enum { SAVE_FILES, VERIFY_FILES, RESTORE_FILES } untracked_action;
+
+static SOURCE_COLD bool walk_untracked(gc_ws *w, untracked_action mode, const char *snap_dir, const char *wt_dir) {
     uint8_t *owned = NULL;
-    uint8_t *data = (uint8_t *)w->lo.rt.b[1].data;
-    size_t len = w->lo.rt.b[1].len;
-    if (mode != 0) {
+    uint8_t *data = (uint8_t *)w->b[1].data;
+    size_t len = w->b[1].len;
+    if (mode != SAVE_FILES) {
         if (source_read_joined_file(snap_dir, ZS(w, OFF_UNTRACKED_LIST), &owned, &len) != SOURCE_OK) {
             return false;
         }
@@ -876,22 +859,14 @@ static SOURCE_GC_COLD bool walk_untracked(gc_ws *w, int mode, const char *snap_d
             !pjoin(w->p[6], ZS(w, OFF_UNTRACKED), rel)) {
             goto done;
         }
-        if (mode == 1) {
-            if (!manifest_find_next(w, &manifest_pos, w->p[6])) {
-                goto done;
-            }
+        if (mode == VERIFY_FILES) {
+            if (!manifest_find_next(w, &manifest_pos, w->p[6])) goto done;
+        } else if (mode == SAVE_FILES) {
+            int cr = entry_op(w, wt_dir, rel, snap_dir, w->p[6], false);
+            if (cr < 0 || !add_manifest(w, cr > 0 ? -2 : -1)) goto done;
         } else {
-            int cr = entry_op(w, mode ? snap_dir : wt_dir, mode ? w->p[6] : rel, mode ? wt_dir : snap_dir, mode ? rel : w->p[6], false);
-            if (cr < 0) {
-                goto done;
-            }
-            if (mode == 0) {
-                if (!add_manifest(w, cr > 0 ? -2 : -1)) {
-                    goto done;
-                }
-            } else {
-                w->lo.h.untracked_restored++;
-            }
+            if (entry_op(w, snap_dir, w->p[6], wt_dir, rel, false) < 0) goto done;
+            w->h.untracked_restored++;
         }
         up += slen + 1;
     }
@@ -901,24 +876,24 @@ done:
     return ok;
 }
 
-static SOURCE_GC_COLD bool run_artifact(gc_ws *w, const char *snap_dir, unsigned index, unsigned cmd, const char *dir) {
-    return !w->lo.m.has[index] || (art_path(w, snap_dir, (int)index) && git_run(w, dir, cmd, w->p[4]) == 0);
+static SOURCE_COLD bool run_artifact(gc_ws *w, const char *snap_dir, unsigned index, unsigned cmd, const char *dir) {
+    return !w->m.has[index] || (art_path(w, snap_dir, (int)index) && git_run(w, dir, cmd, w->p[4]) == 0);
 }
 
-static SOURCE_GC_COLD bool verify_snapshot(gc_ws *w, const char *snap_dir) {
-    if (source_read_joined_file(snap_dir, ZS(w, OFF_MANIFEST), &w->lo.rt.mraw, &w->lo.rt.mlen) != SOURCE_OK) {
+static SOURCE_COLD bool verify_snapshot(gc_ws *w, const char *snap_dir) {
+    if (source_read_joined_file(snap_dir, ZS(w, OFF_MANIFEST), &w->mraw, &w->mlen) != SOURCE_OK) {
         return false;
     }
     bool ok = false;
-    if (source_sha256_hex(w->lo.rt.mraw, w->lo.rt.mlen, w->lo.rt.hex) != SOURCE_OK ||
-        strcmp(w->lo.rt.hex, w->lo.m.manifest_sha256) != 0) {
+    if (source_sha256_hex(w->mraw, w->mlen, w->hex) != SOURCE_OK ||
+        strcmp(w->hex, w->m.manifest_sha256) != 0) {
         goto done;
     }
 
     size_t pos = 0;
-    const uint8_t *line = NULL;
-    size_t llen = 0;
-    while (source_next_line(w->lo.rt.mraw, w->lo.rt.mlen, &pos, &line, &llen)) {
+    const uint8_t *line;
+    size_t llen;
+    while (source_next_line(w->mraw, w->mlen, &pos, &line, &llen)) {
         if (llen == 0) {
             continue;
         }
@@ -930,44 +905,44 @@ static SOURCE_GC_COLD bool verify_snapshot(gc_ws *w, const char *snap_dir) {
         w->p[5][rlen] = '\0';
         if (!source_path_is_safe(w->p[5], rlen) ||
             entry_op(w, snap_dir, w->p[5], NULL, NULL, line[65] == '@') != SOURCE_OK ||
-            memcmp(w->lo.rt.hex, line, 64) != 0) {
+            memcmp(w->hex, line, 64) != 0) {
             goto done;
         }
     }
 
     pos = 0;
     for (size_t i = 0; i < 4; i++) {
-        if (w->lo.m.has[i] && !manifest_find_next(w, &pos, w->strings[S_ARTS + i])) {
+        if (w->m.has[i] && !manifest_find_next(w, &pos, w->strings[S_ARTS + i])) {
             goto done;
         }
     }
 
-    if (w->lo.m.has[3] && !walk_untracked(w, 1, snap_dir, NULL)) {
+    if (w->m.has[3] && !walk_untracked(w, VERIFY_FILES, snap_dir, NULL)) {
         goto done;
     }
 
     ok = run_artifact(w, snap_dir, 2, G_BVER, NULL);
 done:
-    free(w->lo.rt.mraw);
+    free(w->mraw);
     return ok;
 }
 
-static SOURCE_GC_COLD __attribute__((noinline)) bool create_attic_snapshot(gc_ws *w, gc_wt_entry *wt) {
-    memset(&w->lo.m, 0, sizeof(w->lo.m));
-    source_buf_reset(&w->lo.rt.b[2]);
+static SOURCE_COLD __attribute__((noinline)) bool create_attic_snapshot(gc_ws *w, gc_wt_entry *wt) {
+    memset(&w->m, 0, sizeof(w->m));
+    source_buf_reset(&w->b[2]);
     time_t now = time(NULL);
     struct tm tm_utc;
 
     if (gmtime_r(&now, &tm_utc) == NULL ||
-        strftime(w->lo.m.created_at, sizeof(w->lo.m.created_at), "%Y-%m-%dT%H:%M:%SZ", &tm_utc) == 0) {
+        strftime(w->m.created_at, sizeof(w->m.created_at), "%Y-%m-%dT%H:%M:%SZ", &tm_utc) == 0) {
         return false;
     }
 
-    size_t prefix = strftime(w->lo.m.id, sizeof(w->lo.m.id), "%Y%m%dT%H%M%SZ-", &tm_utc);
+    size_t prefix = strftime(w->m.id, sizeof(w->m.id), "%Y%m%dT%H%M%SZ-", &tm_utc);
     if (!prefix) {
         return false;
     }
-    char *dst = w->lo.m.id + prefix;
+    char *dst = w->m.id + prefix;
     for (size_t i = 0; wt->admin_name[i] != '\0' && i < 48; i++) {
         unsigned char c = (unsigned char)wt->admin_name[i];
         *dst++ = (c <= ' ' || c == '.' || c == '\\' || c >= 0x7f) ? '-' : (char)c;
@@ -978,7 +953,7 @@ static SOURCE_GC_COLD __attribute__((noinline)) bool create_attic_snapshot(gc_ws
         if (seq > 0) {
             snprintf(dst, 16, "-%u", seq + 1);
         }
-        if (pjoin(w->p[2], w->p[1], w->lo.m.id) && lstat(w->p[2], &w->lo.rt.st) != 0) {
+        if (pjoin(w->p[2], w->p[1], w->m.id) && lstat(w->p[2], &w->st) != 0) {
             goto got_id;
         }
     }
@@ -992,14 +967,14 @@ got_id:
         return false;
     }
 
-    w->lo.m.created_epoch = (int64_t)now;
-    w->lo.m.c = wt->c;
-    source_copy_cstr(w->lo.m.original_path, sizeof(w->lo.m.original_path), wt->path);
-    source_copy_cstr(w->lo.m.main_ref, sizeof(w->lo.m.main_ref), w->lo.h.main_ref);
+    w->m.created_epoch = (int64_t)now;
+    w->m.c = wt->c;
+    source_copy_cstr(w->m.original_path, sizeof(w->m.original_path), wt->path);
+    source_copy_cstr(w->m.main_ref, sizeof(w->m.main_ref), w->h.main_ref);
 
     for (unsigned pass = 0; pass < 2; pass++) {
         if (git_run(w, wt->path, G_DIFF, pass == 0 ? ZS(w, OFF_CACHED) : NULL) != 0 ||
-            (w->lo.rt.b[0].len > 0 && !add_manifest(w, (int)pass))) {
+            (w->b[0].len > 0 && !add_manifest(w, (int)pass))) {
             goto fail;
         }
     }
@@ -1017,36 +992,81 @@ got_id:
         }
     }
 
-    if (w->lo.rt.b[1].len > 0 &&
-        (!walk_untracked(w, 0, w->p[3], wt->path) || !add_manifest(w, 3))) {
+    if (w->b[1].len > 0 &&
+        (!walk_untracked(w, SAVE_FILES, w->p[3], wt->path) || !add_manifest(w, 3))) {
         goto fail;
     }
 
     if (!add_manifest(w, 4) ||
-        source_sha256_hex(w->lo.rt.b[2].data, w->lo.rt.b[2].len, w->lo.m.manifest_sha256) != SOURCE_OK) {
+        source_sha256_hex(w->b[2].data, w->b[2].len, w->m.manifest_sha256) != SOURCE_OK) {
         goto fail;
     }
 
-    source_buf_reset(&w->lo.rt.b[0]);
-    append_fields_json(w, &w->lo.m, TBL_META);
-    (void)source_buf_append_ch(&w->lo.rt.b[0], '\n');
+    source_buf_reset(&w->b[0]);
+    append_fields_json(w, &w->m, TBL_META);
+    (void)source_buf_append_ch(&w->b[0], '\n');
     if (!add_manifest(w, 5) ||
-        !read_meta_file(w, w->p[3], &w->lo.m) ||
+        !read_meta_file(w, w->p[3], &w->m) ||
         !verify_snapshot(w, w->p[3]) ||
         rename(w->p[3], w->p[2]) != 0) {
         goto fail;
     }
 
-    source_copy_cstr(wt->attic_id, sizeof(wt->attic_id), w->lo.m.id);
+    source_copy_cstr(wt->attic_id, sizeof(wt->attic_id), w->m.id);
     return true;
 fail:
     (void)source_rm_rf(w->p[3]);
     return false;
 }
 
-static SOURCE_GC_COLD bool index_hides_edits(gc_ws *w, const char *path) {
-    const char *args[] = {"ls-files", "-v", "-z", NULL};
-    source_buf *out = &w->lo.rt.b[0];
+static SOURCE_COLD uint8_t read_status(gc_ws *w, gc_wt_entry *e, const source_gc_opts *opts) {
+    source_buf_reset(&w->b[1]);
+    uint8_t reason = 0u;
+    if (git_run(w, e->path, G_STATUS, NULL)) return S_ATTIC_FAILED;
+    if (!w->b[0].len) return 0;
+    const char *s = w->b[0].data;
+    const char *se = s + w->b[0].len;
+    if (se[-1]) return S_ATTIC_FAILED;
+    while (s < se) {
+        if (se - s < 5 || s[2] != ' ' || !s[3]) return S_ATTIC_FAILED;
+        char x = s[0];
+        char y = s[1];
+        const char *rel = s + 3;
+        size_t rlen = strlen(rel);
+        s = rel + rlen + 1;
+        if (x == '!') {
+            continue;
+        }
+        if (reason == 0u && source_joined_stat(e->path, rel, &w->st, false) &&
+            S_ISDIR(w->st.st_mode)) {
+            reason = S_DIRTY_SUB;
+        }
+        if (x == '?') {
+            e->c.stats[3]++;
+            if (opts->attic && !opts->dry_run && source_buf_append(&w->b[1], rel, rlen + 1) != SOURCE_OK) {
+                return S_ATTIC_FAILED;
+            }
+        } else {
+            if (x == 'U' || y == 'U' || (x == y && (x == 'A' || x == 'D'))) {
+                reason = S_CONFLICT;
+            }
+            e->c.stats[0]++;
+            e->c.stats[1] += x != ' ';
+            e->c.stats[2] += y != ' ';
+            if (x == 'R' || x == 'C' || y == 'R' || y == 'C') {
+                if (s == se || *s == '\0') {
+                    return S_ATTIC_FAILED;
+                }
+                s += strlen(s) + 1;
+            }
+        }
+    }
+    return reason;
+}
+
+static SOURCE_COLD bool index_hides_edits(gc_ws *w, const char *path) {
+    static const char *const args[] = {"ls-files", "-v", "-z", NULL};
+    source_buf *out = &w->b[0];
     source_buf_reset(out);
     if (source_run_git_capture(path, args, true, out) != 0) {
         return true;
@@ -1059,7 +1079,7 @@ static SOURCE_GC_COLD bool index_hides_edits(gc_ws *w, const char *path) {
             return true;
         }
         if (entry[0] == 'S' && (!pjoin(w->p[4], path, entry + 2) ||
-            lstat(w->p[4], &w->lo.rt.st) == 0 || errno != ENOENT)) {
+            lstat(w->p[4], &w->st) == 0 || errno != ENOENT)) {
             return true;
         }
         pos += n + 1;
@@ -1071,7 +1091,7 @@ static int cmp_gc_wt(const void *a, const void *b) {
     return strcmp(((const gc_wt_entry *)a)->admin_name, ((const gc_wt_entry *)b)->admin_name);
 }
 
-static SOURCE_GC_COLD __attribute__((noinline)) bool too_recent(const gc_wt_entry *e, int64_t now, const source_gc_opts *opts) {
+static SOURCE_COLD __attribute__((noinline)) bool too_recent(const gc_wt_entry *e, int64_t now, const source_gc_opts *opts) {
     return opts->older_than_seconds > 0 &&
            (e->last_mtime >= now || (uint64_t)(now - e->last_mtime) < opts->older_than_seconds);
 }
@@ -1084,7 +1104,7 @@ static int cmp_attic_newest(const void *a, const void *b) {
         : strcmp(mb->id, ma->id);
 }
 
-static SOURCE_GC_COLD __attribute__((noinline)) bool collect_entries(gc_ws *w, const source_gc_opts *opts, int64_t now) {
+static SOURCE_COLD __attribute__((noinline)) bool collect_entries(gc_ws *w, const source_gc_opts *opts, int64_t now) {
     size_t cap = 0;
     size_t stride = opts ? sizeof(gc_wt_entry) : sizeof(attic_meta);
     char *dir = w->p[opts ? 2 : 1];
@@ -1099,38 +1119,38 @@ static SOURCE_GC_COLD __attribute__((noinline)) bool collect_entries(gc_ws *w, c
             (opts && !source_resolve_admin_wt_root(child, 0u, w->p[4], SOURCE_PATH_MAX))) {
             continue;
         }
-        if (!source_vec_grow(&w->lo.entries, &cap, w->lo.count + 1, stride, 8)) {
+        if (!source_vec_grow(&w->entries, &cap, w->count + 1, stride, 8)) {
             closedir(d);
             return false;
         }
-        void *slot = (char *)w->lo.entries + w->lo.count * stride;
+        void *slot = (char *)w->entries + w->count * stride;
         if (!opts) {
-            w->lo.count += read_meta_file(w, child, slot);
+            w->count += read_meta_file(w, child, slot);
             continue;
         }
-        w->lo.count++;
+        w->count++;
         gc_wt_entry *e = slot;
         memset(e, 0, sizeof(*e));
         source_copy_cstr(e->admin_name, sizeof(e->admin_name), name);
         realpath_or_copy(child, e->admin_dir);
         realpath_or_copy(w->p[4], e->path);
-        e->locked = source_joined_stat(e->admin_dir, ZS(w, OFF_LOCKED), &w->lo.rt.st, false);
+        e->locked = source_joined_stat(e->admin_dir, ZS(w, OFF_LOCKED), &w->st, false);
         if (is_dir_st(w, w->p[4], false)) {
             e->dir_exists = true;
-            e->last_mtime = (int64_t)w->lo.rt.st.st_mtime;
+            e->last_mtime = (int64_t)w->st.st_mtime;
             if (opts->json_output || (!e->locked && !too_recent(e, now, opts))) {
-                scan_tree_stats(w, e, strlen(e->path), 0);
+                scan_tree_stats(e, e->path, &w->st, 0);
             }
         }
     }
     closedir(d);
-    if (w->lo.count > 1) {
-        qsort(w->lo.entries, w->lo.count, stride, opts ? cmp_gc_wt : cmp_attic_newest);
+    if (w->count > 1) {
+        qsort(w->entries, w->count, stride, opts ? cmp_gc_wt : cmp_attic_newest);
     }
     return true;
 }
 
-SOURCE_GC_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts *opts) {
+SOURCE_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts *opts) {
     double t_start = source_now_ms();
     int rc = 0;
     gc_ws *w = ws_open(opts->json_output, &rc);
@@ -1148,9 +1168,9 @@ SOURCE_GC_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts 
         rc = source_error(opts->json_output, "out of memory", 1);
         goto done;
     }
-    gc_wt_entry *wts = w->lo.entries;
-    size_t wt_count = w->lo.count;
-    w->lo.h.cnt[0] = wt_count;
+    gc_wt_entry *wts = w->entries;
+    size_t wt_count = w->count;
+    w->h.cnt[0] = wt_count;
 
     for (size_t i = 0; i < wt_count; i++) {
         gc_wt_entry *e = &wts[i];
@@ -1162,7 +1182,7 @@ SOURCE_GC_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts 
         if (e->locked) {
             e->sar[0] = S_LOCKED;
             rsn = S_GIT_LOCKED;
-            w->lo.h.cnt[3]++;
+            w->h.cnt[3]++;
         } else if ((e->dir_exists && w->p[0][0] != '\0' && source_path_is_within(e->path, w->p[0])) ||
                    strcmp(e->admin_dir, w->p[8]) == 0) {
             rsn = S_CUR_WT;
@@ -1176,13 +1196,13 @@ SOURCE_GC_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts 
         if (!rsn || opts->json_output) {
             (void)source_read_head_symref(e->admin_dir, e->c.branch, sizeof(e->c.branch), NULL, 0);
             if (git_run(w, e->admin_dir, G_REVPARSE, ZS(w, OFF_HEAD)) == 0) {
-                source_copy_cstr(e->c.head, sizeof(e->c.head), w->lo.rt.b[0].data);
+                source_copy_cstr(e->c.head, sizeof(e->c.head), w->b[0].data);
             }
         }
         if (rsn != 0) {
             e->sar[2] = rsn;
             if (e->sar[0] == S_ACTIVE) {
-                w->lo.h.cnt[4]++;
+                w->h.cnt[4]++;
             }
             continue;
         }
@@ -1190,70 +1210,22 @@ SOURCE_GC_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts 
         bool merged = false;
         if (e->c.head[0] != '\0') {
             const char *range = e->c.head;
-            if (w->lo.rt.main_oid[0] != '\0' &&
+            if (w->main_oid[0] != '\0' &&
                 git_run(w, NULL, G_MB, e->c.head) == 0) {
-                if (strcmp(w->lo.rt.b[0].data, e->c.head) == 0) {
+                if (strcmp(w->b[0].data, e->c.head) == 0) {
                     merged = true;
                 } else {
-                    source_copy_cstr(e->c.base, sizeof(e->c.base), w->lo.rt.b[0].data);
-                    snprintf(w->p[4], SOURCE_PATH_MAX, "%s..%s", w->lo.rt.main_oid, e->c.head);
+                    source_copy_cstr(e->c.base, sizeof(e->c.base), w->b[0].data);
+                    snprintf(w->p[4], SOURCE_PATH_MAX, "%s..%s", w->main_oid, e->c.head);
                     range = w->p[4];
                 }
             }
             if (!merged && (opts->attic || opts->json_output) && git_run(w, NULL, G_REVLIST, range) == 0) {
-                (void)parse_u64(w->lo.rt.b[0].data, &e->c.stats[4]);
+                (void)parse_u64(w->b[0].data, &e->c.stats[4]);
             }
         }
 
-        source_buf_reset(&w->lo.rt.b[1]);
-        uint8_t unsafe_rsn = 0u;
-        if (git_run(w, e->path, G_STATUS, NULL) != 0) {
-            unsafe_rsn = S_ATTIC_FAILED;
-        } else if (w->lo.rt.b[0].len != 0) {
-            const char *s = w->lo.rt.b[0].data;
-            const char *se = s + w->lo.rt.b[0].len;
-            if (se[-1] != '\0') {
-                unsafe_rsn = S_ATTIC_FAILED;
-            }
-            while (s < se && unsafe_rsn != S_ATTIC_FAILED) {
-                if (se - s < 5 || s[2] != ' ' || s[3] == '\0') {
-                    unsafe_rsn = S_ATTIC_FAILED;
-                    break;
-                }
-                char x = s[0];
-                char y = s[1];
-                const char *rel = s + 3;
-                size_t rlen = strlen(rel);
-                s = rel + rlen + 1;
-                if (x == '!') {
-                    continue;
-                }
-                if (unsafe_rsn == 0u && source_joined_stat(e->path, rel, &w->lo.rt.st, false) &&
-                    S_ISDIR(w->lo.rt.st.st_mode)) {
-                    unsafe_rsn = S_DIRTY_SUB;
-                }
-                if (x == '?') {
-                    e->c.stats[3]++;
-                    if (opts->attic && !opts->dry_run && source_buf_append(&w->lo.rt.b[1], rel, rlen + 1) != SOURCE_OK) {
-                        unsafe_rsn = S_ATTIC_FAILED;
-                    }
-                } else {
-                    if (x == 'U' || y == 'U' || (x == y && (x == 'A' || x == 'D'))) {
-                        unsafe_rsn = S_CONFLICT;
-                    }
-                    e->c.stats[0]++;
-                    e->c.stats[1] += x != ' ';
-                    e->c.stats[2] += y != ' ';
-                    if (x == 'R' || x == 'C' || y == 'R' || y == 'C') {
-                        if (s == se || *s == '\0') {
-                            unsafe_rsn = S_ATTIC_FAILED;
-                            break;
-                        }
-                        s += strlen(s) + 1;
-                    }
-                }
-            }
-        }
+        uint8_t unsafe_rsn = read_status(w, e, opts);
         if (unsafe_rsn != S_CONFLICT && any_joined_nul(w, e->admin_dir, ZS(w, OFF_OPS))) {
             unsafe_rsn = S_IN_PROG;
         }
@@ -1287,8 +1259,8 @@ SOURCE_GC_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts 
         if (act == S_REMOVED || act == S_ATTIC_RM) {
             unsigned is_a = act == S_ATTIC_RM ? 1u : 0u;
             if (git_run(w, NULL, G_WT_RM + is_a, e->path) == 0) {
-                w->lo.h.cnt[1u + is_a]++;
-                w->lo.h.cnt[6] += e->c.stats[5];
+                w->h.cnt[1u + is_a]++;
+                w->h.cnt[6] += e->c.stats[5];
             } else {
                 act = S_KEPT;
                 rsn = S_RM_FAILED;
@@ -1297,21 +1269,21 @@ SOURCE_GC_COLD __attribute__((noinline)) int source_cmd_gc(const source_gc_opts 
         e->sar[1] = act;
         if (act == S_KEPT) {
             e->sar[2] = rsn;
-            w->lo.h.cnt[5]++;
+            w->h.cnt[5]++;
         }
     }
 
     if (opts->json_output) {
-        w->lo.h.opts = *opts;
-        w->lo.h.ok_flag = true;
-        append_fields_json(w, &w->lo.h, TBL_GC);
-        append_json_arr(w, wts, wt_count, TBL_WT);
-        (void)source_buf_appendf(&w->lo.rt.b[0], "],\"elapsed_ms\":%.2f}\n", source_now_ms() - t_start);
-        source_flush_buf_stdout(&w->lo.rt.b[0]);
+        w->h.opts = *opts;
+        w->h.ok_flag = true;
+        append_fields_json(w, &w->h, TBL_GC);
+        append_json_arr(w, TBL_WT);
+        (void)source_buf_appendf(&w->b[0], "],\"elapsed_ms\":%.2f}\n", source_now_ms() - t_start);
+        source_flush_buf_stdout(&w->b[0]);
     } else {
         printf("gc:");
         for (size_t i = 0; i < 7; i++) {
-            printf(" %s=%llu", w->strings[w->lo.z.pl[i]], (unsigned long long)w->lo.h.cnt[i]);
+            printf(" %s=%llu", w->strings[w->z.pl[i]], (unsigned long long)w->h.cnt[i]);
         }
         puts("B");
         for (size_t i = 0; i < wt_count; i++) {
@@ -1324,16 +1296,16 @@ done:
     return rc;
 }
 
-static SOURCE_GC_COLD int attic_list(gc_ws *w, bool json_out) {
+static SOURCE_COLD int attic_list(gc_ws *w, bool json_out) {
     if (!collect_entries(w, NULL, 0)) {
         return source_error(json_out, "out of memory", 1);
     }
-    attic_meta *items = w->lo.entries;
-    size_t count = w->lo.count;
+    attic_meta *items = w->entries;
+    size_t count = w->count;
     if (json_out) {
-        source_json_append_kv(&w->lo.rt.b[0], ZS(w, OFF_JSON_ATTIC), w->p[1]);
-        append_json_arr(w, items, count, TBL_META);
-        (void)source_buf_append_str(&w->lo.rt.b[0], ZS(w, OFF_JSON_END));
+        source_json_append_kv(&w->b[0], ZS(w, OFF_JSON_ATTIC), w->p[1]);
+        append_json_arr(w, TBL_META);
+        (void)source_buf_append_str(&w->b[0], ZS(w, OFF_JSON_END));
     } else {
         for (size_t i = 0; i < count; i++) {
             printf("%s %s %.8s %s\n", items[i].id, items[i].c.branch[0] ? items[i].c.branch : ZS(w, OFF_DASHDASH + 1), items[i].c.head, items[i].original_path);
@@ -1342,53 +1314,50 @@ static SOURCE_GC_COLD int attic_list(gc_ws *w, bool json_out) {
     return 0;
 }
 
-static SOURCE_GC_COLD bool owns_lock(gc_ws *w, const char *reason) {
-    return source_read_trimmed_file(w->p[8], w->p[4], SOURCE_PATH_MAX) && strcmp(w->p[4], reason) == 0;
+static SOURCE_COLD bool owns_lock(gc_ws *w) {
+    return source_read_trimmed_file(w->p[8], w->p[4], SOURCE_PATH_MAX) && strcmp(w->p[4], w->reason) == 0;
 }
 
-static SOURCE_GC_COLD bool attic_restore(gc_ws *w, const source_attic_opts *opts) {
+static SOURCE_COLD bool attic_restore(gc_ws *w, const source_attic_opts *opts) {
     const char *snap_dir = w->p[2];
     char *dest = w->p[3];
 
-    if (!read_meta_file(w, snap_dir, &w->lo.m) || strcmp(w->lo.m.id, opts->id) != 0 ||
-        w->lo.m.c.head[0] == '\0' || !verify_snapshot(w, snap_dir)) {
+    if (!read_meta_file(w, snap_dir, &w->m) || strcmp(w->m.id, opts->id) != 0 ||
+        w->m.c.head[0] == '\0' || !verify_snapshot(w, snap_dir)) {
         return false;
     }
 
-    const char *raw_dest = (opts->dest_path != NULL && opts->dest_path[0] != '\0') ? opts->dest_path : w->lo.m.original_path;
+    const char *raw_dest = (opts->dest_path != NULL && opts->dest_path[0] != '\0') ? opts->dest_path : w->m.original_path;
     if (raw_dest[0] == '\0' || source_path_make_abs(raw_dest, dest, SOURCE_PATH_MAX) != SOURCE_OK ||
-        lstat(dest, &w->lo.rt.st) == 0) {
+        lstat(dest, &w->st) == 0) {
         return false;
     }
 
     if (!run_artifact(w, snap_dir, 2, G_BUNB, NULL)) {
         return false;
     }
-    w->lo.h.bundle_applied = w->lo.m.has[2];
+    w->h.bundle_applied = w->m.has[2];
 
     const char *new_branch = NULL;
-    const char *commit_ish = w->lo.m.c.head;
-    const char *br = w->lo.m.c.branch;
+    const char *commit_ish = w->m.c.head;
+    const char *br = w->m.c.branch;
     if (br[0] != '\0' && pjoin(w->p[5], ZS(w, OFF_REFS_HEADS), br)) {
         if (git_run(w, NULL, G_REVPARSE, w->p[5]) != 0) {
             new_branch = br;
-        } else if (strcmp(w->lo.rt.b[0].data, w->lo.m.c.head) == 0 &&
+        } else if (strcmp(w->b[0].data, w->m.c.head) == 0 &&
                    source_refs_check_worktrees(w->repo.common_dir, w->p[5], true, NULL, NULL, NULL) == SOURCE_OK) {
             commit_ish = br;
         }
     }
-    bool det = new_branch == NULL && commit_ish == w->lo.m.c.head;
-    w->lo.h.detached = det;
+    bool det = new_branch == NULL && commit_ish == w->m.c.head;
+    w->h.detached = det;
 
-    char reason[64];
-    snprintf(reason, sizeof(reason), "src attic restore %d", (int)getpid());
+    char *reason = w->reason;
+    snprintf(reason, sizeof(w->reason), "src attic restore %d", (int)getpid());
     const char **av = w->argv;
-    size_t oa = 0;
-    av[oa++] = "src";
-    av[oa++] = "add";
-    av[oa++] = "-q";
-    av[oa++] = "--lock";
-    av[oa++] = "--reason";
+    static const char *const add[] = {"src", "add", "-q", "--lock", "--reason"};
+    memcpy(av, add, sizeof(add));
+    size_t oa = sizeof(add) / sizeof(*add);
     av[oa++] = reason;
     if (new_branch != NULL) {
         av[oa++] = "-b";
@@ -1401,7 +1370,7 @@ static SOURCE_GC_COLD bool attic_restore(gc_ws *w, const source_attic_opts *opts
     av[oa++] = commit_ish;
     av[oa] = NULL;
 
-    source_add_opts *ao = &w->lo.rt.aopts;
+    source_add_opts *ao = &w->aopts;
     ao->dest_path = dest;
     ao->commit_ish = commit_ish;
     ao->new_branch = new_branch;
@@ -1429,13 +1398,13 @@ static SOURCE_GC_COLD bool attic_restore(gc_ws *w, const source_attic_opts *opts
     char *lock = w->p[8];
     if (source_read_dotgit_gitdir(dest, w->p[0], SOURCE_PATH_MAX) <= 0 ||
         !pjoin(lock, w->p[0], ZS(w, OFF_LOCKED)) ||
-        !owns_lock(w, reason)) {
+        !owns_lock(w)) {
         return false;
     }
     if (git_run(w, w->p[0], G_REVPARSE, ZS(w, OFF_HEAD)) != 0 ||
-        strcmp(w->lo.rt.b[0].data, w->lo.m.c.head) != 0 ||
+        strcmp(w->b[0].data, w->m.c.head) != 0 ||
         index_hides_edits(w, dest) || git_run(w, dest, G_STATUS, NULL) != 0 ||
-        w->lo.rt.b[0].len != 0) {
+        w->b[0].len != 0) {
         (void)unlink(lock);
         return false;
     }
@@ -1447,39 +1416,39 @@ static SOURCE_GC_COLD bool attic_restore(gc_ws *w, const source_attic_opts *opts
         if (!run_artifact(w, snap_dir, p, G_APPLY_I + p, dest)) {
             goto rollback;
         }
-        w->lo.h.applied[p] = w->lo.m.has[p];
+        w->h.applied[p] = w->m.has[p];
     }
 
-    if (w->lo.m.has[3] && !walk_untracked(w, 2, snap_dir, dest)) {
+    if (w->m.has[3] && !walk_untracked(w, RESTORE_FILES, snap_dir, dest)) {
         goto rollback;
     }
 
     if (unlink(lock) != 0) {
         return false;
     }
-    realpath_or_copy(dest, w->lo.m.original_path);
+    realpath_or_copy(dest, w->m.original_path);
     if (opts->json_output) {
-        w->lo.h.ok_flag = true;
+        w->h.ok_flag = true;
         if (det) {
-            w->lo.m.c.branch[0] = '\0';
+            w->m.c.branch[0] = '\0';
         }
-        append_fields_json(w, &w->lo.h, TBL_RES);
-        (void)source_buf_append_ch(&w->lo.rt.b[0], '\n');
+        append_fields_json(w, &w->h, TBL_RES);
+        (void)source_buf_append_ch(&w->b[0], '\n');
     } else {
-        printf("Restored %s to %s\n", w->lo.m.id, w->lo.m.original_path);
+        printf("Restored %s to %s\n", w->m.id, w->m.original_path);
     }
     return true;
 rollback:
-    if (owns_lock(w, reason) &&
+    if (owns_lock(w) &&
         unlink(lock) == 0 && git_run(w, NULL, wst == 0 ? G_WT_RMF : G_WT_RM, dest) == 0 &&
         new_branch != NULL && pjoin(w->p[5], ZS(w, OFF_REFS_HEADS), new_branch) &&
-        git_run(w, NULL, G_REVPARSE, w->p[5]) == 0 && strcmp(w->lo.rt.b[0].data, w->lo.m.c.head) == 0) {
+        git_run(w, NULL, G_REVPARSE, w->p[5]) == 0 && strcmp(w->b[0].data, w->m.c.head) == 0) {
         (void)git_run(w, NULL, G_BR_DEL, new_branch);
     }
     return false;
 }
 
-SOURCE_GC_COLD int source_cmd_attic(const source_attic_opts *opts) {
+SOURCE_COLD int source_cmd_attic(const source_attic_opts *opts) {
     int rc = 0;
     gc_ws *w = ws_open(opts->json_output, &rc);
     if (w == NULL) {
@@ -1493,8 +1462,8 @@ SOURCE_GC_COLD int source_cmd_attic(const source_attic_opts *opts) {
         if (source_rm_rf(w->p[2]) != SOURCE_OK) {
             rc = 128;
         } else if (opts->json_output) {
-            source_json_append_kv(&w->lo.rt.b[0], ZS(w, OFF_JSON_ID), opts->id);
-            (void)source_buf_append_str(&w->lo.rt.b[0], ZS(w, OFF_JSON_DROPPED));
+            source_json_append_kv(&w->b[0], ZS(w, OFF_JSON_ID), opts->id);
+            (void)source_buf_append_str(&w->b[0], ZS(w, OFF_JSON_DROPPED));
         } else {
             printf("Dropped %s\n", opts->id);
         }
@@ -1504,7 +1473,7 @@ SOURCE_GC_COLD int source_cmd_attic(const source_attic_opts *opts) {
     if (rc == 128) {
         rc = source_error(opts->json_output, ZS(w, OFF_ERR_ATTIC), rc);
     } else if (opts->json_output && rc == 0) {
-        source_flush_buf_stdout(&w->lo.rt.b[0]);
+        source_flush_buf_stdout(&w->b[0]);
     }
     free_ws(w);
     return rc;
