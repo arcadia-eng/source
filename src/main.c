@@ -7,6 +7,7 @@
 #include "util.h"
 #include "dedupe.h"
 #include "gc.h"
+#include "show.h"
 #include "worktree.h"
 
 #include <errno.h>
@@ -254,6 +255,13 @@ SOURCE_MAIN_COLD int main(int argc, char **argv) {
     argv += argi - 1;
     argc -= argi - 1;
 
+    if (ci < 0 && (!strcmp(argv[1], "cat-file") || !strcmp(argv[1], "show"))) {
+        int show_rc = source_show_main(argv + 1);
+        if (show_rc >= 0) return show_rc;
+        argv[0] = "git";
+        execvp("git", argv);
+        return 127;
+    }
     if (ci < 0 || ci == 12) {
         if (ci == 12) {
             bool dry = false;

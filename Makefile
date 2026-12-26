@@ -61,7 +61,7 @@ CORE_SRCS := \
   src/gc.c
 
 HDRS := $(wildcard src/*.h)
-SRCS := $(CORE_SRCS) src/main.c
+SRCS := $(CORE_SRCS) src/show.c src/main.c
 OBJS := $(SRCS:.c=.o)
 CORE_OBJS := $(CORE_SRCS:.c=.o)
 
