@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -21,14 +22,18 @@ from pathlib import Path
 
 GIT = "/usr/bin/git"
 SWARM = 10
+PRUNE = "fetch --prune HTTP"
+DELETE = "push --delete HTTP"
+DELTA = "push HTTP thin-delta"
 
 
-def run(cwd, *args):
+def run(cwd, *args, data=None):
+    status = args[0] != GIT and args[1] == "status"
     env = None
-    if args[0] != GIT and args[1] not in ("add", "--version"):
-        env = dict(os.environ, GIT_TRACE="1") if args[1] == "status" else dict(os.environ, PATH="")
-    result = subprocess.run(args, cwd=cwd, check=True, capture_output=True, timeout=900, env=env)
-    if args[0] != GIT and args[1] == "status":
+    if args[0] != GIT:
+        env = dict(os.environ, GIT_TRACE="1") if status else dict(os.environ, PATH="")
+    result = subprocess.run(args, cwd=cwd, input=data, check=True, capture_output=True, timeout=900, env=env)
+    if status:
         require(b"built-in: git status" not in result.stderr, "delegated status to Git")
     return result.stdout
 
@@ -46,13 +51,13 @@ def require(ok, message):
         raise RuntimeError(message)
 
 
-def timed(jobs):
+def timed(jobs, data=None):
     gate = threading.Barrier(len(jobs))
 
     def worker(job):
         gate.wait()
         start = time.perf_counter_ns()
-        output = run(*job)
+        output = run(*job, data=data)
         return start, time.perf_counter_ns(), output
 
     if len(jobs) == 1:
@@ -93,28 +98,43 @@ class Suite:
         self.sync = str(args.src.with_name("src-sync").resolve(strict=True))
         self.net = str(args.src.with_name("src-net").resolve(strict=True))
         self.trials = args.trials
+        self.warmup = args.warmup
+        self.only = args.only
         self.rng = random.Random(args.seed)
         self.rows = {}
 
+    def selected(self, *names):
+        return any(self.only.search(name) for name in names)
+
     def compare(self, name, sample, binary):
+        if not self.selected(name):
+            return
         pairs = []
         order = [GIT, binary]
-        for _ in range(self.trials):
+        for i in range(-self.warmup, self.trials):
             self.rng.shuffle(order)
             outputs = {}
             pair = {}
             for tool in order:
-                ms, outputs[tool] = sample(tool)
+                try:
+                    ms, outputs[tool] = sample(tool)
+                except subprocess.CalledProcessError as error:
+                    detail = (error.stderr or b"").decode(errors="replace").strip()
+                    raise RuntimeError(f"{name}: {detail or error}") from error
                 pair["git" if tool == GIT else "src"] = ms
             require(outputs[GIT] == outputs[binary], f"{name}: output mismatch")
-            pairs.append(pair)
+            if i >= 0:
+                pairs.append(pair)
         g, s = (statistics.median(p[k] for p in pairs) for k in ("git", "src"))
         print(f"{name}: {g:.6f} / {s:.6f} ms", file=sys.stderr, flush=True)
         self.rows[name] = dict(git_ms=g, src_ms=s, speedup=g / s, parity=True, pairs_ms=pairs)
 
-    def read(self, repo, *args):
+    def read(self, repo, *args, binary=None, data=None, name=None):
+        name = name or " ".join(args)
+        if not self.selected(name):
+            return
         before = refs(repo)
-        self.compare(" ".join(args), lambda tool: timed([(repo, tool, *args)]), self.sync)
+        self.compare(name, lambda tool: timed([(repo, tool, *args)], data), binary or self.sync)
         require(refs(repo) == before, "read changed refs")
         git(repo, "fsck", "--connectivity-only", "--no-dangling")
 
@@ -141,6 +161,8 @@ def history(suite, source, head, upstream):
         output = b"\0".join([*records, b""])
         return (time.perf_counter_ns() - start) / 1e6, (output,)
 
+    if not suite.selected("log -n 50 --upstream"):
+        return
     before = refs(source)
     suite.compare("log -n 50 --upstream", sample, suite.sync)
     require(refs(source) == before, "log changed refs")
@@ -160,12 +182,29 @@ def change(path):
         stream.write(b"\nbenchmark change\n")
 
 
-def checkout(suite, root, source, head):
-    repo = root / "repo"
+def commit(repo, message, offset=0):
+    date = f"@{1700000000 + offset} +0000"
+    subprocess.run([GIT, "-c", "maintenance.auto=false", "commit", "-qam", message], cwd=repo, check=True,
+                   env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date))
+
+
+def pinned(root, source, head, branch, *options):
+    repo = root / branch
     fmt = git(source, "rev-parse", "--show-object-format").decode().strip()
     git(root, "init", "-q", "--template=", f"--object-format={fmt}", repo)
-    git(repo, "fetch", "-q", "--no-tags", "--depth=1", source, head)
-    git(repo, "switch", "-qc", "base", head)
+    git(repo, "fetch", "-q", "--no-tags", *options, source, head)
+    git(repo, "switch", "-qc", branch, head)
+    return repo
+
+
+def checkout(suite, root, source, head):
+    statuses = {count: (f"status --short ({state}, cold)", f"status --short ({state}, warm)")
+                for count, state in ((0, "clean"), (3, "3 modified"))}
+    diffs = ("diff", "diff --stat", "diff --cached")
+    remaining = ("switch (20 files)", *statuses[0], *statuses[3], *diffs)
+    if not suite.selected("worktree add", *remaining):
+        return
+    repo = pinned(root, source, head, "base", "--depth=1")
     path = root / "checkout"
 
     def add(tool):
@@ -177,12 +216,14 @@ def checkout(suite, root, source, head):
         return elapsed, (output, tree)
 
     suite.compare("worktree add", add, suite.src)
+    if not suite.selected(*remaining):
+        return
     files = [p.relative_to(repo) for p in islice(tracked(repo), 20)]
     require(len(files) == 20, "need 20 tracked regular files")
     git(repo, "switch", "-qc", "changes")
     for f in files:
         change(repo / f)
-    git(repo, "commit", "-qam", "changes")
+    commit(repo, "changes")
     target = rev(repo)
     git(repo, "switch", "-q", "base")
 
@@ -203,23 +244,29 @@ def checkout(suite, root, source, head):
         repo = repo.rename(root / f"cold-{cold}")
         return timed([(repo, tool, *status)])
 
-    for state, count in (("clean", 0), ("3 modified", 3)):
+    for count, (first_name, warm_name) in statuses.items():
         for f in files[:count]:
             change(repo / f)
+        if not suite.selected(first_name, warm_name):
+            continue
         before = refs(repo)
         expected = git(repo, *status)
         require(len(expected.splitlines()) == count, "wrong number of changes")
-        suite.compare(f"status --short ({state}, cold)", first, suite.sync)
+        suite.compare(first_name, first, suite.sync)
         require(refs(repo) == before and rev(repo) == head, "cold status changed refs")
         fsck(repo)
+        if not suite.selected(warm_name):
+            continue
         repo = repo.rename(root / f"warm-{count}")
         require(git(repo, *status) == run(repo, suite.sync, *status) == expected, "incorrect warm status")
-        suite.compare(f"status --short ({state}, warm)", lambda tool: timed([(repo, tool, *status)]), suite.sync)
+        suite.compare(warm_name, lambda tool: timed([(repo, tool, *status)]), suite.sync)
         require(refs(repo) == before and rev(repo) == head and git(repo, *status) == expected,
                 "warm status changed checkout")
         fsck(repo)
     suite.read(repo, "diff")
     suite.read(repo, "diff", "--stat")
+    if not suite.selected("diff --cached"):
+        return
     git(repo, "add", "--", *files[:3])
     require(git(repo, "diff", "--cached"), "missing staged changes")
     suite.read(repo, "diff", "--cached")
@@ -260,8 +307,7 @@ class SmartHTTP(http.server.BaseHTTPRequestHandler):
         pass
 
 
-@contextmanager
-def local_remote(root, repo, receiver):
+def seed_remote(root, repo):
     git(root, "init", "-qb", "main", "--template=", repo)
     for i in range(3000):
         (repo / f"item-{i}").write_text(f"item {i}\n")
@@ -269,14 +315,16 @@ def local_remote(root, repo, receiver):
     for i in range(11):
         (repo / "file").write_text(f"{i}\n")
         git(repo, "add", "file")
-        date = f"@{1700000000 + i} +0000"
-        subprocess.run([GIT, "-c", "maintenance.auto=false", "commit", "-qm", str(i)], cwd=repo, check=True,
-                       env=dict(os.environ, GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date))
+        commit(repo, str(i), i)
     git(repo, "gc", "--quiet")
+
+
+@contextmanager
+def local_remote(repo, receiver):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), SmartHTTP) as server:
         server.remote = repo
         server.receiver = receiver
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, args=(0.05,))
         thread.start()
         try:
             yield f"http://127.0.0.1:{server.server_port}/repo.git"
@@ -296,15 +344,23 @@ def ten_behind(repo, tip):
     raise RuntimeError("no first-parent base exactly ten commits behind main")
 
 
+def fetch_cases(label):
+    cases = [("no-op", 1), ("+10", 1)]
+    if label == "HTTP":
+        cases.append(("swarm", SWARM))
+    return {f"fetch {label} {case} x{count}": (case, count) for case, count in cases}
+
+
 def downloads(suite, root, url, label):
     remote = root / label
     git(root, "init", "-qb", "main", "--template=", remote)
     git(remote, "fetch", "-q", "--no-tags", url, "main")
     tip = rev(remote, "FETCH_HEAD")
     base = ten_behind(remote, tip)
-    for count, start, case in ((1, tip, "no-op"), (1, base, "+10"), (SWARM, tip, "swarm")):
-        if count > 1 and label != "HTTP":
+    for name, (case, count) in fetch_cases(label).items():
+        if not suite.selected(name):
             continue
+        start = base if case == "+10" else tip
         seed = root / f"{label}-{case}"
         git(root, "init", "-qb", "main", "--template=", seed)
         git(seed, "remote", "add", "origin", url)
@@ -339,15 +395,9 @@ def downloads(suite, root, url, label):
 
         if warm:
             require(sample(GIT)[1] == sample(suite.net)[1], "warm fetch mismatch")
-        suite.compare(f"fetch {label} {case} x{count}", sample, suite.net)
+        suite.compare(name, sample, suite.net)
 
-    def clone(tool):
-        with tempfile.TemporaryDirectory(dir=root) as tmp:
-            repo = Path(tmp) / "clone"
-            elapsed, output = timed([(root, tool, "clone", "-q", url, repo)])
-            return elapsed, (output, checked_tree(repo, tip))
-
-    suite.compare(f"clone {label}", clone, suite.net)
+    compare_clone(suite, root, url, tip, f"clone {label}")
     objects = len(git(remote, "rev-list", "--objects", tip).splitlines())
     return dict(tip=tip, base=base, objects=objects)
 
@@ -355,6 +405,8 @@ def downloads(suite, root, url, label):
 def pushes(suite, root, repo, receiver, url):
     tip = rev(repo)
     for count in (1, 10):
+        if not suite.selected(f"push local +{count}", f"push HTTP +{count}"):
+            continue
         seed = root / f"push-{count}"
         git(root, "init", "-qb", "main", "--bare", "--template=", seed)
         base = rev(repo, f"{tip}~{count}")
@@ -372,6 +424,131 @@ def pushes(suite, root, repo, receiver, url):
             suite.compare(f"push {label} +{count}", sample, suite.net)
 
 
+def wave_reads(suite, repo, upstream, head):
+    suite.read(repo, "rev-parse", "--verify", "HEAD")
+    suite.read(repo, "rev-parse", "--short", "HEAD")
+    suite.read(repo, "symbolic-ref", "--short", "HEAD")
+    suite.read(repo, "show-ref", "--verify", "--quiet", "refs/heads/main")
+    suite.read(repo, "check-ref-format", "refs/heads/lane/example")
+    suite.read(repo, "cat-file", "-p", "HEAD", binary=suite.src)
+    batch = "cat-file --batch-check (50 commits)"
+    if suite.selected(batch):
+        data = git(repo, "rev-list", "-n", "50", "HEAD")
+        require(len(data.splitlines()) == 50, "cat-file --batch-check needs 50 commits")
+        suite.read(repo, "cat-file", "--batch-check", binary=suite.src, data=data, name=batch)
+    path = next(tracked(repo))
+    suite.read(repo, "show", f"HEAD:{path.relative_to(repo)}", binary=suite.src)
+    suite.read(repo, "branch", "--show-current", binary=suite.src)
+    suite.read(repo, "branch", binary=suite.src)
+    suite.read(repo, "tag", binary=suite.src)
+    suite.read(repo, "ls-tree", "-r", "--name-only", "HEAD", binary=suite.src)
+    suite.read(repo, "diff", "--quiet", "HEAD")
+    if suite.selected("diff --name-status -z HEAD"):
+        change(path)
+        suite.read(repo, "diff", "--name-status", "-z", "HEAD")
+        git(repo, "restore", "--", path)
+    suite.read(repo, "diff", "--stat", f"{upstream}..{head}")
+
+
+def wave_switches(suite, repo, head):
+    def sample(tool, create):
+        if not create:
+            git(repo, "switch", "-qc", "topic")
+        args = ("-c", "topic") if create else ("-",)
+        elapsed, output = timed([(repo, tool, "switch", "-q", *args)])
+        branch = git(repo, "symbolic-ref", "--short", "HEAD")
+        require(branch == (b"topic\n" if create else b"main\n"), "incorrect switch target")
+        tree = checked_tree(repo, head)
+        if create:
+            git(repo, "switch", "-q", "-")
+        git(repo, "branch", "-d", "topic")
+        return elapsed, (output, branch, tree)
+
+    suite.compare("switch -c topic", lambda tool: sample(tool, True), suite.sync)
+    suite.compare("switch -", lambda tool: sample(tool, False), suite.sync)
+
+
+def compare_clone(suite, root, origin, head, name, shallow=False):
+    def sample(tool):
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            dest = Path(tmp) / "clone"
+            options = ("--depth=1",) if shallow else ()
+            elapsed, output = timed([(root, tool, "clone", "-q", *options, origin, dest)])
+            marker = dest / ".git/shallow"
+            boundary = marker.read_bytes() if marker.exists() else b""
+            require(boundary == (f"{head}\n".encode() if shallow else b""), "incorrect clone depth")
+            return elapsed, (output, checked_tree(dest, head), git(dest, "symbolic-ref", "HEAD"), boundary)
+
+    suite.compare(name, sample, suite.net)
+
+
+def wave_prune(suite, root, repo, head, url):
+    def sample(tool):
+        with tempfile.TemporaryDirectory(dir=root) as tmp:
+            client = Path(tmp) / "client"
+            git(root, "clone", "-q", "--no-checkout", repo, client)
+            git(client, "remote", "set-url", "origin", url)
+            git(client, "update-ref", "refs/remotes/origin/stale", head)
+            elapsed, output = timed([(client, tool, "fetch", "-q", "--prune", "origin")])
+            require(not git(client, "for-each-ref", "refs/remotes/origin/stale"), "stale branch not pruned")
+            require(rev(client, "FETCH_HEAD") == head, "wrong FETCH_HEAD")
+            fsck(client)
+            return elapsed, (output, refs(client), (client / ".git/FETCH_HEAD").read_bytes())
+
+    suite.compare(PRUNE, sample, suite.net)
+
+
+def wave_pushes(suite, root, repo, receiver, url):
+    def sample(tool, seed, tip, *args):
+        git(root, "clone", "-q", "--bare", seed, receiver)
+        if args[0] == "--delete":
+            git(receiver, "branch", "stale")
+        elapsed, output = timed([(repo, tool, "push", "-q", *args)])
+        require(rev(receiver) == tip, "incorrect push tip")
+        require(not git(receiver, "for-each-ref", "refs/heads/stale"), "remote branch not deleted")
+        fsck(receiver)
+        result = output, refs(receiver), refs(repo)
+        shutil.rmtree(receiver)
+        return elapsed, result
+
+    if suite.selected(DELETE):
+        tip = rev(repo)
+        suite.compare(DELETE, lambda tool: sample(tool, repo, tip, "--delete", url, "stale"), suite.net)
+    if suite.selected(DELTA):
+        blob = repo / "bench-blob"
+        with blob.open("xb") as stream:
+            stream.write(random.Random(0).randbytes(512 * 1024))
+        git(repo, "add", "-f", "--", blob)
+        commit(repo, "base blob")
+        seed = root / "push-seed"
+        git(root, "clone", "-q", "--bare", repo, seed)
+        change(blob)
+        commit(repo, "edit blob", 1)
+        tip = rev(repo)
+        suite.compare(DELTA, lambda tool: sample(tool, seed, tip, url, "main"), suite.net)
+
+
+def wave_c(suite, root, source, head, upstream):
+    repo = pinned(root, source, head, "main")
+    git(repo, "branch", "review", upstream)
+    git(repo, "tag", "base", upstream)
+    wave_reads(suite, repo, upstream, head)
+    wave_switches(suite, repo, head)
+    compare_clone(suite, root, repo, head, "clone local CoW (non-bare)")
+    bare = "clone local CoW (bare)"
+    if suite.selected(bare):
+        origin = root / "bare.git"
+        git(root, "clone", "-q", "--bare", repo, origin)
+        compare_clone(suite, root, origin, head, bare)
+    shallow = "clone --depth=1 HTTP"
+    if suite.selected(shallow, PRUNE, DELTA, DELETE):
+        receiver = root / "wave-receiver"
+        with local_remote(repo, receiver) as url:
+            compare_clone(suite, root, url, head, shallow, shallow=True)
+            wave_prune(suite, root, repo, head, url)
+            wave_pushes(suite, root, repo, receiver, url)
+
+
 def benchmark(args, source, root):
     suite = Suite(args)
     head = rev(source, args.rev)
@@ -383,15 +560,23 @@ def benchmark(args, source, root):
     report["source"] = rev(Path(suite.src).parent)
     with tempfile.TemporaryDirectory(dir="/tmp") as runtime:
         os.environ["XDG_RUNTIME_DIR"] = runtime
-        remote, receiver = root / "remote", root / "receiver"
-        with local_remote(root, remote, receiver) as url:
-            report["http"] = downloads(suite, root, url, "HTTP")
-            pushes(suite, root, remote, receiver, url)
-        if args.live_github:
-            report["github"] = downloads(suite, root, "https://github.com/arcadia-eng/source", "GitHub HTTPS")
-    del os.environ["XDG_RUNTIME_DIR"]
-    history(suite, source, head, upstream)
-    checkout(suite, root, source, head)
+        if args.suite != "wave-c":
+            remote, receiver = root / "remote", root / "receiver"
+            push_names = [f"push {label} +{count}" for label in ("local", "HTTP") for count in (1, 10)]
+            http = suite.selected(*fetch_cases("HTTP"), "clone HTTP")
+            if http or suite.selected(*push_names):
+                seed_remote(root, remote)
+                with local_remote(remote, receiver) as url:
+                    if http:
+                        report["http"] = downloads(suite, root, url, "HTTP")
+                    pushes(suite, root, remote, receiver, url)
+            if args.live_github and suite.selected(*fetch_cases("GitHub HTTPS"), "clone GitHub HTTPS"):
+                report["github"] = downloads(suite, root, "https://github.com/arcadia-eng/source", "GitHub HTTPS")
+            history(suite, source, head, upstream)
+            checkout(suite, root, source, head)
+        if args.suite != "core":
+            wave_c(suite, root, source, head, upstream)
+    require(suite.rows, "no operations matched --only in the selected suite")
     return report
 
 
@@ -399,7 +584,8 @@ def markdown(report):
     print(f"HEAD {report['head']}, {report['trials']} pairs, seed {report['seed']}, {report['platform']}")
     print(", ".join(report["versions"]))
     print("Source", report["source"], "files", report["files"])
-    print("HTTP", report["http"])
+    if "http" in report:
+        print("HTTP", report["http"])
     if "github" in report:
         print("GitHub", report["github"])
     print("\n| Operation | Git ms | Source ms | Git/Source | stdout bytes |")
@@ -413,15 +599,22 @@ def main():
     parser = argparse.ArgumentParser(description="Compare Arcadia Source and stock Git on a copy of HEAD.")
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--src", type=Path, default=Path(__file__).resolve().parents[1] / "bin" / "src")
-    parser.add_argument("--trials", type=int, default=10)
+    parser.add_argument("--suite", choices=("all", "core", "wave-c"), default="all")
+    parser.add_argument("--only", default="", help="run operations whose names match this regular expression")
+    parser.add_argument("--trials", "--runs", type=int, default=10)
+    parser.add_argument("--warmup", type=int, default=0)
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--scratch", type=Path, default=Path(tempfile.gettempdir()))
     parser.add_argument("--live-github", action="store_true", help="also fetch and clone public Source over HTTPS")
     parser.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
     args = parser.parse_args()
-    if args.trials < 7:
-        parser.error("need at least seven pairs per operation")
+    if args.trials < 1 or args.warmup < 0:
+        parser.error("need at least one pair and a nonnegative warmup count")
+    try:
+        args.only = re.compile(args.only)
+    except re.error as error:
+        parser.error(f"invalid --only pattern: {error}")
     for key in list(os.environ):
         if key.startswith(("GIT_", "SOURCE_")):
             del os.environ[key]
