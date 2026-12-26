@@ -52,7 +52,8 @@ def check(home, algorithm):
                     '[includeIf "gitdir/i:COPY/"]\npath = ~/blocked'):
         config.write_text(original + setting + "\n")
         assert patch(SRC, "")[0] == 127, setting
-        assert patch(SRC, "/usr/bin:/bin") == patch(GIT, "/usr/bin:/bin"), setting
+        git_path = f"{Path(GIT).parent}:/usr/bin:/bin"
+        assert patch(SRC, git_path) == patch(GIT, git_path), setting
     config.write_text(allowed)
     (repo / "loose").write_text("before\n")
     git("-C", "copy", "mv", "loose", "renamed")

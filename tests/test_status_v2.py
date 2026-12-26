@@ -13,7 +13,7 @@ V2 = '--porcelain=v2'
 def exercise(repo, algorithm):
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env.update(HOME=str(repo.parent), XDG_CONFIG_HOME=str(repo.parent), GIT_CONFIG_NOSYSTEM='1',
-               PATH='/usr/bin:' + env['PATH'], GIT_OPTIONAL_LOCKS='0')
+               PATH=f'{Path(GIT).parent}:' + env['PATH'], GIT_OPTIONAL_LOCKS='0')
     trace = repo.parent / 'trace'
     native = delegated = 0
 
