@@ -537,6 +537,7 @@ assert_refused "8e: snapshot symlink exfil" "$SRC_BIN" -C "$REPO8E" attic restor
 python3 -B "$(dirname "$0")/test_fetch.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_clone.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_push.py" "$SRC_BIN"
+python3 -B "$(dirname "$0")/test_push_edges.py" "$SRC_BIN"
 bash "$(dirname "$0")/test_switch.sh" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_switch.py" "$SRC_BIN"
 python3 -B "$(dirname "$0")/test_history.py" "$SRC_BIN"
