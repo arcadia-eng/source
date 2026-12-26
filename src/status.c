@@ -9,6 +9,7 @@
 #include "hash.h"
 #include "index.h"
 #include "refs.h"
+#include "tree.h"
 #include "util.h"
 #include "worktree.h"
 #include <errno.h>
@@ -46,14 +47,14 @@ struct Path {
     unsigned refreshed;
     unsigned children;
     char x, y;
-    bool linked;
+    bool linked, inspected;
     char name[];
 };
 
 static Path **table, **dirty, *modified;
 static Path *links;
 static char untracked;
-static bool ordered, default_order, native_diff;
+static bool ordered, default_order, native_diff, raw_blobs;
 static size_t buckets, count, capacity, transient;
 static unsigned pass;
 static source_arena arena;
@@ -192,8 +193,9 @@ static bool raw_attributes(const char *path) {
          native_diff && *rule; rule += strlen(rule) + 1)
         if (strstr(text, rule))
             native_diff = false;
-    bool ok = !memchr(data, 0, len) && !strstr(text, "working-tree-encoding") &&
-              !strstr(text, "filter=") && !strstr(text, "eol=");
+    unsigned rules = source_attr_blob_rules(data, len, false);
+    raw_blobs &= !rules;
+    bool ok = !memchr(data, 0, len) && !(rules & SOURCE_ATTR_RULE_CHECKOUT);
     free(data);
     return ok;
 }
@@ -238,7 +240,7 @@ static bool parse_config(source_buf *list) {
             "core.filemode\0core.ignorecase\0core.sparsecheckout\0core.autocrlf\0core.fsmonitor\0"
             "core.excludesfile\0core.attributesfile\0extensions.refstorage\0extensions.objectformat\0"
             "status.showuntrackedfiles\0diff.orderfile\0diff.algorithm\0diff.colormoved\0color.ui\0color.diff\0"
-            "core.bigfilethreshold\0core.abbrev\0core.quotepath\0";
+            "core.bigfilethreshold\0core.abbrev\0core.quotepath\0core.symlinks\0";
         static bool *const flags[] = {
             &cfg.file_mode, &cfg.ignore_case, &cfg.sparse_checkout, &cfg.autocrlf, &cfg.has_fsmonitor
         };
@@ -287,6 +289,7 @@ static bool parse_config(source_buf *list) {
         case 15: native_diff = false; break;
         case 16: native_diff &= value && source_str_eq_ci(value, "auto"); break;
         case 17: native_diff &= source_config_parse_bool(value, false); break;
+        case 18: cfg.symlinks = source_config_parse_bool(value, true); break;
         default: return false;
         }
         if (value)
@@ -328,14 +331,28 @@ static char worktree_status(const source_index_entry *e, const struct stat *st) 
     if (source_index_entry_is_certifiable(e, &idx.index_mtime) &&
         source_index_entry_matches_stat(e, st, true, true))
         return ' ';
-    if (!S_ISREG(st->st_mode) || (e->mode & 0170000) != 0100000)
-        return 0;
-    if (cfg.file_mode && ((e->mode ^ st->st_mode) & 0100))
-        return 'M';
     source_oid oid;
-    if (source_hash_blob_at(AT_FDCWD, e->path, cfg.hash_alg, (uint64_t)st->st_size, false, &oid))
-        return 0;
-    return source_oid_eq(&oid, &e->oid) ? ' ' : 'M';
+    if (S_ISLNK(st->st_mode)) {
+        if (e->mode != 0120000)
+            return 'T';
+        char target[SOURCE_PATH_MAX];
+        ssize_t n = readlink(e->path, target, sizeof(target));
+        if (n < 0 || (size_t)n == sizeof(target) ||
+            source_hash_git_object(cfg.hash_alg, "blob", target, (size_t)n, false, &oid))
+            return 0;
+    } else {
+        if (!S_ISREG(st->st_mode))
+            return S_ISFIFO(st->st_mode) && S_ISREG(e->mode) ? 'M' : 0;
+        if (e->mode == 0120000 && cfg.symlinks)
+            return 'T';
+        if (cfg.file_mode && ((e->mode ^ st->st_mode) & 0100))
+            return 'M';
+        if (source_hash_blob_at(AT_FDCWD, e->path, cfg.hash_alg, (uint64_t)st->st_size, false, &oid))
+            return 0;
+    }
+    if (source_oid_eq(&oid, &e->oid))
+        return ' ';
+    return raw_blobs || S_ISLNK(st->st_mode) ? 'M' : 0;
 }
 
 static pthread_mutex_t lock;
@@ -352,7 +369,9 @@ static void track_links(Path *p, const struct stat *st) {
 
 typedef struct {
     _Atomic size_t next;
-    _Atomic bool rescan;
+    Path *dirs;
+    source_diff diff;
+    bool have_head;
 } Scan;
 
 static bool directory_matches(const Path *p) {
@@ -367,44 +386,183 @@ static bool directory_matches(const Path *p) {
 #endif
 }
 
+static bool read_head(source_diff *diff) {
+    source_oid head, tree;
+    source_odb odb;
+    if (source_refs_read_head(repo.git_dir, repo.common_dir, cfg.hash_alg, &head, NULL, 0) ||
+        source_odb_prepare(&odb, repo.common_dir, cfg.hash_alg))
+        return false;
+    bool ok = !source_refs_commit_tree(&odb, &head, &tree, NULL, NULL) &&
+              !source_tree_diff(&odb, &tree, idx.has_root_tree ? &idx.root_tree_oid : NULL, &idx, diff);
+    source_odb_close(&odb);
+    return ok;
+}
+
 static void *scan_paths(void *arg) {
     Scan *scan = arg;
     for (;;) {
         size_t i = atomic_fetch_add_explicit(&scan->next, 1, memory_order_relaxed);
         if (i >= buckets)
             return NULL;
+        if (!i)
+            scan->have_head = read_head(&scan->diff);
         for (Path *p = table[i]; p; p = p->next) {
             struct stat st;
+            char y;
             if (p->children) {
-                if (scan->rescan || directory_matches(p))
-                    continue;
-            } else if (lstat(p->name, &st)) {
+                if (!directory_matches(p)) {
+                    pthread_mutex_lock(&lock);
+                    p->modified = scan->dirs;
+                    scan->dirs = p;
+                    pthread_mutex_unlock(&lock);
+                }
+                continue;
+            }
+            if (lstat(p->name, &st)) {
                 const char *base = strrchr(p->name, '/');
                 if (errno != ENOENT || !strcmp(base ? base + 1 : p->name, ".gitattributes"))
                     return arg;
+                y = 'D';
             } else {
                 track_links(p, &st);
-                if (scan->rescan || worktree_status(p->entry, &st) == ' ')
+                y = worktree_status(p->entry, &st);
+                if (!y)
+                    return arg;
+                if (y == ' ')
                     continue;
             }
-            scan->rescan = true;
+            pthread_mutex_lock(&lock);
+            bool ok = mark(p, ' ', y);
+            pthread_mutex_unlock(&lock);
+            if (!ok)
+                return arg;
         }
     }
 }
 
-static bool index_matches_head(void) {
-#ifdef __APPLE__
-    source_oid head, tree;
-    source_odb odb;
-    if (!idx.has_root_tree || source_refs_read_head(repo.git_dir, repo.common_dir, cfg.hash_alg, &head, NULL, 0) ||
-        source_odb_prepare(&odb, repo.common_dir, cfg.hash_alg))
-        return false;
-    bool ok = !source_refs_commit_tree(&odb, &head, &tree, NULL, NULL) && source_oid_eq(&tree, &idx.root_tree_oid);
-    source_odb_close(&odb);
+static bool staged(const source_diff *diff) {
+    bool added = false, deleted = false;
+    size_t i = 0, j = 0;
+    while (i < diff->count || (!idx.has_root_tree && j < idx.count)) {
+        const source_index_entry *a = i < diff->count ? &diff->items[i].before : NULL;
+        const source_index_entry *b;
+        if (idx.has_root_tree) {
+            b = &diff->items[i++].after;
+            if (!a->mode)
+                a = NULL;
+            if (!b->mode)
+                b = NULL;
+        } else {
+            b = j < idx.count ? &idx.entries[j] : NULL;
+            int cmp = !a ? 1 : !b ? -1 : strcmp(a->path, b->path);
+            if (cmp <= 0)
+                i++;
+            else
+                a = NULL;
+            if (cmp >= 0)
+                j++;
+            else
+                b = NULL;
+        }
+        if (a && b && a->mode == b->mode && source_oid_eq(&a->oid, &b->oid))
+            continue;
+        added |= !a;
+        deleted |= !b;
+        if ((added && deleted) || (a && a->mode == 0160000))
+            return false;
+        const char *name = a ? a->path : b->path;
+        Path *p = lookup(name);
+        char x = !a ? 'A' : !b ? 'D' : ((a->mode ^ b->mode) & 0170000) ? 'T' : 'M';
+        if (!p || strcmp(p->name, name) || p->x == '?' || !mark(p, x, p->y))
+            return false;
+    }
+    return true;
+}
+
+static bool check_ignored(const source_buf *unknown);
+
+static Path *parent_dir(const Path *p) {
+    size_t n = strlen(p->name);
+    if (n && p->name[n - 1] == '/')
+        n--;
+    while (n && p->name[n - 1] != '/')
+        n--;
+    return lookup_n(p->name, n, false);
+}
+
+static bool extras(Path *dir, source_buf *unknown) {
+    char name[SOURCE_PATH_MAX];
+    DIR *d;
+    for (;;) {
+        if (!dir)
+            return false;
+        if (dir->inspected)
+            return true;
+        dir->inspected = true;
+        size_t len = source_path_trim_len(dir->name);
+        if (len >= sizeof(name))
+            return false;
+        memcpy(name, dir->name, len);
+        name[len] = 0;
+        d = source_opendir_at(AT_FDCWD, len ? name : ".");
+        if (d)
+            break;
+        if (errno != ENOENT || !*dir->name)
+            return false;
+        dir = parent_dir(dir);
+    }
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *ent = readdir(d);
+        if (!ent) {
+            ok = !errno;
+            break;
+        }
+        if (source_is_dot_dir(ent->d_name) || (!*dir->name && !strcmp(ent->d_name, ".git")))
+            continue;
+        int n = snprintf(name, sizeof(name), "%s%s", dir->name, ent->d_name);
+        if (n < 0 || (size_t)n + 1 >= sizeof(name)) {
+            ok = false;
+            break;
+        }
+        if (ent->d_type == DT_DIR) {
+            name[n++] = '/';
+            name[n] = 0;
+        }
+        Path *p = lookup_n(name, (size_t)n, true);
+        if (!p || p->entry || p->children || p->slot) {
+            ok = p != NULL;
+            continue;
+        }
+        if (ent->d_type == DT_UNKNOWN)
+            ok = false;
+        else if (ent->d_type == DT_REG || ent->d_type == DT_LNK || ent->d_type == DT_DIR)
+            ok = *name != ':' && !append_name(unknown, name) && mark(p, '?', '?');
+    }
+    closedir(d);
     return ok;
-#else
-    return false;
-#endif
+}
+
+static bool collect(Scan *scan, source_buf *unknown) {
+    for (Path *dir = scan->dirs; dir; dir = dir->modified)
+        if (!extras(dir, unknown))
+            return false;
+    for (Path *p = modified; p; p = p->modified)
+        if (p->y == 'D' && !extras(parent_dir(p), unknown))
+            return false;
+    if (unknown->len && !check_ignored(unknown))
+        return false;
+    for (size_t i = 0; i < count; i++) {
+        Path *p = dirty[i];
+        if (p->x == '?' && p->name[strlen(p->name) - 1] == '/') {
+            source_repo nested;
+            if (source_repo_discover(p->name, &nested) || nested.is_bare ||
+                !strcmp(nested.top_level, root) || !remember(p->name, ".git"))
+                return false;
+        }
+    }
+    return staged(&scan->diff);
 }
 
 static bool preload(const char *index_path, source_buf *list) {
@@ -442,7 +600,7 @@ static bool preload(const char *index_path, source_buf *list) {
                 return false;
         }
     }
-    Scan scan = {.rescan = !index_matches_head()};
+    Scan scan = {0};
     pthread_t workers[8];
     size_t started = 0;
     while (started < 8 && idx.count >= 1024 * started &&
@@ -460,7 +618,12 @@ static bool preload(const char *index_path, source_buf *list) {
             ok = false;
     }
     source_buf_reset(list);
-    if (ok && scan.rescan) {
+    bool native = ok && scan.have_head && collect(&scan, list);
+    source_diff_free(&scan.diff);
+    source_buf_reset(list);
+    if (ok && !native) {
+        while (count)
+            mark(dirty[count - 1], ' ', ' ');
         const char *args[] = {"--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", NULL};
         ok = !source_run_git_capture(NULL, args, true, list);
     }
@@ -470,7 +633,7 @@ static bool preload(const char *index_path, source_buf *list) {
 static bool snapshot(void) {
     clear_snapshot();
     stamps = NULL;
-    native_diff = true;
+    native_diff = raw_blobs = true;
     if (source_repo_discover(NULL, &repo) || strcmp(repo.top_level, root))
         return false;
     const char *index_path = remember(repo.git_dir, "index");
