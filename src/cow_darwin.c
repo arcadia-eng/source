@@ -49,7 +49,7 @@ typedef struct {
 } bulk_entry;
 
 static __attribute__((noinline)) int open_dir_nofollow(int base_fd, const char *rel) {
-    return openat(base_fd, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    return openat(base_fd, rel, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
 }
 
 static __attribute__((noinline)) bool lstat_at(int base_fd, const char *rel, struct stat *st) {
@@ -57,7 +57,11 @@ static __attribute__((noinline)) bool lstat_at(int base_fd, const char *rel, str
 }
 
 static __attribute__((noinline)) bool clone_at(int sfd, const char *src, int dfd, const char *dst) {
-    return clonefileat(sfd, src, dfd, dst, CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) == 0;
+    uint32_t flags = CLONE_NOFOLLOW | CLONE_NOOWNERCOPY;
+    if (sfd != AT_FDCWD) {
+        flags |= CLONE_NOFOLLOW_ANY;
+    }
+    return clonefileat(sfd, src, dfd, dst, flags) == 0;
 }
 
 static const char *te_base_name(const source_target_entry *te, size_t *len_out) {
@@ -834,7 +838,7 @@ static bool try_scan_leaf_dir_fstatat(
         memcpy(&rlen, wa->bulk_buf, sizeof(rlen));
         if (rlen > 1024u || !parse_bulk_record(wa->bulk_buf, rlen, &wa->be) ||
             strcmp(wa->be.name, base) != 0 || (wa->be.bsd_flags & APFS_LOCK_FLAGS) != 0 ||
-            !source_index_entry_matches_stat(te->donor_entry, &wa->be.st, p->c.cfg->trust_ctime, p->c.cfg->file_mode)) {
+            !source_index_entry_matches_stat(te->donor_entry, &wa->be.st, true, p->c.cfg->file_mode)) {
             return false;
         }
     }
@@ -878,7 +882,7 @@ static bool scan_donor_entry_cb(const bulk_entry *be, void *vctx) {
         const source_target_entry *te = (const source_target_entry *)ent;
         if (te->donor_entry != NULL &&
             te->action == (be->objtype == VREG ? SOURCE_ACT_CLONE_PATH : SOURCE_ACT_SYMLINK)) {
-            if (!source_index_entry_matches_stat(te->donor_entry, &be->st, cfg->trust_ctime, cfg->file_mode)) {
+            if (!source_index_entry_matches_stat(te->donor_entry, &be->st, true, cfg->file_mode)) {
                 return false;
             }
             c->verified_target_files++;
@@ -1062,13 +1066,15 @@ static SOURCE_COLD_FN int process_xattrs(int fd, const char *path, bool strip, b
             continue;
         }
         buf[got] = '\0';
-        result = strip && got > 0;
+        result = 0;
         for (const char *name = buf; name < buf + got; name += strlen(name) + 1) {
             if (!*name || (ignore_provenance && strcmp(name, "com.apple.provenance") == 0)) {
                 continue;
             }
-            if (!strip) {
+            if (result == 0) {
                 result = 1;
+            }
+            if (!strip) {
                 break;
             }
             int rc = fd >= 0 ? fremovexattr(fd, name, 0) : removexattr(path, name, XATTR_NOFOLLOW);
@@ -1205,7 +1211,7 @@ static __attribute__((noinline)) bool verify_and_finalize_cloned(
         if (join_path_buf(path_buf, SOURCE_PATH_MAX, ctx->dest_root, ctx->dest_root_len, te->path, te->path_len) == 0) {
             goto bad;
         }
-        int changed = process_xattrs(-1, path_buf, true, false);
+        int changed = process_xattrs(-1, path_buf, true, true);
         if (changed < 0) {
             goto bad;
         }
@@ -1336,7 +1342,7 @@ static int harvest_dir_fd(darwin_worker_arg *wa, int dirfd, apfs_dir *d) {
         ((dst_st.st_mode & 07777u) != p->c.target_dir_mode && fchmod(dirfd, p->c.target_dir_mode) != 0)) {
         return SOURCE_ERR_IO;
     }
-    (void)process_xattrs(dirfd, NULL, true, false);
+    (void)process_xattrs(dirfd, NULL, true, true);
     d->flags |= APFS_F_DIR_CREATED;
     return harvest_dir_entries(wa, dirfd, d);
 }
@@ -1718,7 +1724,7 @@ static SOURCE_COLD_FN bool try_clone_verified_entry(const darwin_pool_ctx *pool,
     if (!lstat_at(sroot, de->path, &sb) ||
         (sb.st_flags & APFS_LOCK_FLAGS) != 0 ||
         (is_sym ? !S_ISLNK(sb.st_mode) : !S_ISREG(sb.st_mode)) ||
-        !source_index_entry_matches_stat(de, &sb, pool->c.cfg->trust_ctime, pool->c.cfg->file_mode)) {
+        !source_index_entry_matches_stat(de, &sb, true, pool->c.cfg->file_mode)) {
         return false;
     }
     int droot = pool->c.dst_root_fd;

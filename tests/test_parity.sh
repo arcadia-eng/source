@@ -613,6 +613,20 @@ data = open(sys.argv[1], "rb").read()
 assert data == b"R" * 1200 + b"\n", (len(data), data[:16], data[-16:])
 PY
 
+REPO_CTIME="$TMP_ROOT/repo_ctime"
+git init -q -b main "$REPO_CTIME"
+git -C "$REPO_CTIME" config core.trustctime false
+printf 'clean\n' > "$REPO_CTIME/file"
+touch -t 200101010000 "$REPO_CTIME/file"
+git -C "$REPO_CTIME" add file
+git -C "$REPO_CTIME" commit -q -m "clean"
+fresh_index "$REPO_CTIME/.git/index"
+printf 'dirty\n' > "$REPO_CTIME/file"
+touch -t 200101010000 "$REPO_CTIME/file"
+"$SRC_BIN" -C "$REPO_CTIME" add -q -d "$TMP_ROOT/wt_ctime" HEAD
+git -C "$REPO_CTIME" show HEAD:file | cmp - "$TMP_ROOT/wt_ctime/file"
+assert_clean_worktree "$TMP_ROOT/wt_ctime" "restored donor mtime"
+
 REPO_APFS="$TMP_ROOT/repo_apfs_edge"
 mkdir -p "$REPO_APFS/sub/ro"
 git -C "$REPO_APFS" init -b main -q

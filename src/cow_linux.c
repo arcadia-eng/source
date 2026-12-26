@@ -657,7 +657,7 @@ static bool clone_target(int sfd, int dir, source_target_entry *te, const source
     bool ok = false;
     struct stat before;
     if (!master && (fstat(sfd, &before) != 0 ||
-                    !source_index_entry_matches_stat(te->donor_entry, &before, pool->cfg->trust_ctime, pool->cfg->file_mode))) {
+                    !source_index_entry_matches_stat(te->donor_entry, &before, true, pool->cfg->file_mode))) {
         goto done;
     }
     bool verify = !master && (pool->opts->verify_mode == SOURCE_VERIFY_HASH || te->verify_donor);
