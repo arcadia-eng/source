@@ -155,6 +155,10 @@ exit 99
     git(source, "commit", "-qam", "advance")
     fetch(repo)
     check(repo)
+    packs_dir = repo / ".git/objects/pack"
+    for suffix in ("pack", "idx"):
+        received, = packs_dir.glob(f"pack-*.{suffix}")
+        assert received.stat().st_mode & 0o777 == 0o600
     git(source, "reset", "--hard", "HEAD^")
     fetch(repo)
     check(repo)

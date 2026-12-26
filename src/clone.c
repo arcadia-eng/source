@@ -106,11 +106,27 @@ static int setup(source_clone *c, source_buf *b, const char *dir, const char *ur
                            "[remote \"origin\"]\n\turl = %s\n", sha256, c->bare ? "true" : "false",
                            ignore_case ? "\tignorecase = true\n" : "",
                            sha256 ? "[extensions]\n\tobjectformat = sha256\n" : "", url)) return -1;
-    if (!c->bare && source_buf_appendf(b, "\tfetch = +" HEADS "%s:" ORIGIN "%s\n[branch \"%s\"]\n"
-                                       "\tremote = origin\n\tmerge = " HEADS "%s\n", pattern, pattern, c->branch, c->branch)) return -1;
-    if (save(b, dir, "config") || source_buf_appendf(b, "ref: " HEADS "%s\n", c->branch) || save(b, dir, "HEAD")) return -1;
+    bool detached = c->tip && c->tip->is_tag;
+    if (!c->bare) {
+        if (detached && c->single) {
+            const char *tag = c->tip->remote_ref;
+            if (source_buf_appendf(b, "\tfetch = +%s:%s\n", tag, tag)) return -1;
+        } else if (source_buf_appendf(b, "\tfetch = +" HEADS "%s:" ORIGIN "%s\n", pattern, pattern)) return -1;
+        if (!detached && source_buf_appendf(b, "[branch \"%s\"]\n\tremote = origin\n\tmerge = " HEADS "%s\n",
+                                            c->branch, c->branch)) return -1;
+    }
+    if (save(b, dir, "config")) return -1;
+    if (detached) {
+        source_oid commit;
+        char hex[SOURCE_OID_MAX_HEXSZ + 1];
+        source_oid_to_hex(&c->tip->new_oid, hex);
+        if (source_refs_resolve_commitish(dir, dir, dir, c->odb, hex, &commit, NULL, NULL, 0)) return -1;
+        source_oid_to_hex(&commit, hex);
+        if (source_buf_appendf(b, "%s\n", hex)) return -1;
+    } else if (source_buf_appendf(b, "ref: " HEADS "%s\n", c->branch)) return -1;
+    if (save(b, dir, "HEAD")) return -1;
     if (!c->tip) return 0;
-    bool symref = !c->bare && c->head && (!c->single || !strcmp(c->head, c->branch));
+    bool symref = !c->bare && c->head;
     if (symref && (source_buf_appendf(b, "ref: " ORIGIN "%s\n", c->head) || save(b, dir, ORIGIN "HEAD"))) return -1;
     if (source_buf_append_str(b, "# pack-refs with: sorted \n")) return -1;
     for (size_t i = 0; i < c->count; i++) {
@@ -126,7 +142,7 @@ static int setup(source_clone *c, source_buf *b, const char *dir, const char *ur
         if (source_buf_appendf(b, "%s %s%s\n", hex, track ? ORIGIN : "", ref)) return -1;
     }
     if (save(b, dir, "packed-refs")) return -1;
-    if (c->bare) return 0;
+    if (c->bare || detached) return 0;
     char hex[SOURCE_OID_MAX_HEXSZ + 1];
     source_oid_to_hex(&c->tip->new_oid, hex);
     return source_buf_appendf(b, "%s\n", hex) || save(b, dir, c->tip->remote_ref);
@@ -137,6 +153,7 @@ static int populate(source_clone *c, const char *root, const char *url, char *di
     if (source_path_join(dir, SOURCE_PATH_MAX, root, c->bare ? "." : ".git")) return -1;
     for (const char *p = HEADS "\0refs/tags\0objects\0"; *p; p += strlen(p) + 1)
         if (source_path_join(path, sizeof path, dir, p) || source_mkdir_p(path, 0777)) return -1;
+    bool requested = c->branch != NULL;
     int rc = source_clone_fetch(c);
     if (rc) return rc;
     if (c->count) qsort(c->refs, c->count, sizeof *c->refs, compare_refs);
@@ -149,9 +166,9 @@ static int populate(source_clone *c, const char *root, const char *url, char *di
             if (bsearch(u, c->refs, i, sizeof *u, compare_refs)) return -1;
             *p = '/';
         }
-        if (!u->is_tag && !strcmp(name, c->branch)) c->tip = u;
+        if (!c->tip && (!u->is_tag || requested) && !strcmp(name, c->branch)) c->tip = u;
     }
-    if (c->count && !c->tip) return -1;
+    if ((requested || c->count) && !c->tip) return -1;
     if (c->tip && !c->bare && !c->skip && checkout(c->odb, &c->tip->new_oid, root, dir)) return -1;
     source_buf b = {0};
     rc = setup(c, &b, dir, url);

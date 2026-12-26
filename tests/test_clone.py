@@ -88,7 +88,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
         git(source, "pack-refs", "--all")
         url = f"{base}/{fmt}/ok"
         for i, flags in enumerate(((), ("--bare",), ("--no-checkout",), ("--branch", "topic/first"),
-                                   ("--single-branch", "-b", "topic/first"))):
+                                   ("--single-branch", "-b", "topic/first"), ("--single-branch", "-b", "main"))):
             dest = root / f"copy-{fmt}-{i}"
             control = root / f"git-{fmt}-{i}"
             native(url, dest, *flags)
@@ -112,6 +112,16 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, http.server.ThreadingHTTPSe
                             copy = dest / path.relative_to(control)
                             assert copy.stat().st_mode == path.stat().st_mode
                             assert copy.read_bytes() == path.read_bytes()
+        missing = root / f"missing-{fmt}"
+        native(url, missing, "--single-branch", "-b", "absent", status=128)
+        assert not missing.exists()
+        git(source, "-c", "advice.nestedTag=false", "tag", "-am", "release", "release", "v1")
+        tag = root / f"tag-{fmt}"
+        native(url, tag, "--single-branch", "-b", "release")
+        assert git(tag, "rev-parse", "HEAD") == git(source, "rev-parse", "release^{}")
+        assert git(tag, "show-ref") == git(source, "show-ref", "--tags")
+        assert git(tag, "config", "remote.origin.fetch") == "+refs/tags/release:refs/tags/release"
+        assert (tag / "dir/run").read_text() == "first\n"
     native(url, source, status=128)
     assert script.read_text() == "second\n" and not git(source, "status", "--porcelain")
     blob = git(source, "rev-parse", "HEAD:dir/run")
