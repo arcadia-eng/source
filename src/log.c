@@ -39,6 +39,8 @@ static bool next_index(source_odb *odb, size_t *i, oid_index *index) {
     return true;
 }
 
+int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width);
+bool source_history_pretty(history *h, commit **rows, size_t count, const char *format, bool separator);
 int source_history_expand(source_odb *odb, const char *name, source_oid *oid);
 
 int source_history_expand(source_odb *odb, const char *name, source_oid *oid) {
@@ -207,7 +209,7 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
     scan.fd = open(odb->objects_dir, O_RDONLY | O_DIRECTORY);
     if (scan.fd < 0)
         return false;
-    pthread_t workers[3];
+    pthread_t workers[7];
     size_t started = 0;
     while (started < sizeof(workers) / sizeof(*workers) && dirs >= (started + 1) * 8 &&
            !pthread_create(&workers[started], NULL, scan_loose, &scan))
@@ -220,6 +222,16 @@ static bool abbreviate(source_odb *odb, size_t width, short_name *names, size_t 
     }
     close(scan.fd);
     return ok;
+}
+
+int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width) {
+    if (width >= (size_t)id->len * 2)
+        return 0;
+    short_name name;
+    if (source_odb_index(odb) || odb->alt_count || !abbreviate(odb, width, &name, 1, NULL, id))
+        return -1;
+    hex[name.width] = 0;
+    return 0;
 }
 
 bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entry *e,
@@ -284,36 +296,83 @@ static bool message(source_buf *out, commit_text *t, bool raw) {
     return true;
 }
 
-static bool render(history *h, commit *c, commit_text *t, short_name *name) {
+static bool render(history *h, commit *c, commit_text *t, short_name *name, const char *format) {
     source_buf *out = &h->out;
-    short_name full;
-    if (!name) {
-        source_oid_to_hex(&c->oid, full.hex);
-        full.width = (size_t)c->oid.len * 2;
-        name = &full;
+    char hex[SOURCE_OID_MAX_HEXSZ + 1];
+    size_t full = (size_t)c->oid.len * 2;
+    if (!format) {
+        source_oid_to_hex(&c->oid, hex);
+        return !(out->len && source_buf_append_ch(out, h->zero ? 0 : '\n')) &&
+               !source_buf_appendf(out, "commit %s\n", hex) &&
+               !source_buf_append(out, t->data, t->body - 1) && message(out, t, true);
     }
-    char term = h->zero ? '\0' : '\n';
-    bool raw = h->format == RAW, line = h->format == ONELINE;
-    if (raw && ((out->len && source_buf_append_ch(out, term)) || source_buf_append(out, "commit ", 7)))
-        return false;
-    name->hex[name->width] = raw ? '\n' : line ? ' ' : '\0';
-    if (source_buf_append(out, name->hex, name->width + 1) ||
-        (raw && source_buf_append(out, t->data, t->body - 1)) || !message(out, t, raw))
-        return false;
-    if (raw)
-        return true;
-    if (!line && (source_buf_append_ch(out, 0) || source_buf_append(out, t->author, t->author_len) ||
-                  source_buf_append_ch(out, 0) ||
-                  source_buf_append(out, t->timestamp, t->timestamp_len) ||
-                  (h->upstream && (source_buf_append_ch(out, 0) ||
-                                   source_buf_append_ch(out, c->marks & PUSHED ? '1' : '0')))))
-        return false;
-    return !source_buf_append_ch(out, term);
+    while (*format) {
+        const char *p = format;
+        size_t n = strcspn(p, "%");
+        format += n;
+        if (!n) {
+            char key = *++format;
+            format++;
+            switch (key) {
+            case 's':
+                if (!message(out, t, false)) return false;
+                continue;
+            case 'P':
+                for (size_t i = 0; i < c->count; i++) {
+                    source_oid_to_hex(&c->parents[i]->oid, hex);
+                    if ((i && source_buf_append_ch(out, ' ')) || source_buf_append(out, hex, full))
+                        return false;
+                }
+                continue;
+            case 'h':
+            case 'H':
+                source_oid_to_hex(&c->oid, hex);
+                p = hex;
+                n = key == 'h' && name ? name->width : full;
+                break;
+            case 'B':
+                p = (const char *)t->data + t->body;
+                n = t->len - t->body;
+                break;
+            case 'a':
+            case 'c': {
+                p = t->author;
+                if (key == 'c') {
+                    p = strchr(t->timestamp, '\n') + 1;
+                    if (strncmp(p, "committer ", 10)) return false;
+                    p += 10;
+                }
+                const char *lt = strchr(p, '<'), *gt = strchr(lt, '>');
+                switch (*format++) {
+                case 'n':
+                    while (lt > p && (lt[-1] == ' ' || lt[-1] == '\t')) lt--;
+                    n = (size_t)(lt - p);
+                    break;
+                case 'e': p = lt + 1; n = (size_t)(gt - p); break;
+                case 't': p = gt + 2; n = strspn(p, "0123456789"); break;
+                default: return false;
+                }
+                break;
+            }
+            case 'n': p = "\n"; n = 1; break;
+            case '%': n = 1; break;
+            case 'x':
+                if (*format++ != '0' || (*format != '0' && *format != '9')) return false;
+                p = *format++ == '0' ? "" : "\t";
+                n = 1;
+                break;
+            default: return false;
+            }
+        }
+        if (source_buf_append(out, p, n)) return false;
+    }
+    return !h->upstream || (!source_buf_append_ch(out, 0) &&
+                            !source_buf_append_ch(out, c->marks & PUSHED ? '1' : '0'));
 }
 
-bool source_history_log(history *h, commit **rows, size_t count) {
+bool source_history_pretty(history *h, commit **rows, size_t count, const char *format, bool separator) {
     short_name *names = NULL;
-    if (h->format == ONELINE && count && h->abbrev != source_oid_hexsz(h->odb.hash_alg)) {
+    if (format && strstr(format, "%h") && count && h->abbrev != source_oid_hexsz(h->odb.hash_alg)) {
         if (count > SIZE_MAX / sizeof(*names))
             return false;
         names = source_arena_alloc(&h->arena, count * sizeof(*names), _Alignof(short_name));
@@ -323,10 +382,15 @@ bool source_history_log(history *h, commit **rows, size_t count) {
     }
     for (size_t i = 0; i < count; i++) {
         commit_text t = {0};
-        bool ok = source_graph_text(h, rows[i], &t) && render(h, rows[i], &t, names ? names + i : NULL);
+        bool ok = source_graph_text(h, rows[i], &t) &&
+                  render(h, rows[i], &t, names ? names + i : NULL, format);
         free(t.data);
-        if (!ok)
+        if (!ok || (format && (!separator || i + 1 < count) && source_buf_append_ch(&h->out, h->zero ? 0 : '\n')))
             return false;
     }
     return true;
+}
+
+bool source_history_log(history *h, commit **rows, size_t count) {
+    return source_history_pretty(h, rows, count, h->format == RAW ? NULL : "%h %s", false);
 }

@@ -301,12 +301,8 @@ static bool identity(commit_text *t, const char *p, const char *end, bool author
     if (q >= end || *q != ' ')
         return false;
     if (author) {
-        while (lt > p && (lt[-1] == ' ' || lt[-1] == '\t'))
-            lt--;
         t->author = p;
-        t->author_len = (size_t)(lt - p);
         t->timestamp = ts;
-        t->timestamp_len = (size_t)(q - ts);
     } else {
         t->date = date;
     }
@@ -353,6 +349,19 @@ bool source_graph_text(history *h, commit *c, commit_text *t) {
     return read_text(&h->odb, c, t) && parse_text(h, c, t);
 }
 
+void source_graph_cache(history *h, commit *c, commit_text *t);
+
+void source_graph_cache(history *h, commit *c, commit_text *t) {
+    if (h->cache_left >= t->len) {
+        c->text = source_arena_alloc(&h->arena, sizeof(*t), _Alignof(commit_text));
+        if (c->text) {
+            h->cache_left -= t->len;
+            *c->text = *t;
+            t->data = NULL;
+        }
+    }
+}
+
 bool source_graph_load(history *h, commit *c) {
     if (c->loaded)
         return true;
@@ -361,14 +370,8 @@ bool source_graph_load(history *h, commit *c) {
     commit_text t = {0};
     c->loaded = source_graph_text(h, c, &t);
     c->date = t.date;
-    if (c->loaded && h->cache_left >= t.len) {
-        c->text = source_arena_alloc(&h->arena, sizeof(t), _Alignof(commit_text));
-        if (c->text) {
-            h->cache_left -= t.len;
-            *c->text = t;
-            return true;
-        }
-    }
+    if (c->loaded)
+        source_graph_cache(h, c, &t);
     free(t.data);
     return c->loaded;
 }

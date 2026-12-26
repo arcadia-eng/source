@@ -13,9 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
+void source_graph_cache(history *h, commit *c, commit_text *t);
 int source_graph_count(history *h, commit **tips, size_t count);
+int source_history_short(source_odb *odb, const source_oid *id, char *hex, size_t width);
+bool source_history_pretty(history *h, commit **rows, size_t count, const char *format, bool separator);
 int source_history_expand(source_odb *odb, const char *name, source_oid *oid);
 
 typedef struct {
@@ -37,7 +41,8 @@ typedef struct {
 typedef struct {
     list tips, excluded;
     bool first, reverse, ancestor, symmetric, split, left, right;
-    bool merges, no_merges;
+    bool merges, no_merges, all, separator;
+    const char *pretty, *author, *grep;
     uint64_t limit, after, before;
 } query;
 
@@ -244,6 +249,30 @@ static bool enqueue(history *h, queue *q, commit *c) {
     return (c->record || source_graph_load(h, c)) && push(q, c, 0);
 }
 
+static bool collect(history *h, query *r, list *rows, commit *c) {
+    if (!r->author && !r->grep)
+        return append(rows, c);
+    commit_text text = {0};
+    commit_text *t = c->text ? c->text : &text;
+    bool ok = c->text || source_graph_text(h, c, t);
+    bool match = ok && (!r->grep || strstr((const char *)t->data + t->body, r->grep));
+    if (match && r->author) {
+        const char *hit = strstr(t->author, r->author);
+        match = hit && hit + strlen(r->author) < t->timestamp;
+    }
+    if (match) {
+        ok = append(rows, c);
+        if (ok && !c->text)
+            source_graph_cache(h, c, t);
+    } else if (c->text) {
+        h->cache_left += t->len;
+        free(t->data);
+        c->text = NULL;
+    }
+    free(text.data);
+    return ok;
+}
+
 static bool display(history *h, query *r, queue *q, list *rows) {
     if (r->symmetric && !enqueue(h, q, r->excluded.items[0]))
         return false;
@@ -257,7 +286,7 @@ static bool display(history *h, query *r, queue *q, list *rows) {
         if (!source_graph_load(h, c))
             return false;
         if (c->date <= r->before && selected(r, c) && !(c->marks == NEGATIVE ? r->right : r->left) &&
-            !append(rows, c))
+            !collect(h, r, rows, c))
             return false;
         if (rows->len == r->limit)
             break;
@@ -286,7 +315,7 @@ static int emit_count(history *h, const query *r, size_t left, size_t right) {
 }
 
 static int execute(history *h, query *r, list *rows) {
-    bool filtered = r->merges || r->no_merges;
+    bool filtered = r->author || r->grep || r->after || r->before != UINT64_MAX;
     if (r->ancestor) {
         if (!reachable(h, &r->excluded, &r->tips, r))
             return -1;
@@ -299,25 +328,33 @@ static int execute(history *h, query *r, list *rows) {
         if (!ok)
             return -1;
         if (q.merge) {
-            commit *best = NULL;
-            bool tied = false;
-            for (size_t i = 0; i < rows->len; i++) {
-                commit *c = rows->items[i];
-                if (c->marks & STALE || (best && c->date < best->date))
-                    continue;
-                tied = best && c->date == best->date;
-                best = c;
-            }
-            return tied ? -1 : best ? emit_id(h, best) : 1;
+            do {
+                commit *best = NULL;
+                bool tied = false;
+                for (size_t i = 0; i < rows->len; i++) {
+                    commit *c = rows->items[i];
+                    if (c->marks & STALE || (best && c->date < best->date))
+                        continue;
+                    tied = best && c->date == best->date;
+                    if (!tied)
+                        best = c;
+                }
+                if (!best)
+                    return !h->out.len;
+                if ((!r->all && tied) || emit_id(h, best))
+                    return -1;
+                best->marks |= STALE;
+            } while (r->all);
+            return 0;
         }
-        if (h->format == COUNT && !filtered && !(r->symmetric && r->first) && (!r->split || r->limit == UINT64_MAX)) {
+        if (h->format == COUNT && !filtered && !r->merges && !r->no_merges && !(r->symmetric && r->first) && (!r->split || r->limit == UINT64_MAX)) {
             size_t left = r->symmetric && !r->right ? q.negative : 0;
             size_t right = r->left ? 0 : q.positive;
             return emit_count(h, r, left, right);
         }
     }
-    if (h->format == COUNT && !r->excluded.len) {
-        if (!r->first && !filtered && r->limit == UINT64_MAX)
+    if (h->format == COUNT && !r->excluded.len && !filtered) {
+        if (!r->first && !r->merges && !r->no_merges && r->limit == UINT64_MAX)
             return source_graph_count(h, r->tips.items, r->tips.len);
         return reachable(h, &r->tips, NULL, r) ? 0 : -1;
     }
@@ -350,14 +387,45 @@ static int execute(history *h, query *r, list *rows) {
         r->excluded.len = 0;
         ok = append(&r->excluded, h->upstream) && reachable(h, &r->excluded, rows, r);
     }
-    return ok && source_history_log(h, rows->items, rows->len) ? 0 : -1;
+    if (!ok) return -1;
+    return (r->pretty ? source_history_pretty(h, rows->items, rows->len, r->pretty, r->separator)
+                      : source_history_log(h, rows->items, rows->len)) ? 0 : -1;
 }
 
 static bool number(const char *s, uint64_t *n) {
     if (!s || !*s || s[strspn(s, "0123456789")])
         return false;
-    *n = strtoull(s, NULL, 10);
+    *n = strtoul(s, NULL, 10);
     return *n < UINT64_MAX;
+}
+
+static bool date_limit(const char *s, uint64_t *value) {
+    if (number(s, value))
+        return true;
+    int fields[6] = {0};
+    size_t n = strlen(s);
+    if (n != 10 && n != 20)
+        return false;
+    for (size_t i = 0; i < (n == 10 ? 3u : 6u); i++) {
+        size_t digits = i ? 2 : 4;
+        if (strspn(s, "0123456789") != digits || s[digits] != (n == 10 && i == 2 ? 0 : "--T::Z"[i]))
+            return false;
+        fields[i] = atoi(s);
+        s += digits + 1;
+    }
+    struct tm tm = {.tm_year = fields[0] - 1900, .tm_mon = fields[1] - 1, .tm_mday = fields[2],
+                    .tm_hour = fields[3], .tm_min = fields[4], .tm_sec = fields[5]};
+    time_t when = timegm(&tm);
+    if (when < 0 || tm.tm_mday != fields[2] || tm.tm_hour != fields[3] || tm.tm_mon + 1 != fields[1])
+        return false;
+    if (n == 10) {
+        time_t now = time(NULL);
+        if (!localtime_r(&now, &tm))
+            return false;
+        when += tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec - tm.tm_gmtoff;
+    }
+    *value = (uint64_t)when;
+    return true;
 }
 
 static int resolve_ref(history *h, const char *name, source_oid *oid, bool verify) {
@@ -420,7 +488,7 @@ static commit *resolve(history *h, const char *spec) {
         uint64_t count = 1;
         if (*s >= '0' && *s <= '9') {
             char *end;
-            count = strtoull(s, &end, 10);
+            count = strtoul(s, &end, 10);
             if (count > INT_MAX)
                 return NULL;
             s = end;
@@ -447,8 +515,9 @@ static bool parse(history *h, query *r, char **args) {
     if (!strcmp(*args, "merge-base")) {
         h->format = BASE;
         args++;
-        if (*args && !strcmp(*args, "--is-ancestor")) {
-            r->ancestor = true;
+        if (*args && (!strcmp(*args, "--is-ancestor") || !strcmp(*args, "--all"))) {
+            r->all = (*args)[2] == 'a';
+            r->ancestor = !r->all;
             args++;
         }
         if (*args && !strcmp(*args, "--"))
@@ -467,10 +536,22 @@ static bool parse(history *h, query *r, char **args) {
         explicit_end |= !strcmp(args[i], "--");
     for (size_t i = 1; args[i]; i++) {
         const char *s = args[i];
-        static const char options[] = "--\0--first-parent\0--reverse\0--not\0--count\0-z\0"
-                                      "--oneline\0--format=raw\0--format=%H%x00%s%x00%an%x00%at\0"
-                                      "--left-right\0--left-only\0--right-only\0--merges\0--no-merges\0";
-        int opt = *s == '-' ? source_word_index(s, options) : -1;
+        static const char options[] = "--\0--first-parent\0--reverse\0--not\0--count\0-z\0--oneline\0"
+                                      "--left-right\0--left-only\0--right-only\0--merges\0--no-merges\0"
+                                      "--format=\0--pretty=\0--author=\0--grep=\0--since=\0--after=\0"
+                                      "--until=\0--before=\0--max-age=\0--min-age=\0--upstream=\0--max-count=\0";
+        const char *value = strchr(s, '=');
+        const char *key = s;
+        char option[16];
+        if (value) {
+            size_t n = (size_t)(++value - s);
+            if (n < sizeof(option)) {
+                memcpy(option, s, n);
+                option[n] = 0;
+                key = option;
+            }
+        }
+        int opt = *s == '-' ? source_word_index(key, options) : -1;
         switch (opt) {
         case 0:
             if (args[i + 1]) return false;
@@ -486,27 +567,51 @@ static bool parse(history *h, query *r, char **args) {
             if (!log) return false;
             h->zero = true;
             continue;
+        case 7: r->split = true; continue;
+        case 8: r->left = true; continue;
+        case 9: r->right = true; continue;
+        case 10: r->merges = true; continue;
+        case 11: r->no_merges = true; continue;
         case 6:
-        case 7:
-        case 8:
+        case 12:
+        case 13:
             if (!log || h->format != IDS) return false;
-            h->format = opt == 6 ? ONELINE : opt == 7 ? RAW : REVIEW;
+            if (!value) h->format = ONELINE;
+            else if (!strcmp(value, "raw")) h->format = RAW;
+            else {
+                h->format = REVIEW;
+                if (!strcmp(value, "oneline")) value = "%H %s";
+                else if (!strncmp(value, "format:", 7)) {
+                    r->separator = true;
+                    value += 7;
+                } else if (!strncmp(value, "tformat:", 8)) value += 8;
+                else if (!strchr(value, '%')) return false;
+                r->pretty = value;
+            }
             continue;
-        case 9: r->split = true; continue;
-        case 10: r->left = true; continue;
-        case 11: r->right = true; continue;
-        case 12: r->merges = true; continue;
-        case 13: r->no_merges = true; continue;
+        case 14:
+        case 15: {
+            const char **match = opt == 14 ? &r->author : &r->grep;
+            if (*match || strpbrk(value, ".*+?[]()^$|\\\n")) return false;
+            *match = value;
+            continue;
         }
-        if (log && !strncmp(s, "--upstream=", 11)) {
-            if (h->upstream || !(h->upstream = resolve(h, s + 11)))
-                return false;
-        } else if (log && (!strncmp(s, "--max-age=", 10) || !strncmp(s, "--min-age=", 10))) {
-            if (!number(s + 10, s[3] == 'a' ? &r->after : &r->before))
-                return false;
-        } else if (*s == '-') {
-            const char *value = !strcmp(s, "-n") ? args[++i] :
-                                !strncmp(s, "--max-count=", 12) ? s + 12 : s + 1 + (s[1] == 'n');
+        case 16:
+        case 17:
+        case 18:
+        case 19:
+            if (!date_limit(value, opt < 18 ? &r->after : &r->before)) return false;
+            continue;
+        case 20:
+        case 21:
+            if (!number(value, opt == 20 ? &r->after : &r->before)) return false;
+            continue;
+        case 22:
+            if (!log || h->upstream || !(h->upstream = resolve(h, value))) return false;
+            continue;
+        }
+        if (*s == '-') {
+            if (opt != 23) value = !strcmp(s, "-n") ? args[++i] : s + 1 + (s[1] == 'n');
             if (!number(value, &r->limit) || r->limit > INT_MAX)
                 return false;
         } else {
@@ -532,7 +637,7 @@ static bool parse(history *h, query *r, char **args) {
     if ((r->symmetric || r->split || r->left || r->right) &&
         (r->tips.len != 1 || r->excluded.len != 1 || (r->right && r->left) || (log && r->split)))
         return false;
-    if (h->upstream && h->format != REVIEW)
+    if (h->upstream && (!r->pretty || strcmp(r->pretty, "%H%x00%s%x00%an%x00%at")))
         return false;
     if (!r->tips.len && !r->excluded.len && (!log || !tip(h, r, "HEAD", false)))
         return false;
@@ -784,32 +889,6 @@ static int peel(source_odb *odb, source_oid *id, int want) {
     return SOURCE_ERR_UNSUPPORTED;
 }
 
-static int short_oid(source_odb *odb, const source_oid *id, char *hex, size_t width) {
-    if (source_odb_index(odb))
-        return -1;
-    if (!width) {
-        size_t packed = odb->midx ? source_get_be32(odb->midx->oidf + 1020) : 0;
-        for (size_t i = 0; i < odb->pack_count; i++)
-            if (!odb->packs[i].covered)
-                packed += odb->packs[i].obj_count;
-        width = 7;
-        for (; packed >= 16384; packed >>= 2)
-            width++;
-    }
-    for (; width < (size_t)id->len * 2; width++) {
-        source_oid match;
-        char saved = hex[width];
-        hex[width] = 0;
-        int rc = source_history_expand(odb, hex, &match);
-        if (rc == SOURCE_ERR_NOTFOUND || (!rc && !memcmp(match.bytes, id->bytes, id->len)))
-            break;
-        if (rc && rc != SOURCE_ERR_EXISTS)
-            return -1;
-        hex[width] = saved;
-    }
-    return 0;
-}
-
 static int verify_rev(history *h, const char *spec, bool quiet, size_t width) {
     size_t n = strcspn(spec, "^~");
     int want = source_word_index(spec + n, "^{}\0^{commit}\0^{tree}\0");
@@ -833,7 +912,7 @@ static int verify_rev(history *h, const char *spec, bool quiet, size_t width) {
     if (!rc) {
         char hex[SOURCE_OID_MAX_HEXSZ + 1];
         source_oid_to_hex(&id, hex);
-        if (width != SIZE_MAX && short_oid(&h->odb, &id, hex, width))
+        if (width != SIZE_MAX && source_history_short(&h->odb, &id, hex, width))
             return -1;
         return source_buf_appendf(&h->out, "%s\n", hex);
     }
@@ -1044,6 +1123,11 @@ static int command(history *h, char **args) {
         result = rev_parse(h, args + 1, cfg.bare);
     else if (source_graph_open(h) && parse(h, &r, args))
         result = execute(h, &r, &rows);
+    for (size_t i = 0; i < rows.len; i++) {
+        commit *c = rows.items[i];
+        if (c->record && c->text)
+            free(c->text->data);
+    }
     free(rows.items);
     free(r.tips.items);
     free(r.excluded.items);
