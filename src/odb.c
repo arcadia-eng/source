@@ -97,10 +97,11 @@ static SOURCE_ODB_COLD int add_pack_from_dir(source_odb *odb, const char *pack_d
     if (!has_suffix(idx_name, name_len, ".idx", 4)) {
         return SOURCE_OK;
     }
-    source_pack *cand = calloc(1, sizeof(*cand));
-    if (cand == NULL) {
+    if (!source_vec_grow((void **)&odb->packs, &odb->pack_cap, odb->pack_count + 1, sizeof(source_pack), 16)) {
         return SOURCE_ERR_NOMEM;
     }
+    source_pack *cand = &odb->packs[odb->pack_count];
+    *cand = (source_pack){0};
     int rc = SOURCE_OK;
     if (source_path_join(cand->idx_path, sizeof(cand->idx_path), pack_dir, idx_name) != SOURCE_OK ||
         find_pack_by_idx_path(odb, cand->idx_path) != SIZE_MAX) {
@@ -138,16 +139,10 @@ static SOURCE_ODB_COLD int add_pack_from_dir(source_odb *odb, const char *pack_d
         }
         goto done;
     }
-    if (!source_vec_grow((void **)&odb->packs, &odb->pack_cap, odb->pack_count + 1, sizeof(source_pack), 16)) {
-        rc = SOURCE_ERR_NOMEM;
-        goto done;
-    }
-    odb->packs[odb->pack_count++] = *cand;
-    free(cand);
+    odb->pack_count++;
     return SOURCE_OK;
 done:
     unmap_pack(cand);
-    free(cand);
     return rc;
 }
 
@@ -511,6 +506,15 @@ SOURCE_ODB_COLD int source_odb_open(source_odb *odb, const char *common_dir, sou
     return rc;
 }
 
+struct source_delta_cache_entry {
+    source_delta_cache_entry *next, *older, *newer;
+    size_t pack_idx;
+    uint64_t offset;
+    source_obj_type type;
+    size_t len;
+    uint8_t data[];
+};
+
 SOURCE_ODB_COLD void source_odb_close(source_odb *odb) {
     for (size_t i = 0; i < odb->alt_count; i++) {
         free(odb->alt_dirs[i]);
@@ -521,21 +525,26 @@ SOURCE_ODB_COLD void source_odb_close(source_odb *odb) {
     }
     free_midx(odb);
     free(odb->packs);
-    for (size_t i = 0; i < SOURCE_DELTA_CACHE_SLOTS; i++) {
-        free(odb->cache[i].data);
+    while (odb->oldest) {
+        source_delta_cache_entry *e = odb->oldest;
+        odb->oldest = e->newer;
+        free(e);
     }
     pthread_rwlock_destroy(&odb->packs_lock);
     pthread_mutex_destroy(&odb->cache_mu);
     memset(odb, 0, sizeof(*odb));
 }
 
-static bool fanout_bsearch(const uint8_t *fanout, const uint8_t *table, size_t stride, size_t oid_off, const source_oid *oid, uint32_t *idx_out) {
+static bool fanout_bsearch(const uint8_t *fanout, const uint8_t *table, size_t stride, const source_oid *oid, uint32_t *idx_out) {
+    uint32_t key = source_get_be32(oid->bytes);
     uint8_t first = oid->bytes[0];
     uint32_t lo = first == 0 ? 0 : source_get_be32(fanout + ((size_t)first - 1) * 4);
     uint32_t hi = source_get_be32(fanout + (size_t)first * 4);
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
-        int cmp = memcmp(table + (size_t)mid * stride + oid_off, oid->bytes, oid->len);
+        const uint8_t *entry = table + (size_t)mid * stride;
+        uint32_t prefix = source_get_be32(entry);
+        int cmp = prefix == key ? memcmp(entry + 4, oid->bytes + 4, oid->len - 4u) : (prefix < key ? -1 : 1);
         if (cmp == 0) {
             *idx_out = mid;
             return true;
@@ -559,18 +568,17 @@ static uint64_t decode_pack_off(uint32_t off, const uint8_t *large, size_t large
 
 static bool lookup_in_idx(const source_pack *p, const source_oid *oid, uint64_t *offset_out) {
     size_t rawsz = oid->len;
-    uint32_t mid = 0;
-    if (p->idx_version == 1) {
-        if (rawsz != SOURCE_OID_SHA1_RAWSZ ||
-            !fanout_bsearch(p->idx_map, p->idx_map + 256 * 4, 24, 4, oid, &mid)) {
-            return false;
-        }
-        *offset_out = (uint64_t)source_get_be32(p->idx_map + 256 * 4 + (size_t)mid * 24);
-        return true;
-    }
-    const uint8_t *oids = p->idx_map + 8 + 256 * 4;
-    if (!fanout_bsearch(p->idx_map + 8, oids, rawsz, 0, oid, &mid)) {
+    bool v1 = p->idx_version == 1;
+    const uint8_t *fanout = p->idx_map + (v1 ? 0 : 8);
+    const uint8_t *oids = fanout + 256 * 4;
+    uint32_t mid;
+    if ((v1 && rawsz != SOURCE_OID_SHA1_RAWSZ) ||
+        !fanout_bsearch(fanout, oids + (v1 ? 4 : 0), v1 ? 24 : rawsz, oid, &mid)) {
         return false;
+    }
+    if (v1) {
+        *offset_out = source_get_be32(oids + (size_t)mid * 24);
+        return true;
     }
     const uint8_t *off32 = oids + (size_t)p->obj_count * (rawsz + 4);
     const uint8_t *off64 = off32 + (size_t)p->obj_count * 4;
@@ -582,7 +590,7 @@ static bool lookup_in_idx(const source_pack *p, const source_oid *oid, uint64_t 
 static bool lookup_in_midx(const source_odb *odb, const source_oid *oid, size_t *pack_idx_out, uint64_t *offset_out) {
     const source_midx *mx = odb->midx;
     uint32_t mid = 0;
-    if (mx == NULL || !fanout_bsearch(mx->oidf, mx->oidl, oid->len, 0, oid, &mid)) {
+    if (mx == NULL || !fanout_bsearch(mx->oidf, mx->oidl, oid->len, oid, &mid)) {
         return false;
     }
     const uint8_t *ent = mx->ooff + (size_t)mid * 8;
@@ -595,71 +603,80 @@ static bool lookup_in_midx(const source_odb *odb, const source_oid *oid, size_t 
     return true;
 }
 
-static source_delta_cache_entry *cache_find(source_odb *odb, uint32_t pack_idx, uint64_t offset, size_t *free_out) {
-    size_t free_idx = SIZE_MAX;
-    for (size_t i = 0; i < SOURCE_DELTA_CACHE_SLOTS; i++) {
-        source_delta_cache_entry *e = &odb->cache[i];
-        if (e->data == NULL) {
-            free_idx = i;
-        } else if (e->pack_idx == pack_idx && e->offset == offset) {
-            e->stamp = ++odb->cache_clock;
-            return e;
-        }
-    }
-    if (free_out != NULL) {
-        *free_out = free_idx;
-    }
-    return NULL;
+static size_t cache_bucket(size_t pack_idx, uint64_t offset) {
+    return (pack_idx ^ offset) % SOURCE_DELTA_CACHE_SLOTS;
 }
 
-static bool cache_get(source_odb *odb, uint32_t pack_idx, uint64_t offset, source_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
+static source_delta_cache_entry **cache_slot(source_odb *odb, size_t pack_idx, uint64_t offset) {
+    size_t bucket = cache_bucket(pack_idx, offset);
+    source_delta_cache_entry **slot = &odb->cache[bucket];
+    while (*slot && ((*slot)->offset != offset || (*slot)->pack_idx != pack_idx)) {
+        slot = &(*slot)->next;
+    }
+    return slot;
+}
+
+static void cache_unlink(source_odb *odb, source_delta_cache_entry *e) {
+    if (e->older) e->older->newer = e->newer;
+    else odb->oldest = e->newer;
+    if (e->newer) e->newer->older = e->older;
+    else odb->newest = e->older;
+}
+
+typedef struct {
+    source_obj_type type;
+    uint8_t *data;
+    size_t len;
+} odb_object;
+
+typedef enum { READ_OBJECT, READ_TYPE, READ_BLOB_SIZE } odb_request;
+
+static bool cache_access(source_odb *odb, size_t pack_idx, uint64_t offset,
+                         odb_object *obj, bool store) {
+    if (store && obj->len > 512u * 1024u) return false;
     pthread_mutex_lock(&odb->cache_mu);
-    source_delta_cache_entry *e = cache_find(odb, pack_idx, offset, NULL);
+    source_delta_cache_entry *e = *cache_slot(odb, pack_idx, offset);
     bool hit = false;
-    if (e != NULL) {
-        uint8_t *copy = (uint8_t *)source_strdup_n((const char *)e->data, e->len);
-        if (copy != NULL) {
-            *type_out = e->type;
-            *data_out = copy;
-            *len_out = e->len;
-            hit = true;
+    if (e) {
+        cache_unlink(odb, e);
+        if (!store) {
+            uint8_t *copy = (uint8_t *)source_strdup_n((const char *)e->data, e->len);
+            if (copy) {
+                obj->type = e->type;
+                obj->data = copy;
+                obj->len = e->len;
+                hit = true;
+            }
         }
+    } else if (store) {
+        while (odb->cache_count == SOURCE_DELTA_CACHE_SLOTS || odb->cache_bytes + obj->len > SOURCE_DELTA_CACHE_MAX_BYTES) {
+            source_delta_cache_entry *victim = odb->oldest;
+            *cache_slot(odb, victim->pack_idx, victim->offset) = victim->next;
+            cache_unlink(odb, victim);
+            odb->cache_bytes -= victim->len;
+            odb->cache_count--;
+            free(victim);
+        }
+        e = malloc(sizeof(*e) + obj->len);
+        if (e) {
+            size_t bucket = cache_bucket(pack_idx, offset);
+            *e = (source_delta_cache_entry){.next = odb->cache[bucket], .pack_idx = pack_idx, .offset = offset,
+                                            .type = obj->type, .len = obj->len};
+            memcpy(e->data, obj->data, obj->len);
+            odb->cache[bucket] = e;
+            odb->cache_count++;
+            odb->cache_bytes += obj->len;
+        }
+    }
+    if (e) {
+        e->older = odb->newest;
+        e->newer = NULL;
+        if (odb->newest) odb->newest->newer = e;
+        else odb->oldest = e;
+        odb->newest = e;
     }
     pthread_mutex_unlock(&odb->cache_mu);
     return hit;
-}
-
-static void cache_put(source_odb *odb, uint32_t pack_idx, uint64_t offset, source_obj_type type, const uint8_t *data, size_t len) {
-    if (len > 512u * 1024u) {
-        return;
-    }
-    pthread_mutex_lock(&odb->cache_mu);
-    size_t victim = SIZE_MAX;
-    if (cache_find(odb, pack_idx, offset, &victim) != NULL) {
-        goto done;
-    }
-    while (victim == SIZE_MAX || odb->cache_bytes + len > SOURCE_DELTA_CACHE_MAX_BYTES) {
-        size_t ev = SIZE_MAX;
-        for (size_t i = 0; i < SOURCE_DELTA_CACHE_SLOTS; i++) {
-            if (odb->cache[i].data != NULL && (ev == SIZE_MAX || odb->cache[i].stamp < odb->cache[ev].stamp)) {
-                ev = i;
-            }
-        }
-        if (ev == SIZE_MAX) {
-            goto done;
-        }
-        odb->cache_bytes -= odb->cache[ev].len;
-        free(odb->cache[ev].data);
-        odb->cache[ev].data = NULL;
-        victim = ev;
-    }
-    uint8_t *copy = (uint8_t *)source_strdup_n((const char *)data, len);
-    if (copy != NULL) {
-        odb->cache[victim] = (source_delta_cache_entry){pack_idx, offset, type, copy, len, ++odb->cache_clock};
-        odb->cache_bytes += len;
-    }
-done:
-    pthread_mutex_unlock(&odb->cache_mu);
 }
 
 static int decode_delta_hdr(const uint8_t *d, size_t dlen, size_t *pos, uint64_t *base_sz, uint64_t *res_sz) {
@@ -705,23 +722,18 @@ int source_odb_apply_delta(const uint8_t *base, size_t base_len, const uint8_t *
         const uint8_t *src;
         size_t n;
         if ((cmd & 0x80u) != 0u) {
-            uint64_t pair[2] = {0, 0};
-            for (unsigned b = 0; b < 7; b++) {
-                if ((cmd & (1u << b)) != 0u) {
-                    if (pos >= delta_len) {
-                        goto bad;
-                    }
-                    pair[b >> 2] |= (uint64_t)delta[pos++] << ((b & 3u) * 8u);
+            uint64_t pair = 0;
+            for (unsigned bit = 0; bit < 7; bit++) {
+                if (cmd & (1u << bit)) {
+                    if (pos == delta_len) goto bad;
+                    pair |= (uint64_t)delta[pos++] << (bit * 8);
                 }
             }
-            if (pair[1] == 0) {
-                pair[1] = 0x10000u;
-            }
-            if (pair[0] + pair[1] > base_len) {
-                goto bad;
-            }
-            src = base + pair[0];
-            n = (size_t)pair[1];
+            uint32_t offset = (uint32_t)pair;
+            n = (size_t)(pair >> 32);
+            if (!n) n = 0x10000u;
+            if ((uint64_t)offset + n > base_len) goto bad;
+            src = base + offset;
         } else if (cmd != 0) {
             if (cmd > delta_len - pos) {
                 goto bad;
@@ -749,6 +761,25 @@ bad:
     return SOURCE_ERR_FORMAT;
 }
 
+int source_decode_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *val_out) {
+    if (*pos >= len) {
+        return SOURCE_ERR_FORMAT;
+    }
+    uint8_t c = buf[(*pos)++];
+    uint64_t val = (uint64_t)(c & 0x7fu);
+    while ((c & 0x80u) != 0u) {
+        if (*pos >= len || val >= (UINT64_MAX >> 7)) {
+            return SOURCE_ERR_FORMAT;
+        }
+        val += 1u;
+        c = buf[(*pos)++];
+        val = (val << 7) | (uint64_t)(c & 0x7fu);
+    }
+    *val_out = val;
+    return SOURCE_OK;
+}
+
+
 int source_odb_pack_header(const uint8_t *map, size_t end, size_t rawsz, uint64_t offset, source_pack_header *hdr) {
     if (offset < 12 || offset >= end || rawsz > SOURCE_OID_MAX_RAWSZ) {
         return SOURCE_ERR_FORMAT;
@@ -772,19 +803,8 @@ int source_odb_pack_header(const uint8_t *map, size_t end, size_t rawsz, uint64_
     hdr->type = otype;
     hdr->size = size;
     if (otype == SOURCE_OBJ_OFS_DELTA) {
-        if (pos >= end) {
-            return SOURCE_ERR_FORMAT;
-        }
-        b = map[pos++];
-        uint64_t neg = (uint64_t)(b & 0x7fu);
-        while ((b & 0x80u) != 0u) {
-            if (pos >= end || neg >= (UINT64_MAX >> 7)) {
-                return SOURCE_ERR_FORMAT;
-            }
-            b = map[pos++];
-            neg = ((neg + 1u) << 7) | (uint64_t)(b & 0x7fu);
-        }
-        if (!neg || neg > offset - 12) {
+        uint64_t neg;
+        if (source_decode_varint(map, end, &pos, &neg) || !neg || neg > offset - 12) {
             return SOURCE_ERR_FORMAT;
         }
         hdr->base_offset = offset - neg;
@@ -802,21 +822,13 @@ int source_odb_pack_header(const uint8_t *map, size_t end, size_t rawsz, uint64_
     return SOURCE_OK;
 }
 
-static int odb_query_by_oid(
-    source_odb *odb,
-    const source_oid *oid,
-    int depth,
-    source_obj_type *type_out,
-    uint8_t **data_out,
-    size_t *len_out,
-    uint64_t *size_out
-);
+static int odb_query_by_oid(source_odb *odb, const source_oid *oid, int depth, odb_request request, odb_object *obj);
 
-static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset, int depth, source_obj_type *type_out, uint8_t **data_out, size_t *len_out, uint64_t *size_out) {
+static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset, int depth, odb_request request, odb_object *obj) {
     if (depth > SOURCE_DELTA_MAX_DEPTH) {
         return SOURCE_ERR_FORMAT;
     }
-    if (size_out == NULL && cache_get(odb, (uint32_t)pack_idx, offset, type_out, data_out, len_out)) {
+    if (request == READ_OBJECT && cache_access(odb, pack_idx, offset, obj, false)) {
         return SOURCE_OK;
     }
     source_pack *p = &odb->packs[pack_idx];
@@ -832,21 +844,13 @@ static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset
     uint64_t size = header.size;
     size_t pos = header.pos;
     bool is_base = otype <= SOURCE_OBJ_TAG;
-    if (size_out != NULL && is_base) {
-        if (type_out != NULL) {
-            *type_out = otype;
-        } else if (otype != SOURCE_OBJ_BLOB) {
-            return SOURCE_ERR_FORMAT;
-        }
-        *size_out = size;
+    if (request != READ_OBJECT && is_base) {
+        if (request == READ_BLOB_SIZE && otype != SOURCE_OBJ_BLOB) return SOURCE_ERR_FORMAT;
+        obj->type = otype;
+        obj->len = size;
         return SOURCE_OK;
     }
-    if (size_out != NULL && type_out != NULL) {
-        return otype == SOURCE_OBJ_OFS_DELTA
-            ? read_pack_at_offset(odb, pack_idx, header.base_offset, depth + 1, type_out, NULL, NULL, size_out)
-            : odb_query_by_oid(odb, &header.base_oid, depth + 1, type_out, NULL, NULL, size_out);
-    }
-    if (size_out != NULL) {
+    if (request == READ_BLOB_SIZE) {
         uint8_t hdr[32];
         size_t hdr_len = (size_t)size;
         int irc = size <= sizeof(hdr)
@@ -857,44 +861,39 @@ static int read_pack_at_offset(source_odb *odb, size_t pack_idx, uint64_t offset
         }
         size_t dpos = 0;
         uint64_t base_sz = 0;
-        return decode_delta_hdr(hdr, hdr_len, &dpos, &base_sz, size_out);
-    }
-    if (size >= SIZE_MAX) {
-        return SOURCE_ERR_FORMAT;
-    }
-    size_t blen = (size_t)size;
-    uint8_t *buf = malloc(blen + 1);
-    if (buf == NULL) {
-        return SOURCE_ERR_NOMEM;
-    }
-    int rc = source_zlib_inflate_into(p->pack_map + pos, end - pos, buf, blen);
-    uint8_t *res = buf;
-    size_t res_len = blen;
-    source_obj_type res_type = otype;
-    if (rc == SOURCE_OK && !is_base) {
-        uint8_t *base = NULL;
-        size_t base_len = 0;
-        rc = otype == SOURCE_OBJ_OFS_DELTA
-            ? read_pack_at_offset(odb, pack_idx, header.base_offset, depth + 1, &res_type, &base, &base_len, NULL)
-            : odb_query_by_oid(odb, &header.base_oid, depth + 1, &res_type, &base, &base_len, NULL);
-        if (rc == SOURCE_OK) {
-            rc = source_odb_apply_delta(base, base_len, buf, blen, &res, &res_len);
-            free(base);
-        }
-    }
-    if (!is_base || rc != SOURCE_OK) {
-        free(buf);
-    }
-    if (rc != SOURCE_OK) {
+        uint64_t result;
+        int rc = decode_delta_hdr(hdr, hdr_len, &dpos, &base_sz, &result);
+        if (!rc) obj->len = result;
         return rc;
     }
-    res[res_len] = 0;
-    if (depth > 0) {
-        cache_put(odb, (uint32_t)pack_idx, offset, res_type, res, res_len);
+    uint8_t *buf = NULL;
+    if (request == READ_OBJECT) {
+        if (size >= SIZE_MAX) return SOURCE_ERR_FORMAT;
+        buf = malloc(size + 1);
+        if (!buf) return SOURCE_ERR_NOMEM;
+        int rc = source_zlib_inflate_into(p->pack_map + pos, end - pos, buf, size);
+        if (rc) {
+            free(buf);
+            return rc;
+        }
     }
-    *type_out = res_type;
-    *data_out = res;
-    *len_out = res_len;
+    if (is_base) {
+        *obj = (odb_object){otype, buf, size};
+    } else {
+        int rc = otype == SOURCE_OBJ_OFS_DELTA
+            ? read_pack_at_offset(odb, pack_idx, header.base_offset, depth + 1, request, obj)
+            : odb_query_by_oid(odb, &header.base_oid, depth + 1, request, obj);
+        if (request == READ_TYPE) return rc;
+        if (!rc) {
+            uint8_t *base = obj->data;
+            rc = source_odb_apply_delta(base, obj->len, buf, size, &obj->data, &obj->len);
+            free(base);
+        }
+        free(buf);
+        if (rc) return rc;
+    }
+    obj->data[obj->len] = 0;
+    if (depth) cache_access(odb, pack_idx, offset, obj, true);
     return SOURCE_OK;
 }
 
@@ -905,53 +904,30 @@ static SOURCE_ODB_COLD int parse_loose_header(
     uint64_t *size_out,
     size_t *hdr_total_out
 ) {
-    const uint8_t *nul = memchr(buf, '\0', buf_len);
-    if (nul == NULL) {
-        return SOURCE_ERR_FORMAT;
-    }
-    size_t hdr_len = (size_t)(nul - buf);
-    static const char k_types[] = "commit\0tree\0blob\0tag";
-    source_obj_type otype = SOURCE_OBJ_NONE;
+    static const char types[][8] = {"commit ", "tree ", "blob ", "tag "};
     size_t pos = 0;
-    const char *tp = k_types;
-    for (int i = 0; i < 4; i++) {
-        size_t klen = strlen(tp);
-        if (hdr_len > klen + 1 && memcmp(buf, tp, klen) == 0 && buf[klen] == ' ') {
-            otype = (source_obj_type)(i + 1);
-            pos = klen + 1;
+    for (unsigned i = 0; i < 4; i++) {
+        if (buf_len && buf[0] == (uint8_t)types[i][0]) {
+            pos = strlen(types[i]);
+            if (buf_len <= pos + 1 || memcmp(buf, types[i], pos)) return SOURCE_ERR_FORMAT;
+            *type_out = (source_obj_type)(i + 1);
             break;
         }
-        tp += klen + 1;
     }
-    if (otype == SOURCE_OBJ_NONE || (buf[pos] == '0' && pos + 1 < hdr_len)) {
-        return SOURCE_ERR_FORMAT;
+    if (!pos || !buf[pos] || (buf[pos] == '0' && buf[pos + 1])) return SOURCE_ERR_FORMAT;
+    uint64_t size = 0;
+    while (pos < buf_len && buf[pos]) {
+        unsigned digit = (unsigned)buf[pos++] - '0';
+        if (digit > 9 || size > (UINT64_MAX - digit) / 10u) return SOURCE_ERR_FORMAT;
+        size = size * 10u + digit;
     }
-    uint64_t sz = 0;
-    for (; pos < hdr_len; pos++) {
-        uint8_t ch = buf[pos];
-        if (ch < '0' || ch > '9') {
-            return SOURCE_ERR_FORMAT;
-        }
-        uint64_t digit = (uint64_t)(ch - '0');
-        if (sz > (UINT64_MAX - digit) / 10u) {
-            return SOURCE_ERR_FORMAT;
-        }
-        sz = sz * 10u + digit;
-    }
-    *type_out = otype;
-    *size_out = sz;
-    *hdr_total_out = hdr_len + 1;
+    if (pos == buf_len) return SOURCE_ERR_FORMAT;
+    *size_out = size;
+    *hdr_total_out = pos + 1;
     return SOURCE_OK;
 }
 
-static SOURCE_ODB_COLD int query_loose_from_dir(
-    const char *obj_dir,
-    const char *rel,
-    source_obj_type *type_out,
-    uint8_t **data_out,
-    size_t *len_out,
-    uint64_t *size_out
-) {
+static SOURCE_ODB_COLD int query_loose_from_dir(const char *obj_dir, const char *rel, odb_request request, odb_object *obj) {
     char *full = source_path_join_alloc(obj_dir, rel);
     if (full == NULL) {
         return SOURCE_ERR_NOTFOUND;
@@ -961,7 +937,7 @@ static SOURCE_ODB_COLD int query_loose_from_dir(
     size_t comp_len = 0;
     int rc;
     errno = 0;
-    if (size_out != NULL) {
+    if (request != READ_OBJECT) {
         ssize_t n = source_read_prefix(full, comp_buf, sizeof(comp_buf));
         rc = n < 0 ? SOURCE_ERR_IO : SOURCE_OK;
         comp = comp_buf;
@@ -978,7 +954,7 @@ static SOURCE_ODB_COLD int query_loose_from_dir(
     uint8_t hdr[64];
     uint8_t *raw = hdr;
     size_t raw_len = 0;
-    if (size_out != NULL) {
+    if (request != READ_OBJECT) {
         rc = comp_len == 0 ? SOURCE_ERR_FORMAT : source_zlib_inflate_prefix(comp, comp_len, hdr, sizeof(hdr), &raw_len);
     } else {
         size_t hint = comp_len <= 16384 ? (comp_len * 4 + 256) : 65536;
@@ -988,34 +964,19 @@ static SOURCE_ODB_COLD int query_loose_from_dir(
     if (rc != SOURCE_OK) {
         return rc;
     }
-    source_obj_type otype = SOURCE_OBJ_NONE;
-    uint64_t declared_size = 0;
-    size_t hdr_total = 0;
-    rc = parse_loose_header(raw, raw_len, &otype, &declared_size, &hdr_total);
-    if (size_out != NULL) {
-        if (rc != SOURCE_OK) {
-            return rc;
-        }
-        if (type_out != NULL) {
-            *type_out = otype;
-        } else if (otype != SOURCE_OBJ_BLOB) {
-            return SOURCE_ERR_FORMAT;
-        }
-        *size_out = declared_size;
-        return SOURCE_OK;
-    }
-    if (rc != SOURCE_OK || (uint64_t)(raw_len - hdr_total) != declared_size) {
+    size_t hdr_total;
+    uint64_t declared;
+    rc = parse_loose_header(raw, raw_len, &obj->type, &declared, &hdr_total);
+    if (!rc) obj->len = declared;
+    if (!rc && request == READ_BLOB_SIZE && obj->type != SOURCE_OBJ_BLOB) return SOURCE_ERR_FORMAT;
+    if (request != READ_OBJECT) return rc;
+    if (rc || raw_len - hdr_total != obj->len) {
         free(raw);
         return SOURCE_ERR_FORMAT;
     }
-    size_t payload_len = raw_len - hdr_total;
-    if (payload_len > 0) {
-        memmove(raw, raw + hdr_total, payload_len);
-    }
-    raw[payload_len] = 0;
-    *type_out = otype;
-    *data_out = raw;
-    *len_out = payload_len;
+    memmove(raw, raw + hdr_total, obj->len);
+    raw[obj->len] = 0;
+    obj->data = raw;
     return SOURCE_OK;
 }
 
@@ -1039,25 +1000,17 @@ static bool odb_find_in_packs(const source_odb *odb, const source_oid *oid, size
     return false;
 }
 
-static int odb_query_by_oid(
-    source_odb *odb,
-    const source_oid *oid,
-    int depth,
-    source_obj_type *type_out,
-    uint8_t **data_out,
-    size_t *len_out,
-    uint64_t *size_out
-) {
+static int odb_query_by_oid(source_odb *odb, const source_oid *oid, int depth, odb_request request, odb_object *obj) {
     size_t pack_idx = 0;
     uint64_t offset = 0;
     if (odb_find_in_packs(odb, oid, &pack_idx, &offset)) {
-        return read_pack_at_offset(odb, pack_idx, offset, depth, type_out, data_out, len_out, size_out);
+        return read_pack_at_offset(odb, pack_idx, offset, depth, request, obj);
     }
     char rel[SOURCE_OID_MAX_HEXSZ + 4];
     loose_name(oid, rel);
     for (size_t i = 0; i <= odb->alt_count; i++) {
         const char *dir = i == 0 ? odb->objects_dir : odb->alt_dirs[i - 1];
-        int rc = query_loose_from_dir(dir, rel, type_out, data_out, len_out, size_out);
+        int rc = query_loose_from_dir(dir, rel, request, obj);
         if (rc != SOURCE_ERR_NOTFOUND) {
             return rc;
         }
@@ -1080,14 +1033,7 @@ static SOURCE_ODB_COLD bool odb_rescan_packs(source_odb *odb, uint64_t seen_gen)
     return did;
 }
 
-static int odb_query_with_rescan(
-    source_odb *odb,
-    const source_oid *oid,
-    source_obj_type *type_out,
-    uint8_t **data_out,
-    size_t *len_out,
-    uint64_t *size_out
-) {
+static int odb_query_with_rescan(source_odb *odb, const source_oid *oid, odb_request request, odb_object *obj) {
     if (oid->len != source_oid_rawsz(odb->hash_alg)) {
         return SOURCE_ERR_FORMAT;
     }
@@ -1095,7 +1041,7 @@ static int odb_query_with_rescan(
     for (int attempt = 0; attempt < 3; attempt++) {
         pthread_rwlock_rdlock(&odb->packs_lock);
         uint64_t gen = odb->pack_gen;
-        int rc = odb_query_by_oid(odb, oid, 0, type_out, data_out, len_out, size_out);
+        int rc = odb_query_by_oid(odb, oid, 0, request, obj);
         pthread_rwlock_unlock(&odb->packs_lock);
         if (rc != SOURCE_ERR_NOTFOUND || attempt == 2 || (attempt == 1 && rescanned)) {
             return rc;
@@ -1108,31 +1054,46 @@ static int odb_query_with_rescan(
 }
 
 int source_odb_read(source_odb *odb, const source_oid *oid, source_obj_type *type_out, uint8_t **data_out, size_t *len_out) {
-    return odb_query_with_rescan(odb, oid, type_out, data_out, len_out, NULL);
+    odb_object obj;
+    int rc = odb_query_with_rescan(odb, oid, READ_OBJECT, &obj);
+    if (!rc) {
+        *type_out = obj.type;
+        *data_out = obj.data;
+        *len_out = obj.len;
+    }
+    return rc;
 }
 
 int source_odb_read_commit(source_odb *odb, const source_oid *oid, uint8_t **data, size_t *len) {
-    source_obj_type type = SOURCE_OBJ_NONE;
+    odb_object obj;
     int rc = SOURCE_ERR_NOTFOUND;
     if (!odb->indexed) {
         char rel[SOURCE_OID_MAX_HEXSZ + 4];
         loose_name(oid, rel);
-        rc = query_loose_from_dir(odb->objects_dir, rel, &type, data, len, NULL);
+        rc = query_loose_from_dir(odb->objects_dir, rel, READ_OBJECT, &obj);
     }
     if (rc == SOURCE_ERR_NOTFOUND) {
         rc = source_odb_index(odb);
         if (rc == SOURCE_OK) {
-            rc = source_odb_read(odb, oid, &type, data, len);
+            rc = odb_query_with_rescan(odb, oid, READ_OBJECT, &obj);
         }
     }
-    return rc == SOURCE_OK && type != SOURCE_OBJ_COMMIT ? SOURCE_ERR_FORMAT : rc;
+    if (rc) return rc;
+    *data = obj.data;
+    *len = obj.len;
+    return obj.type == SOURCE_OBJ_COMMIT ? SOURCE_OK : SOURCE_ERR_FORMAT;
 }
 
 int source_odb_read_header(source_odb *odb, const source_oid *oid, source_obj_type *type_out) {
-    uint64_t size;
-    return odb_query_with_rescan(odb, oid, type_out, NULL, NULL, &size);
+    odb_object obj;
+    int rc = odb_query_with_rescan(odb, oid, READ_TYPE, &obj);
+    if (!rc) *type_out = obj.type;
+    return rc;
 }
 
 int source_odb_blob_size(source_odb *odb, const source_oid *oid, uint64_t *size_out) {
-    return odb_query_with_rescan(odb, oid, NULL, NULL, NULL, size_out);
+    odb_object obj;
+    int rc = odb_query_with_rescan(odb, oid, READ_BLOB_SIZE, &obj);
+    if (!rc) *size_out = obj.len;
+    return rc;
 }

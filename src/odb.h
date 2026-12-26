@@ -38,14 +38,7 @@ typedef struct {
     size_t *pack_map_idx;
 } source_midx;
 
-typedef struct {
-    uint32_t pack_idx;
-    uint64_t offset;
-    source_obj_type type;
-    uint8_t *data;
-    size_t len;
-    uint64_t stamp;
-} source_delta_cache_entry;
+typedef struct source_delta_cache_entry source_delta_cache_entry;
 
 #define SOURCE_DELTA_MAX_DEPTH 512
 #define SOURCE_DELTA_CACHE_SLOTS 256
@@ -67,8 +60,9 @@ typedef struct {
     uint64_t pack_gen;
     pthread_mutex_t cache_mu;
     size_t cache_bytes;
-    uint64_t cache_clock;
-    source_delta_cache_entry cache[SOURCE_DELTA_CACHE_SLOTS];
+    size_t cache_count;
+    source_delta_cache_entry *oldest, *newest;
+    source_delta_cache_entry *cache[SOURCE_DELTA_CACHE_SLOTS];
     char objects_dir[SOURCE_PATH_MAX];
 } source_odb;
 
@@ -82,6 +76,7 @@ typedef struct {
     };
 } source_pack_header;
 
+int source_decode_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *val_out);
 int source_odb_pack_header(const uint8_t *map, size_t end, size_t rawsz, uint64_t offset, source_pack_header *hdr);
 int source_odb_apply_delta(const uint8_t *base, size_t base_len, const uint8_t *delta, size_t delta_len, uint8_t **out_buf, size_t *out_len);
 int source_odb_prepare(source_odb *odb, const char *common_dir, source_hash_alg alg);
