@@ -13,7 +13,7 @@
         in {
           default = pkgs.stdenv.mkDerivation {
             pname = "source";
-            version = "0.3.0";
+            version = "0.4.0";
             src = self;
             installPhase = ''
               runHook preInstall
