@@ -47,6 +47,7 @@ typedef struct {
     uint64_t stamp;
 } source_delta_cache_entry;
 
+#define SOURCE_DELTA_MAX_DEPTH 512
 #define SOURCE_DELTA_CACHE_SLOTS 256
 #define SOURCE_DELTA_CACHE_MAX_BYTES (16u * 1024u * 1024u)
 
@@ -71,6 +72,18 @@ typedef struct {
     char objects_dir[SOURCE_PATH_MAX];
 } source_odb;
 
+typedef struct {
+    source_obj_type type;
+    uint64_t size;
+    size_t pos;
+    union {
+        uint64_t base_offset;
+        source_oid base_oid;
+    };
+} source_pack_header;
+
+int source_odb_pack_header(const uint8_t *map, size_t end, size_t rawsz, uint64_t offset, source_pack_header *hdr);
+int source_odb_apply_delta(const uint8_t *base, size_t base_len, const uint8_t *delta, size_t delta_len, uint8_t **out_buf, size_t *out_len);
 int source_odb_prepare(source_odb *odb, const char *common_dir, source_hash_alg alg);
 int source_odb_index(source_odb *odb);
 int source_odb_open(source_odb *odb, const char *common_dir, source_hash_alg alg);
