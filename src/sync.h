@@ -3,7 +3,6 @@
 
 #include "index.h"
 
-bool source_check_ignore(const source_buf *paths, source_buf *ignored);
 int source_cmd_switch(int argc, char **argv);
 bool source_safe_config_keys(bool history);
 typedef bool source_query(char, source_buf *);

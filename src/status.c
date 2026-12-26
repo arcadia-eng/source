@@ -3,7 +3,6 @@
 #else
 #define _DARWIN_C_SOURCE
 #endif
-#include "lane.h"
 #include "sync.h"
 #include "config.h"
 #include "hash.h"
@@ -1233,16 +1232,6 @@ SOURCE_COLD int main(int argc, char **argv) {
     int cmd = 1;
     while (cmd < argc && !strncmp(argv[cmd], "-C", 2))
         cmd += argv[cmd][2] ? 1 : 2;
-    if (cmd < argc && !strcmp(argv[cmd], "lane")) {
-        static const uint8_t pos[4] = {1, 4, 5, 7};
-        const char *q = "-C\0snapshot\0--base\0--json\0";
-        if (cmd != 3 || argc != 8 || !argv[2][0])
-            return 129;
-        for (int k = 0; k < 4; k++, q += strlen(q) + 1)
-            if (strcmp(argv[pos[k]], q))
-                return 129;
-        return source_cmd_lane(argv[2], argv[6]);
-    }
     int i = 1;
     while (i < cmd) {
         const char *dir = argv[i] + 2;

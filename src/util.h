@@ -140,4 +140,6 @@ int source_parse_pattern_rules(
 void source_free_pattern_rules(source_pattern_rule *rules, size_t count);
 bool source_has_complex_wildmatch(const char *p, size_t len, bool icase);
 
+bool source_check_ignore(const source_buf *paths, source_buf *ignored);
+
 #endif
