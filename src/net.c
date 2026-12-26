@@ -25,54 +25,48 @@
 #include <unistd.h>
 
 struct source_net_conn {
-    source_net_url url;
-    const char *service;
-    source_buf auth, credentials;
-    char redirected[SOURCE_PATH_MAX];
-    bool approved;
     int fd;
     pid_t child;
     void *tls;
-    short want;
     double until;
-    bool reused, finished;
+    short want;
+    bool reused, finished, approved;
+    const char *service;
+    source_buf credentials;
+    char *auth;
+    source_net_url url;
+    char redirected[SOURCE_PATH_MAX];
 };
 
-static bool copy_part(char *out, size_t cap, const char *start, const char *end) {
+#define NAME_CHARS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+
+static bool copy_part(char *out, size_t cap, const char *start, const char *end, const char *allowed) {
     size_t n = (size_t)(end - start);
     if (!n || n >= cap || *start == '-') return false;
     memcpy(out, start, n);
     out[n] = 0;
-    return true;
-}
-
-#define NAME_CHARS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
-
-static bool safe_name(const char *s) {
-    return !s[strspn(s, NAME_CHARS)];
+    return !allowed || !out[strspn(out, allowed)];
 }
 
 static bool safe_path(const char *path) {
     return *path && *path != '-' && !path[strspn(path, NAME_CHARS "/")];
 }
 
-static bool unsafe(const char *s) {
-    for (; *s; ++s) if ((unsigned char)*s <= 32 || *s == 127) return true;
-    return false;
-}
-
 int source_net_parse_url(const char *url, source_net_url *u) {
-    if (!url || !u || unsafe(url) || strpbrk(url, "?#")) return SOURCE_ERR_FORMAT;
+    if (!url || !u || !*url || *url == '-') return SOURCE_ERR_FORMAT;
+    const char *end = url;
+    for (; *end; end++) {
+        if ((unsigned char)*end <= 32 || *end == 127 || *end == '?' || *end == '#') return SOURCE_ERR_FORMAT;
+    }
+    if (end - url >= SOURCE_PATH_MAX) return SOURCE_ERR_FORMAT;
     *u = (source_net_url){.url = url};
-    const char *end = url + strlen(url);
-    if (!*url || *url == '-' || (size_t)(end - url) >= SOURCE_PATH_MAX) return SOURCE_ERR_FORMAT;
     const char *p = strstr(url, "://");
     bool scp = !p && url[strcspn(url, ":/")] == ':';
-    if (scp || !strncasecmp(url, "ssh://", 6)) u->scheme = SOURCE_NET_SSH;
-    else if (!strncasecmp(url, "https://", 8)) u->scheme = SOURCE_NET_HTTPS;
-    else if (!strncasecmp(url, "http://", 7)) u->scheme = SOURCE_NET_HTTP;
+    if (scp || source_str_prefix_ci(url, "ssh://")) u->scheme = SOURCE_NET_SSH;
+    else if (source_str_prefix_ci(url, "https://")) u->scheme = SOURCE_NET_HTTPS;
+    else if (source_str_prefix_ci(url, "http://")) u->scheme = SOURCE_NET_HTTP;
     else {
-        if (p && strncasecmp(url, "file:///", 8)) return SOURCE_ERR_FORMAT;
+        if (p && !source_str_prefix_ci(url, "file:///")) return SOURCE_ERR_FORMAT;
         u->scheme = SOURCE_NET_LOCAL;
         u->path = p ? p + 3 : url;
         return SOURCE_OK;
@@ -83,7 +77,7 @@ int source_net_parse_url(const char *url, source_net_url *u) {
     if (!path) path = end;
     const char *at = memchr(p, '@', (size_t)(path - p));
     if (at) {
-        if (u->scheme != SOURCE_NET_SSH || !copy_part(u->user, sizeof u->user, p, at) || !safe_name(u->user))
+        if (u->scheme != SOURCE_NET_SSH || !copy_part(u->user, sizeof u->user, p, at, NAME_CHARS))
             return SOURCE_ERR_FORMAT;
         p = at + 1;
     }
@@ -91,17 +85,16 @@ int source_net_parse_url(const char *url, source_net_url *u) {
     if (*p == '[') {
         struct in6_addr ip;
         port = strchr(++p, ']');
-        if (!port || port >= path || !copy_part(u->host, sizeof u->host, p, port) ||
+        if (!port || port >= path || !copy_part(u->host, sizeof u->host, p, port, NULL) ||
             inet_pton(AF_INET6, u->host, &ip) != 1) return SOURCE_ERR_FORMAT;
         ++port;
     } else {
         port = p + strcspn(p, ":/");
-        if (!copy_part(u->host, sizeof u->host, p, port) || !safe_name(u->host)) return SOURCE_ERR_FORMAT;
+        if (!copy_part(u->host, sizeof u->host, p, port, NAME_CHARS)) return SOURCE_ERR_FORMAT;
     }
     if (port == path) strcpy(u->port, u->scheme == SOURCE_NET_HTTP ? "80" : u->scheme == SOURCE_NET_HTTPS ? "443" : "");
     else {
-        if (*port != ':' || !copy_part(u->port, sizeof u->port, port + 1, path) ||
-            u->port[strspn(u->port, "0123456789")]) return SOURCE_ERR_FORMAT;
+        if (*port != ':' || !copy_part(u->port, sizeof u->port, port + 1, path, "0123456789")) return SOURCE_ERR_FORMAT;
         unsigned long num = strtoul(u->port, NULL, 10);
         if (!num || num > 65535) return SOURCE_ERR_FORMAT;
         snprintf(u->port, sizeof u->port, "%lu", num);
@@ -127,8 +120,16 @@ static int ready(int fd, short events, double until) {
     }
 }
 
-static int configure(int fd) {
-    return fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0;
+static int configure(int fd, bool nonblock) {
+    return fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || (nonblock && fcntl(fd, F_SETFL, O_NONBLOCK) < 0);
+}
+
+static bool channel(int pair[2]) {
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return false;
+    if (!configure(pair[0], true) && !configure(pair[1], false)) return true;
+    close(pair[0]);
+    close(pair[1]);
+    return false;
 }
 
 struct lookup {
@@ -157,7 +158,7 @@ static void *resolve(void *arg) {
 
 static int dial(const source_net_url *u, double until) {
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return -1;
+    if (!channel(pair)) return -1;
     struct lookup *job = calloc(1, sizeof *job);
     pthread_t tid;
     if (job) {
@@ -165,7 +166,7 @@ static int dial(const source_net_url *u, double until) {
         strcpy(job->port, u->port);
         job->notify = pair[1];
     }
-    if (!job || configure(pair[0]) || configure(pair[1]) || pthread_create(&tid, NULL, resolve, job)) {
+    if (!job || pthread_create(&tid, NULL, resolve, job)) {
         close(pair[0]);
         close(pair[1]);
         free(job);
@@ -181,7 +182,7 @@ static int dial(const source_net_url *u, double until) {
             if (fd < 0) continue;
             int error = 0, one = 1;
             socklen_t len = sizeof error;
-            if (!configure(fd) && !setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) &&
+            if (!configure(fd, true) && !setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) &&
                 (!connect(fd, a->ai_addr, a->ai_addrlen) || (errno == EINPROGRESS && !ready(fd, POLLOUT, until) &&
                  !getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) && !error))) break;
             close(fd);
@@ -205,7 +206,8 @@ typedef int (*write_fn)(const void *, const void *, size_t *);
     X(int, SSLHandshake, (void *)) \
     X(int, SSLRead, (void *, void *, size_t, size_t *)) \
     X(int, SSLWrite, (void *, const void *, size_t, size_t *)) \
-    X(int, SSLClose, (void *))
+    X(int, SSLClose, (void *)) \
+    X(void, CFRelease, (const void *))
 #else
 #define TLS_FUNCS(X) \
     X(const void *, TLS_client_method, (void)) \
@@ -231,9 +233,6 @@ typedef int (*write_fn)(const void *, const void *, size_t *);
 struct tls_api {
 #define DECLARE(result, name, args) result (*name) args;
     TLS_FUNCS(DECLARE)
-#ifdef __APPLE__
-    void (*CFRelease)(const void *);
-#endif
 };
 
 static _Atomic(struct tls_api *) api;
@@ -244,7 +243,6 @@ static struct tls_api *load_tls(void) {
     int flags = RTLD_LAZY | RTLD_LOCAL;
 #ifdef __APPLE__
     void *lib = dlopen("/System/Library/Frameworks/Security.framework/Security", flags);
-    void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", flags);
 #else
     void *lib = dlopen("libssl.so.3", flags);
 #endif
@@ -262,19 +260,12 @@ static struct tls_api *load_tls(void) {
             memcpy((char *)a + offsets[i], &symbol, sizeof symbol);
             name += strlen(name) + 1;
         }
-#ifdef __APPLE__
-        if (!cf || !(symbol = dlsym(cf, "CFRelease"))) goto fail;
-        memcpy(&a->CFRelease, &symbol, sizeof symbol);
-#endif
         struct tls_api *empty = NULL;
         if (atomic_compare_exchange_strong(&api, &empty, a)) return a;
     }
 fail:
     free(a);
     if (lib) dlclose(lib);
-#ifdef __APPLE__
-    if (cf) dlclose(cf);
-#endif
     return api;
 }
 
@@ -291,18 +282,7 @@ static int tls_read(const void *ref, void *buf, size_t *len) {
     return *len == requested ? 0 : tls_would_block;
 }
 
-static int tls_write(const void *ref, const void *buf, size_t *len) {
-    source_net_conn *c = (source_net_conn *)ref;
-    c->want = POLLOUT;
-    size_t requested = *len;
-    *len = 0;
-    while (*len < requested) {
-        ssize_t n = send(c->fd, (const char *)buf + *len, requested - *len, MSG_NOSIGNAL);
-        if (n > 0) *len += (size_t)n;
-        else if (!n || (errno != EAGAIN && errno != EINTR) || ready(c->fd, POLLOUT, c->until)) return tls_abort;
-    }
-    return 0;
-}
+static int tls_write(const void *ref, const void *buf, size_t *len);
 #endif
 
 static int start_tls(source_net_conn *c, const char *host) {
@@ -328,14 +308,14 @@ static int start_tls(source_net_conn *c, const char *host) {
     return 0;
 }
 
-enum operation { HANDSHAKE, READ_DATA, WRITE_DATA, SHUTDOWN };
+enum operation { HANDSHAKE, READ_DATA, SHUTDOWN, WRITE_DATA, WRITE_RAW };
 
 static ssize_t transfer(source_net_conn *c, enum operation op, void *buf, size_t len) {
-    void *s = c->tls;
+    void *s = op == WRITE_RAW ? NULL : c->tls;
     struct tls_api *a = api;
-    bool write_data = op == WRITE_DATA;
+    bool write_data = op >= WRITE_DATA;
     for (;;) {
-        if (op != SHUTDOWN && c->until > 0 && source_now_ms() > c->until) {
+        if (op != SHUTDOWN && op != WRITE_RAW && c->until > 0 && source_now_ms() > c->until) {
             errno = ETIMEDOUT;
             return -1;
         }
@@ -412,36 +392,35 @@ static const char receive_pack[] = "git-receive-pack";
 static int spawn_stream(source_net_conn *c, const char *control) {
     const source_net_url *u = &c->url;
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return SOURCE_ERR_IO;
-    if (!configure(pair[0]) && !fcntl(pair[1], F_SETFD, FD_CLOEXEC)) {
-        c->child = fork();
-        if (!c->child) {
-            close(pair[0]);
-            if (setpgid(0, 0) || dup2(pair[1], STDIN_FILENO) < 0 || dup2(pair[1], STDOUT_FILENO) < 0 ||
-                (u->receive_pack ? unsetenv("GIT_PROTOCOL") : setenv("GIT_PROTOCOL", "version=2", 1))) _exit(127);
-            if (pair[1] > STDOUT_FILENO) close(pair[1]);
-            if (u->scheme == SOURCE_NET_LOCAL) {
-                execlp(u->receive_pack ? "/usr/bin/git-receive-pack" : c->service, c->service, u->path, (char *)NULL);
-                _exit(127);
-            }
-            char host[384], command[SOURCE_PATH_MAX + 32], option[SOURCE_PATH_MAX + 16];
-            snprintf(host, sizeof host, "%s%s%s", u->user, *u->user ? "@" : "", u->host);
-            snprintf(command, sizeof command, "%s '%s'", c->service, u->path);
-            snprintf(option, sizeof option, "-oControlPath=%s", control && *control ? control : "none");
-            char *args[14] = {"ssh", "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes", "-oControlMaster=auto",
-                              "-oControlPersist=120", option};
-            int i = 7;
-            if (!u->receive_pack) args[i++] = "-oSendEnv=GIT_PROTOCOL";
-            if (*u->port) {
-                args[i++] = "-p";
-                args[i++] = (char *)u->port;
-            }
-            args[i++] = "--";
-            args[i++] = host;
-            args[i] = command;
-            execvp("ssh", args);
+    if (!channel(pair)) return SOURCE_ERR_IO;
+    c->child = fork();
+    if (!c->child) {
+        close(pair[0]);
+        if (setpgid(0, 0) || dup2(pair[1], STDIN_FILENO) < 0 || dup2(pair[1], STDOUT_FILENO) < 0 ||
+            (u->receive_pack ? unsetenv("GIT_PROTOCOL") : setenv("GIT_PROTOCOL", "version=2", 1))) _exit(127);
+        if (pair[1] > STDOUT_FILENO) close(pair[1]);
+        if (u->scheme == SOURCE_NET_LOCAL) {
+            execlp(u->receive_pack ? "/usr/bin/git-receive-pack" : c->service, c->service, u->path, (char *)NULL);
             _exit(127);
         }
+        char *args[18] = {"ssh", "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes", "-oControlMaster=auto",
+                          "-oControlPersist=120", "-S", (char *)(control && *control ? control : "none")};
+        int i = 8;
+        if (!u->receive_pack) args[i++] = "-oSendEnv=GIT_PROTOCOL";
+        if (*u->user) {
+            args[i++] = "-l";
+            args[i++] = (char *)u->user;
+        }
+        if (*u->port) {
+            args[i++] = "-p";
+            args[i++] = (char *)u->port;
+        }
+        args[i++] = "--";
+        args[i++] = (char *)u->host;
+        args[i++] = (char *)c->service;
+        args[i] = (char *)u->path;
+        execvp("ssh", args);
+        _exit(127);
     }
     close(pair[1]);
     if (c->child <= 0) {
@@ -477,7 +456,7 @@ void source_net_close(source_net_conn *c) {
         while (waitpid(c->child, NULL, 0) < 0 && errno == EINTR) {}
     }
     source_buf_free(&c->credentials);
-    source_buf_free(&c->auth);
+    free(c->auth);
     free(c);
 }
 
@@ -490,9 +469,9 @@ void source_net_finish(source_net_conn *c) {
     source_net_close(c);
 }
 
-static int send_all(source_net_conn *c, const void *buf, size_t len) {
+static int send_all(source_net_conn *c, const void *buf, size_t len, enum operation op) {
     while (len) {
-        ssize_t n = transfer(c, WRITE_DATA, (void *)buf, len);
+        ssize_t n = transfer(c, op, (void *)buf, len);
         if (n <= 0) return SOURCE_ERR_IO;
         buf = (const char *)buf + n;
         len -= (size_t)n;
@@ -500,9 +479,17 @@ static int send_all(source_net_conn *c, const void *buf, size_t len) {
     return SOURCE_OK;
 }
 
+#ifdef __APPLE__
+static int tls_write(const void *ref, const void *buf, size_t *len) {
+    if (!send_all((source_net_conn *)ref, buf, *len, WRITE_RAW)) return 0;
+    *len = 0;
+    return tls_abort;
+}
+#endif
+
 int source_net_stream_write(source_net_conn *c, const void *buf, size_t len, int timeout_ms) {
     c->until = deadline(timeout_ms);
-    return send_all(c, buf, len);
+    return send_all(c, buf, len, WRITE_DATA);
 }
 
 ssize_t source_net_stream_read(source_net_conn *c, void *buf, size_t cap, int timeout_ms) {
@@ -523,23 +510,24 @@ static int send_request(source_net_conn *c, const source_buf *request) {
                             request ? "POST" : "GET", (int)source_path_trim_len(u->path), u->path,
                             request ? "/" : discovery, c->service,
                             (int)(u->path - u->authority), u->authority,
-                            c->service == receive_pack ? "" : "Git-Protocol: version=2\r\n", c->auth.len ? c->auth.data : "") &&
+                            c->service == receive_pack ? "" : "Git-Protocol: version=2\r\n", c->auth ? c->auth : "") &&
         (!request || !source_buf_appendf(&b, "Content-Type: application/x-%s-request\r\nContent-Length: %zu\r\n",
                                          c->service, request->len)) &&
         !source_buf_append_str(&b, "\r\n")) {
-        rc = send_all(c, b.data, b.len);
-        if (!rc && request) rc = send_all(c, request->data, request->len);
+        rc = send_all(c, b.data, b.len, WRITE_DATA);
+        if (!rc && request) rc = send_all(c, request->data, request->len, WRITE_DATA);
     }
     source_buf_free(&b);
     return rc;
 }
 
 struct response {
-    char location[SOURCE_PATH_MAX];
-    char data[16384];
     size_t pos, end;
     uint64_t length;
-    bool close, chunked, sized, started;
+    bool close, started;
+    enum { TO_EOF, SIZED, CHUNKED } body;
+    char location[SOURCE_PATH_MAX];
+    char data[16384];
 };
 
 static int fill(source_net_conn *c, struct response *b) {
@@ -598,12 +586,12 @@ static int read_headers(source_net_conn *c, struct response *b) {
             if (status < 200) continue;
             switch (source_word_index_ci(s, "Content-Length\0Transfer-Encoding\0Connection\0Location\0")) {
             case 0:
-                if (b->sized || !number(value, 10, &b->length)) return -1;
-                b->sized = true;
+                if (b->body || !number(value, 10, &b->length)) return -1;
+                b->body = SIZED;
                 break;
             case 1:
-                if (b->chunked || strcasecmp(value, "chunked")) return -1;
-                b->chunked = true;
+                if (b->body || strcasecmp(value, "chunked")) return -1;
+                b->body = CHUNKED;
                 break;
             case 2:
                 if (!strcasecmp(value, "close")) b->close = true;
@@ -614,17 +602,19 @@ static int read_headers(source_net_conn *c, struct response *b) {
                 break;
             }
         }
-        if (!s || (b->chunked && b->sized)) return -1;
+        if (!s) return -1;
         if (status >= 200) return status;
     }
 }
 
 static int read_body(source_net_conn *c, struct response *b, sink_fn sink, void *ctx) {
-    bool eof = !b->chunked && !b->sized;
-    if (eof) b->close = true;
+    if (b->body == TO_EOF) {
+        b->close = true;
+        b->length = UINT64_MAX;
+    }
     for (;;) {
         char *s;
-        if (b->chunked) {
+        if (b->body == CHUNKED) {
             s = line(c, b);
             if (!s || !number(s, 16, &b->length)) return SOURCE_ERR_IO;
             if (!b->length) {
@@ -632,63 +622,69 @@ static int read_body(source_net_conn *c, struct response *b, sink_fn sink, void 
                 return s ? SOURCE_OK : SOURCE_ERR_IO;
             }
         }
-        while (eof || b->length) {
+        while (b->length) {
             if (b->pos == b->end) {
                 int rc = fill(c, b);
-                if (rc <= 0) return !rc && eof ? SOURCE_OK : SOURCE_ERR_IO;
+                if (rc <= 0) return !rc && b->body == TO_EOF ? SOURCE_OK : SOURCE_ERR_IO;
             }
             size_t n = b->end - b->pos;
-            if (!eof && n > b->length) n = (size_t)b->length;
+            if (n > b->length) n = (size_t)b->length;
             if (sink) {
                 int rc = sink(ctx, (uint8_t *)b->data + b->pos, n);
                 if (rc) return rc;
             }
             b->pos += n;
-            if (!eof) b->length -= n;
+            b->length -= n;
         }
-        if (!b->chunked) return SOURCE_OK;
+        if (b->body != CHUNKED) return SOURCE_OK;
         s = line(c, b);
         if (!s || *s) return SOURCE_ERR_IO;
     }
 }
 
-static bool authenticate(source_net_conn *c) {
-    const char *args[] = {"credential", "fill", NULL};
-    char query[SOURCE_PATH_MAX + 8];
-    snprintf(query, sizeof(query), "url=%s\n\n", c->url.url);
-    source_buf *credentials = &c->credentials;
-    bool ok = false;
-    if (!source_run_git(NULL, args, credentials, NULL, query, strlen(query)) && credentials->len) {
-        char *user = NULL, *pass = NULL, *save;
-        char *data = source_strdup_n(credentials->data, credentials->len);
-        if (!data) return false;
-        for (char *p = strtok_r(data, "\n", &save); p; p = strtok_r(NULL, "\n", &save)) {
-            if (!strncmp(p, "username=", 9)) user = p + 9;
-            if (!strncmp(p, "password=", 9)) pass = p + 9;
-        }
-        if (user && pass) {
-            static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            source_buf login = {0};
-            if (!source_buf_appendf(&login, "%s:%s", user, pass) && !source_buf_append_str(&c->auth, "Authorization: Basic ") &&
-                !source_buf_reserve(&c->auth, 4 * ((login.len + 2) / 3) + 2)) {
-                unsigned char *p = (unsigned char *)login.data;
-                size_t len = login.len;
-                char *q = c->auth.data + c->auth.len;
-                for (size_t i = 0; i < len; i += 3) {
-                    unsigned a = p[i], b = p[i + 1], d = i + 2 < len ? p[i + 2] : 0;
-                    *q++ = alphabet[a >> 2];
-                    *q++ = alphabet[((a & 3) << 4) | (b >> 4)];
-                    *q++ = i + 1 < len ? alphabet[((b & 15) << 2) | (d >> 6)] : '=';
-                    *q++ = i + 2 < len ? alphabet[d & 63] : '=';
-                }
-                strcpy(q, "\r\n");
-                ok = true;
-            }
-            source_buf_free(&login);
-        }
-        free(data);
+static const char *credential_field(const char *data, const char *key) {
+    size_t n = strlen(key);
+    for (const char *p = data; p; ) {
+        if (!strncmp(p, key, n)) return p + n;
+        p = strchr(p, '\n');
+        if (p) p++;
     }
-    return ok;
+    return NULL;
+}
+
+static bool authenticate(source_net_conn *c, struct response *b) {
+    const char *args[] = {"credential", "fill", NULL};
+    int n = snprintf(b->data, sizeof b->data, "url=%s\n\n", c->url.url);
+    if ((size_t)n >= sizeof b->data) return false;
+    source_buf *credentials = &c->credentials;
+    if (source_run_git(NULL, args, credentials, NULL, b->data, (size_t)n) || !credentials->len) return false;
+    const char *user = credential_field(credentials->data, "username=");
+    const char *pass = credential_field(credentials->data, "password=");
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static const char prefix[] = "Authorization: Basic ";
+    if (!user || !pass || credentials->len > (SIZE_MAX - sizeof prefix - 2) / 2) return false;
+    c->auth = malloc(sizeof prefix + 2 * credentials->len + 2);
+    if (!c->auth) return false;
+    char *out = stpcpy(c->auth, prefix);
+    const char *parts[] = {user, ":", pass};
+    unsigned bits = 0, pending = 0;
+    for (size_t i = 0; i < 3; i++) {
+        for (const char *p = parts[i]; *p && *p != '\n'; p++) {
+            bits = bits << 8 | (unsigned char)*p;
+            pending += 8;
+            while (pending >= 6) {
+                pending -= 6;
+                *out++ = alphabet[(bits >> pending) & 63];
+            }
+        }
+    }
+    if (pending) {
+        *out++ = alphabet[(bits << (6 - pending)) & 63];
+        if (pending == 2) *out++ = '=';
+        *out++ = '=';
+    }
+    strcpy(out, "\r\n");
+    return true;
 }
 
 static bool redirect(source_net_conn *c, char *location) {
@@ -706,7 +702,8 @@ static bool redirect(source_net_conn *c, char *location) {
     strcpy(c->redirected + prefix, location);
     source_net_scheme scheme = u->scheme;
     if (source_net_parse_url(c->redirected, u) || u->scheme > SOURCE_NET_HTTPS || u->scheme < scheme) return false;
-    source_buf_reset(&c->auth);
+    free(c->auth);
+    c->auth = NULL;
     source_buf_reset(&c->credentials);
     c->approved = false;
     return true;
@@ -729,14 +726,14 @@ int source_net_http(source_net_conn *c, const source_buf *request, sink_fn consu
             disconnect(c);
             continue;
         }
-        if (c->auth.len && (code == 401 || (!c->approved && code == 200))) {
+        if (c->auth && (code == 401 || (!c->approved && code == 200))) {
             const char *args[] = {"credential", code == 401 ? "reject" : "approve", NULL};
             source_run_git(NULL, args, NULL, NULL, c->credentials.data, c->credentials.len);
             c->approved = true;
         }
-        if (code == 401 && !c->auth.len) {
+        if (code == 401 && !c->auth) {
             disconnect(c);
-            if (authenticate(c)) continue;
+            if (authenticate(c, &b)) continue;
         }
         if (code != 200 || read_body(c, &b, consume, context)) return SOURCE_ERR_IO;
         c->reused = true;
