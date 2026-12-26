@@ -4,6 +4,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "history.h"
+#include "inflate.h"
 #include "config.h"
 #include "refs.h"
 #include "sync.h"
@@ -15,6 +16,7 @@
 #include <unistd.h>
 
 int source_graph_count(history *h, commit **tips, size_t count);
+int source_history_expand(source_odb *odb, const char *name, source_oid *oid);
 
 typedef struct {
     commit *node;
@@ -35,13 +37,14 @@ typedef struct {
 typedef struct {
     list tips, excluded;
     bool first, reverse, ancestor, symmetric, split, left, right;
+    bool merges, no_merges;
     uint64_t limit, after, before;
 } query;
 
 typedef struct {
     source_hash_alg hash_alg;
     size_t abbrev;
-    bool worktree_config;
+    bool worktree_config, bare;
     bool requires_v1;
     int repo_fmt_ver;
 } hist_cfg;
@@ -134,6 +137,7 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
     unsigned excluded = q->symmetric ? both : NEGATIVE;
     uint64_t min_pos_date = UINT64_MAX;
     int slop = 5;
+    bool skew = false;
     while (q->len) {
         if (!q->active) {
             if (!q->merge && min_pos_date == UINT64_MAX)
@@ -143,7 +147,7 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
             if (q->merge) {
                 if (bases->len <= 1)
                     break;
-            } else if (q->items[0].node->date < min_pos_date) {
+            } else if (!skew && q->items[0].node->date < min_pos_date) {
                 if (!slop--)
                     break;
             }
@@ -167,7 +171,7 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
         if (!source_graph_load(h, c))
             return false;
         for (size_t i = 0; i < c->count; i++) {
-            if (r->first && i && marks == POSITIVE)
+            if (r->first && !r->symmetric && i && marks == POSITIVE)
                 break;
             commit *p = c->parents[i];
             if ((p->marks & marks) == marks)
@@ -176,8 +180,12 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
                 slop = 5;
             if (!p->record && !source_graph_load(h, p))
                 return false;
-            if (h->format == COUNT && p->date > c->date && (marks == excluded || (q->symmetric && !p->record)))
-                return false;
+            if (p->date > c->date) {
+                if (q->symmetric)
+                    skew = true;
+                else if (h->format == COUNT && marks == excluded)
+                    return false;
+            }
             if (!push(q, p, marks))
                 return false;
         }
@@ -185,7 +193,12 @@ static bool paint(history *h, query *r, queue *q, list *bases) {
     return true;
 }
 
-static bool reachable(history *h, list *walk, list *targets, bool first, uint64_t limit) {
+static bool selected(const query *r, const commit *c) {
+    return c->count > 1 ? !r->no_merges : !r->merges;
+}
+
+static bool reachable(history *h, list *walk, list *targets, query *r) {
+    uint64_t limit = targets ? UINT64_MAX : r->limit;
     uint32_t min = UINT32_MAX;
     size_t need = targets ? targets->len : 0;
     for (size_t i = 0; i < need; i++) {
@@ -202,15 +215,15 @@ static bool reachable(history *h, list *walk, list *targets, bool first, uint64_
         c->marks |= PUSHED;
         if ((c->marks & WANT) && !--need)
             break;
-        if (++count == limit)
-            break;
         if (targets && (c->generation < min || (c->generation == min && min < 0x3fffffff)))
             continue;
         if (!source_graph_load(h, c))
             return false;
+        if (!targets && selected(r, c) && ++count == limit)
+            break;
         if (priority <= i)
             priority = i + 1;
-        for (size_t j = 0; j < c->count && (!first || !j); j++) {
+        for (size_t j = 0; j < c->count && (targets || !r->first || !j); j++) {
             commit *p = c->parents[j];
             if (p->marks & PUSHED)
                 continue;
@@ -226,12 +239,14 @@ static bool reachable(history *h, list *walk, list *targets, bool first, uint64_
 }
 
 static bool enqueue(history *h, queue *q, commit *c) {
-    if (c->marks & NEGATIVE)
+    if ((c->marks & NEGATIVE) && (!q->symmetric || (c->marks & POSITIVE)))
         return true;
     return (c->record || source_graph_load(h, c)) && push(q, c, 0);
 }
 
 static bool display(history *h, query *r, queue *q, list *rows) {
+    if (r->symmetric && !enqueue(h, q, r->excluded.items[0]))
+        return false;
     for (size_t i = 0; i < r->tips.len; i++)
         if (!enqueue(h, q, r->tips.items[i]))
             return false;
@@ -239,12 +254,13 @@ static bool display(history *h, query *r, queue *q, list *rows) {
         commit *c = pop(q);
         if (c->date < r->after)
             continue;
-        if (c->date <= r->before && !append(rows, c))
+        if (!source_graph_load(h, c))
+            return false;
+        if (c->date <= r->before && selected(r, c) && !(c->marks == NEGATIVE ? r->right : r->left) &&
+            !append(rows, c))
             return false;
         if (rows->len == r->limit)
             break;
-        if (!source_graph_load(h, c))
-            return false;
         for (size_t i = 0; i < c->count && (!r->first || !i); i++)
             if (!enqueue(h, q, c->parents[i]))
                 return false;
@@ -260,9 +276,19 @@ static int emit_id(history *h, commit *c) {
     return source_buf_append(&h->out, hex, len + 1);
 }
 
+static int emit_count(history *h, const query *r, size_t left, size_t right) {
+    if (r->split)
+        return source_buf_appendf(&h->out, "%zu\t%zu\n", left, right);
+    size_t count = left + right;
+    if (count > r->limit)
+        count = (size_t)r->limit;
+    return source_buf_appendf(&h->out, "%zu\n", count);
+}
+
 static int execute(history *h, query *r, list *rows) {
+    bool filtered = r->merges || r->no_merges;
     if (r->ancestor) {
-        if (!reachable(h, &r->excluded, &r->tips, false, UINT64_MAX))
+        if (!reachable(h, &r->excluded, &r->tips, r))
             return -1;
         return !(r->tips.items[0]->marks & PUSHED);
     }
@@ -284,41 +310,45 @@ static int execute(history *h, query *r, list *rows) {
             }
             return tied ? -1 : best ? emit_id(h, best) : 1;
         }
-        if (h->format == COUNT) {
+        if (h->format == COUNT && !filtered && !(r->symmetric && r->first) && (!r->split || r->limit == UINT64_MAX)) {
             size_t left = r->symmetric && !r->right ? q.negative : 0;
             size_t right = r->left ? 0 : q.positive;
-            if (r->split)
-                return source_buf_appendf(&h->out, "%zu\t%zu\n", left, right);
-            size_t count = left + right;
-            if (count > r->limit)
-                count = (size_t)r->limit;
-            return source_buf_appendf(&h->out, "%zu\n", count);
+            return emit_count(h, r, left, right);
         }
     }
-    if (h->format == COUNT && !r->first && r->limit == UINT64_MAX)
-        return source_graph_count(h, r->tips.items, r->tips.len);
-    if (h->format == COUNT)
-        return reachable(h, &r->tips, NULL, r->first, r->limit) ? 0 : -1;
-    queue q = {.display = true};
+    if (h->format == COUNT && !r->excluded.len) {
+        if (!r->first && !filtered && r->limit == UINT64_MAX)
+            return source_graph_count(h, r->tips.items, r->tips.len);
+        return reachable(h, &r->tips, NULL, r) ? 0 : -1;
+    }
+    queue q = {.display = true, .symmetric = r->symmetric};
     bool ok = display(h, r, &q, rows);
     clear(&q);
     if (!ok)
         return -1;
+    if (h->format == COUNT) {
+        size_t left = 0;
+        for (size_t i = 0; r->split && i < rows->len; i++)
+            left += rows->items[i]->marks == NEGATIVE;
+        return emit_count(h, r, left, rows->len - left);
+    }
     for (size_t i = 0, j = rows->len; r->reverse && i + 1 < j; i++) {
         commit *tmp = rows->items[i];
         rows->items[i] = rows->items[--j];
         rows->items[j] = tmp;
     }
     if (h->format == IDS) {
-        for (size_t i = 0; i < rows->len; i++)
-            if (emit_id(h, rows->items[i]))
+        for (size_t i = 0; i < rows->len; i++) {
+            commit *c = rows->items[i];
+            if ((r->split && source_buf_append_ch(&h->out, c->marks == NEGATIVE ? '<' : '>')) || emit_id(h, c))
                 return -1;
+        }
         return 0;
     }
     if (h->upstream && rows->len) {
         h->cache_left = 0;
         r->excluded.len = 0;
-        ok = append(&r->excluded, h->upstream) && reachable(h, &r->excluded, rows, false, UINT64_MAX);
+        ok = append(&r->excluded, h->upstream) && reachable(h, &r->excluded, rows, r);
     }
     return ok && source_history_log(h, rows->items, rows->len) ? 0 : -1;
 }
@@ -330,17 +360,17 @@ static bool number(const char *s, uint64_t *n) {
     return *n < UINT64_MAX;
 }
 
-static bool resolve_ref(history *h, const char *name, source_oid *oid) {
+static int resolve_ref(history *h, const char *name, source_oid *oid, bool verify) {
     source_hash_alg alg = h->odb.hash_alg;
     const char *git = h->repo.git_dir, *common = h->repo.common_dir;
-    if (!strcmp(name, "HEAD"))
-        return !source_refs_read_head(git, common, alg, oid, NULL, 0);
+    if (!strcmp(name, "HEAD") || !strcmp(name, "@"))
+        return source_refs_read_head(git, common, alg, oid, NULL, 0);
     if (!source_oid_from_hex(name, strlen(name), alg, oid))
-        return true;
+        return 0;
     if (!source_refs_is_valid_branch_name(name))
-        return false;
+        return SOURCE_ERR_UNSUPPORTED;
     if (!strncmp(name, "refs/", 5))
-        return !source_refs_resolve_ref(git, common, alg, name, oid);
+        return source_refs_resolve_ref(git, common, alg, name, oid);
     static const char *const prefixes[] = {
         NULL, "refs", "refs/tags", "refs/heads", "refs/remotes", "refs/remotes"
     };
@@ -351,16 +381,22 @@ static bool resolve_ref(history *h, const char *name, source_oid *oid) {
         source_oid id;
         if ((i && source_path_join(ref, sizeof(ref), prefixes[i], name)) ||
             (i == 5 && source_path_join(ref, sizeof(ref), ref, "HEAD")))
-            return false;
+            return SOURCE_ERR_UNSUPPORTED;
         int rc = source_refs_resolve_ref(git, common, alg, i ? ref : name, &id);
         if (rc == SOURCE_ERR_NOTFOUND)
             continue;
-        if (rc || found)
-            return false;
+        if (rc)
+            return rc;
+        if (found) {
+            if (!verify)
+                return SOURCE_ERR_UNSUPPORTED;
+            fprintf(stderr, "warning: refname '%s' is ambiguous.\n", name);
+            break;
+        }
         *oid = id;
         found = true;
     }
-    return found;
+    return found ? 0 : source_history_expand(&h->odb, name, oid);
 }
 
 static commit *resolve(history *h, const char *spec) {
@@ -371,7 +407,7 @@ static commit *resolve(history *h, const char *spec) {
     memcpy(name, spec, n);
     name[n] = 0;
     source_oid id;
-    if (!resolve_ref(h, name, &id))
+    if (resolve_ref(h, name, &id, false))
         return NULL;
     commit *c = source_graph_commit(h, &id);
     if (!c || !source_graph_load(h, c))
@@ -415,6 +451,8 @@ static bool parse(history *h, query *r, char **args) {
             r->ancestor = true;
             args++;
         }
+        if (*args && !strcmp(*args, "--"))
+            args++;
         return args[0] && args[1] && !args[2] && args[0][0] != '-' && args[1][0] != '-' &&
                tip(h, r, args[0], false) && tip(h, r, args[1], true);
     }
@@ -431,7 +469,7 @@ static bool parse(history *h, query *r, char **args) {
         const char *s = args[i];
         static const char options[] = "--\0--first-parent\0--reverse\0--not\0--count\0-z\0"
                                       "--oneline\0--format=raw\0--format=%H%x00%s%x00%an%x00%at\0"
-                                      "--left-right\0--left-only\0--right-only\0";
+                                      "--left-right\0--left-only\0--right-only\0--merges\0--no-merges\0";
         int opt = *s == '-' ? source_word_index(s, options) : -1;
         switch (opt) {
         case 0:
@@ -457,6 +495,8 @@ static bool parse(history *h, query *r, char **args) {
         case 9: r->split = true; continue;
         case 10: r->left = true; continue;
         case 11: r->right = true; continue;
+        case 12: r->merges = true; continue;
+        case 13: r->no_merges = true; continue;
         }
         if (log && !strncmp(s, "--upstream=", 11)) {
             if (h->upstream || !(h->upstream = resolve(h, s + 11)))
@@ -466,7 +506,7 @@ static bool parse(history *h, query *r, char **args) {
                 return false;
         } else if (*s == '-') {
             const char *value = !strcmp(s, "-n") ? args[++i] :
-                                !strncmp(s, "--max-count=", 12) ? s + 12 : s + 1;
+                                !strncmp(s, "--max-count=", 12) ? s + 12 : s + 1 + (s[1] == 'n');
             if (!number(value, &r->limit) || r->limit > INT_MAX)
                 return false;
         } else {
@@ -489,9 +529,9 @@ static bool parse(history *h, query *r, char **args) {
                 return false;
         }
     }
-    if (r->symmetric || r->split || r->left || r->right)
-        return h->format == COUNT && r->tips.len == 1 && r->excluded.len == 1 &&
-               !(r->right && r->left) && !r->first && r->limit == UINT64_MAX;
+    if ((r->symmetric || r->split || r->left || r->right) &&
+        (r->tips.len != 1 || r->excluded.len != 1 || (r->right && r->left) || (log && r->split)))
+        return false;
     if (h->upstream && h->format != REVIEW)
         return false;
     if (!r->tips.len && !r->excluded.len && (!log || !tip(h, r, "HEAD", false)))
@@ -591,7 +631,7 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
         static const char keys[] =
             "include.path\0core.abbrev\0i18n.commitencoding\0i18n.logoutputencoding\0"
             "core.repositoryformatversion\0extensions.objectformat\0extensions.refstorage\0"
-            "extensions.worktreeconfig\0extensions.relativeworktrees\0log.decorate\0log.showsignature\0";
+            "extensions.worktreeconfig\0extensions.relativeworktrees\0log.decorate\0log.showsignature\0core.bare\0core.worktree\0";
         char key[128];
         int index = -1;
         if (has_sub) {
@@ -634,11 +674,13 @@ static bool settings(hist_cfg *cfg, const char *path, unsigned depth, bool condi
         } else if (index == 6) {
             ok = !conditional && val && source_str_eq_ci(val, "files");
             cfg->requires_v1 = true;
-        } else if (index == 7 || index == 8) {
+        } else if (index == 7 || index == 8 || index == 11) {
             int b = val ? source_parse_git_bool(val, false) : 1;
             ok = !conditional && b >= 0;
             if (index == 7)
                 cfg->worktree_config = b > 0;
+            else if (index == 11)
+                cfg->bare = b > 0;
             else
                 cfg->requires_v1 = true;
         } else if (index < 0) {
@@ -689,6 +731,165 @@ static bool missing_file(const char *dir, const char *name) {
     return !source_path_join(path, sizeof(path), dir, name) && lstat(path, &st) && errno == ENOENT;
 }
 
+static bool loose_tag(source_odb *odb, source_oid *id) {
+    char path[SOURCE_OID_MAX_HEXSZ + 2];
+    source_oid_to_hex(id, path + 1);
+    path[0] = path[1];
+    path[1] = path[2];
+    path[2] = '/';
+    uint8_t *compressed, *raw;
+    size_t size, len;
+    if (source_read_joined_file(odb->objects_dir, path, &compressed, &size))
+        return false;
+    int rc = source_zlib_inflate(compressed, size, &raw, &len, 256, NULL);
+    free(compressed);
+    if (rc)
+        return false;
+    const uint8_t *p = memchr(raw, 0, len);
+    uint64_t declared;
+    bool ok = p && p - raw > 4 && !memcmp(raw, "tag ", 4) && number((char *)raw + 4, &declared);
+    if (ok) {
+        len -= (size_t)(++p - raw);
+        ok = len == declared && source_refs_take_oid(odb, &p, &len, "object ", id);
+    }
+    free(raw);
+    return ok;
+}
+
+static int peel(source_odb *odb, source_oid *id, int want) {
+    for (unsigned depth = 0; depth < 16; depth++) {
+        source_obj_type type;
+        int rc = source_odb_read_header(odb, id, &type);
+        if (rc == SOURCE_ERR_FORMAT && loose_tag(odb, id))
+            continue;
+        if (rc)
+            return rc;
+        if (type != SOURCE_OBJ_TAG) {
+            if (!want || (int)type == want)
+                return 0;
+            if (want != SOURCE_OBJ_TREE || type != SOURCE_OBJ_COMMIT)
+                return SOURCE_ERR_NOTFOUND;
+        }
+        uint8_t *raw;
+        size_t len;
+        rc = source_odb_read(odb, id, &type, &raw, &len);
+        if (rc)
+            return rc;
+        const uint8_t *p = raw;
+        bool ok = source_refs_take_oid(odb, &p, &len, type == SOURCE_OBJ_TAG ? "object " : "tree ", id);
+        free(raw);
+        if (!ok)
+            return SOURCE_ERR_FORMAT;
+    }
+    return SOURCE_ERR_UNSUPPORTED;
+}
+
+static int verify_rev(history *h, const char *spec, bool quiet) {
+    size_t n = strcspn(spec, "^~");
+    int want = source_word_index(spec + n, "^{}\0^{commit}\0^{tree}\0");
+    char name[SOURCE_PATH_MAX];
+    if (!n || n >= sizeof(name) || (spec[n] && want < 0))
+        return -1;
+    memcpy(name, spec, n);
+    name[n] = 0;
+    source_oid id;
+    int rc = *spec == '-' ? SOURCE_ERR_NOTFOUND : resolve_ref(h, name, &id, true);
+    if (!rc && spec[n])
+        rc = peel(&h->odb, &id, want);
+    if (!rc) {
+        char hex[SOURCE_OID_MAX_HEXSZ + 1];
+        source_oid_to_hex(&id, hex);
+        return source_buf_appendf(&h->out, "%s\n", hex);
+    }
+    if (rc != SOURCE_ERR_NOTFOUND && (rc != SOURCE_ERR_EXISTS || spec[n]))
+        return -1;
+    if (quiet)
+        return 1;
+    fputs("fatal: Needed a single revision\n", stderr);
+    return 128;
+}
+
+static int rev_parse(history *h, char **args, bool bare) {
+    const source_repo *repo = &h->repo;
+    const char *root = repo->is_bare ? repo->git_dir : repo->top_level;
+    char cwd[SOURCE_PATH_MAX], ref[SOURCE_PATH_MAX];
+    bool verify = false, quiet = false, abbrev = false;
+    if (!*args || !getcwd(cwd, sizeof(cwd)))
+        return -1;
+    bool linked = strcmp(repo->git_dir, repo->common_dir) != 0;
+    bool inside = !repo->is_bare && (!bare || linked);
+    bool at_root = !strcmp(root, cwd);
+    for (; *args; args++) {
+        static const char options[] = "--verify\0--quiet\0-q\0--end-of-options\0--show-toplevel\0--git-dir\0"
+                                      "--git-common-dir\0--is-inside-work-tree\0--is-bare-repository\0"
+                                      "--abbrev-ref\0--symbolic-full-name\0";
+        const char *out;
+        int opt = source_word_index(*args, options);
+        switch (opt) {
+        case 0: verify = true; continue;
+        case 1:
+        case 2: quiet = true; continue;
+        case 3: args++; [[fallthrough]];
+        case -1:
+            if (!verify || !*args || args[1] || h->out.len || (opt < 0 && **args == '-'))
+                return -1;
+            return verify_rev(h, *args, quiet);
+        case 4:
+            if (!inside) {
+                fputs("fatal: this operation must be run in a work tree\n", stderr);
+                return 128;
+            }
+            out = root;
+            break;
+        case 5:
+        case 6:
+            out = opt == 5 ? repo->git_dir : repo->common_dir;
+            if (!linked && (at_root || (opt == 6 && !repo->is_bare))) {
+                if (!repo->is_bare) {
+                    size_t len = strlen(root);
+                    if (strcmp(repo->git_dir + len, "/.git"))
+                        return -1;
+                    for (const char *s = cwd + len; *s; s++)
+                        if (*s == '/' && source_buf_append_str(&h->out, "../"))
+                            return -1;
+                }
+                out = repo->is_bare ? "." : ".git";
+            }
+            break;
+        case 7:
+        case 8:
+            out = (opt == 7 ? inside : bare && !inside) ? "true" : "false";
+            break;
+        default: {
+            if (!args[1] || strcmp(*++args, "HEAD"))
+                return -1;
+            source_oid id;
+            int rc = source_refs_read_head(repo->git_dir, repo->common_dir, h->odb.hash_alg, &id, ref, sizeof(ref));
+            if (rc == SOURCE_ERR_NOTFOUND && !args[1]) {
+                if (source_buf_append_str(&h->out, "HEAD\n"))
+                    return -1;
+                fputs("fatal: ambiguous argument 'HEAD': unknown revision or path not in the working tree.\n"
+                      "Use '--' to separate paths from revisions, like this:\n"
+                      "'git <command> [<revision>...] -- [<file>...]'\n", stderr);
+                return 128;
+            }
+            if (rc)
+                return -1;
+            out = *ref ? ref : "HEAD";
+            abbrev |= opt == 9;
+            if (abbrev && *ref) {
+                if (strncmp(ref, "refs/heads/", 11))
+                    return -1;
+                out += source_refs_is_ambiguous_name(repo->git_dir, repo->common_dir, h->odb.hash_alg, ref + 11) ? 5 : 11;
+            }
+        }
+        }
+        if (source_buf_appendf(&h->out, "%s\n", out))
+            return -1;
+    }
+    return !verify && h->out.len ? 0 : -1;
+}
+
 static int command(history *h, char **args) {
     if (source_env_any("GIT_NO_REPLACE_OBJECTS\0GIT_OBJECT_DIRECTORY\0GIT_GRAFT_FILE\0GIT_SHALLOW_FILE\0"
                        "GIT_CONFIG_PARAMETERS\0GIT_REPLACE_REF_BASE\0GIT_PAGER_IN_USE\0") ||
@@ -698,13 +899,15 @@ static int command(history *h, char **args) {
     for (const char *name = "shallow\0info/grafts\0reftable\0"; *name; name += strlen(name) + 1)
         if (!missing_file(common, name))
             return -1;
-    hist_cfg cfg = {.hash_alg = SOURCE_HASH_SHA1};
+    hist_cfg cfg = {.hash_alg = SOURCE_HASH_SHA1, .bare = h->repo.is_bare};
     if (!load_config(h, &cfg) || source_odb_prepare(&h->odb, common, cfg.hash_alg))
         return -1;
     query r = {0};
     list rows = {0};
     int result = -1;
-    if (source_graph_open(h) && parse(h, &r, args))
+    if (!strcmp(*args, "rev-parse"))
+        result = rev_parse(h, args + 1, cfg.bare);
+    else if (source_graph_open(h) && parse(h, &r, args))
         result = execute(h, &r, &rows);
     free(rows.items);
     free(r.tips.items);
@@ -717,7 +920,7 @@ static int command(history *h, char **args) {
 int source_history_main(char **args) {
     history h = {.arena.default_block_size = 16384};
     int result = command(&h, args);
-    if (!result && source_write_all(STDOUT_FILENO, h.out.data, h.out.len))
+    if (result >= 0 && h.out.len && source_write_all(STDOUT_FILENO, h.out.data, h.out.len))
         result = 128;
     source_buf_free(&h.out);
     return result;
