@@ -100,15 +100,10 @@ src/status.o src/sync.o: CFLAGS += -Dsource_fetch_main=source_switch_main
 
 $(SYNC_TARGET): $(SYNC_OBJS) $(SYNC_CORE_OBJS) | bin
 $(NET_TARGET): $(NET_OBJS) $(NET_CORE_OBJS) | bin
-
-$(SYNC_TARGET) $(NET_TARGET):
-	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(if $(GC_LDFLAGS),$(HELPER_LDFLAGS)) $(LDFLAGS) -o $@ $^ $(LDLIBS)
-ifeq ($(STRIP_BINARY),yes)
-	$(STRIP) $(STRIP_FLAGS) $@
-endif
-
 $(TARGET): $(OBJS) | $(SYNC_TARGET) $(NET_TARGET) bin
-	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+
+$(BINARIES):
+	+$(CC) $(CFLAGS) $(GC_LDFLAGS) $(if $(GC_LDFLAGS),$(HELPER_LDFLAGS)) $(LDFLAGS) -o $@ $^ $(LDLIBS)
 ifeq ($(STRIP_BINARY),yes)
 	$(STRIP) $(STRIP_FLAGS) $@
 endif
