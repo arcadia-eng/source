@@ -288,7 +288,7 @@ bool source_file_patch(source_buf *out, source_odb *odb, const source_index_entr
     return ok;
 }
 
-enum { PATCH, STAT, NAMES, NUMSTAT, STATUS, LIMIT = 128, DIRECT = 2048 };
+enum { PATCH, STAT, NAMES, NUMSTAT, STATUS, TREE_RAW, LIMIT = 128, DIRECT = 2048 };
 
 typedef struct Candidate {
     struct Candidate *next;
@@ -301,9 +301,13 @@ typedef struct {
     int format, count;
     size_t abbrev;
     char **specs;
-    const char *filter, *git_dir;
+    const char *git_dir;
+    unsigned filter;
+    bool all_or_none;
     uint8_t *clean;
     Candidate *added, *deleted;
+    bool commit, recursive, directories, show_root, no_id;
+    char terminator;
     bool filemode, tree_to_work, nul, no_renames, quiet, changed, no_color, raw_utf8, worktree_config, renames_off;
     source_buf out, work;
     source_arena paths;
@@ -461,11 +465,10 @@ static bool short_id(Diff *d, const source_oid *oid, char *hex) {
                 }
             }
         }
-        char dir[SOURCE_PATH_MAX], prefix[] = {hex[0], hex[1], 0};
+        char prefix[] = {hex[0], hex[1], 0};
         for (size_t i = 0; i <= odb->alt_count; i++) {
             const char *base = i ? odb->alt_dirs[i - 1] : odb->objects_dir;
-            if (source_path_join(dir, sizeof(dir), base, prefix)) return false;
-            DIR *loose = opendir(dir);
+            DIR *loose = source_opendir_joined(base, prefix, NULL, 0);
             if (!loose) {
                 if (errno == ENOENT) continue;
                 return false;
@@ -497,10 +500,8 @@ typedef struct {
     bool work;
 } Side;
 
-static const char *quoted_name(Diff *d, const char *name, char side) {
-    char *result = source_arena_alloc(&d->paths, 4 * strlen(name) + 5, 1);
-    if (!result) return NULL;
-    char *p = result + 1;
+size_t source_quote_path(char *out, const char *name, char side, bool quote_path) {
+    char *p = out + 1;
     if (side) {
         *p++ = side;
         *p++ = '/';
@@ -512,7 +513,7 @@ static const char *quoted_name(Diff *d, const char *name, char side) {
             quote = true;
             *p++ = '\\';
             *p++ = c < 32 ? "abtnvfr"[c - 7] : (char)c;
-        } else if (c < 32 || c == 127 || (c >= 128 && !d->raw_utf8)) {
+        } else if (c < 32 || c == 127 || (quote_path && c >= 128)) {
             quote = true;
             *p++ = '\\';
             *p++ = (char)('0' + (c >> 6));
@@ -521,9 +522,19 @@ static const char *quoted_name(Diff *d, const char *name, char side) {
         } else
             *p++ = (char)c;
     }
-    if (quote) *result = *p++ = '"';
+    if (quote) *out = *p++ = '"';
+    else {
+        p--;
+        memmove(out, out + 1, (size_t)(p - out));
+    }
     *p = 0;
-    return result + !quote;
+    return (size_t)(p - out);
+}
+
+static const char *quoted_name(Diff *d, const char *name, char side) {
+    char *result = source_arena_alloc(&d->paths, 4 * strlen(name) + 5, 1);
+    if (result) source_quote_path(result, name, side, !d->raw_utf8);
+    return result;
 }
 
 static bool content(Diff *d, Stat *s, Side a, Side b, Blob old, Blob new, bool same) {
@@ -640,6 +651,10 @@ static bool render(Diff *d, Stat *s, Side a, Side b, bool same) {
     return ok;
 }
 
+static unsigned status_bit(char status) {
+    return 1u << (status - 'A');
+}
+
 static bool compare(Diff *d, const char *name, Side a, Side b) {
     bool same = a.oid && b.oid && source_oid_eq(a.oid, b.oid);
     if (a.mode == b.mode && same)
@@ -661,12 +676,10 @@ static bool compare(Diff *d, const char *name, Side a, Side b) {
         }
         *list = item;
     }
-    if (d->filter && !strchr(d->filter, status))
-        return true;
-    if (d->quiet) {
-        d->changed = true;
-        return !d->no_renames;
-    }
+    if ((d->filter || d->all_or_none) && !(d->filter & status_bit(status))) {
+        if (!d->all_or_none || d->quiet) return true;
+    } else d->changed = true;
+    if (d->quiet) return !d->no_renames;
     if (!source_path_is_safe(name, strlen(name))) return false;
     const char *display = name;
     if (!d->nul && d->format != PATCH && (d->format == STAT || !plain_name(name))) {
@@ -675,7 +688,14 @@ static bool compare(Diff *d, const char *name, Side a, Side b) {
     }
     char end = d->nul ? 0 : '\n';
     source_buf *out = &d->out;
-    if (d->format == STATUS)
+    if (d->format == TREE_RAW) {
+        char left[65], right[65];
+        source_oid zero = {.len = (a.oid ? a.oid : b.oid)->len};
+        source_oid_to_hex(a.oid ? a.oid : &zero, left);
+        source_oid_to_hex(b.oid ? b.oid : &zero, right);
+        if (source_buf_appendf(out, ":%06o %06o %s %s ", a.mode, b.mode, left, right)) return false;
+    }
+    if (d->format == STATUS || d->format == TREE_RAW)
         return !source_buf_appendf(out, "%c%c%s%c", status, d->nul ? 0 : '\t', display, end);
     if (d->format != NAMES) {
         if (d->count == LIMIT || !attributes(&d->index, name)) return false;
@@ -915,7 +935,7 @@ static bool advance(Cursor *c) {
 }
 
 static bool open_tree(Diff *d, Cursor *c, const source_oid *id) {
-    if (!id) return true;
+    if (!id || !id->len) return true;
     source_obj_type type;
     c->oid.len = id->len;
     return !source_odb_read(&d->odb, id, &type, &c->data, &c->size) && type == SOURCE_OBJ_TREE && advance(c);
@@ -972,6 +992,12 @@ static bool walk(Diff *d, const source_oid *from, const source_oid *to, Tree *ca
                     *pos = source_index_lower_bound(&d->index, path, len);
                 }
             } else {
+                if (d->directories) {
+                    path[len - 1] = 0;
+                    ok = compare(d, path, before, after);
+                    path[len - 1] = '/';
+                    if (!ok || !d->recursive) goto next;
+                }
                 Tree *child = cache ? cache->child : NULL;
                 while (child && strcmp(name, child->name)) child = child->next;
                 ok = walk(d, before.oid, after.oid, child, path, len, pos, depth + 1);
@@ -993,7 +1019,7 @@ next:
 
 static SOURCE_COLD int revision(const source_repo *repo, source_hash_alg alg, const char *name, source_oid *oid) {
     const char *git = repo->git_dir, *common = repo->common_dir;
-    if (!strcmp(name, "HEAD"))
+    if (source_word_index(name, "HEAD\0@\0") >= 0)
         return source_refs_read_head(git, common, alg, oid, NULL, 0);
     if (!source_oid_from_hex(name, strlen(name), alg, oid))
         return 0;
@@ -1019,24 +1045,72 @@ static SOURCE_COLD bool root(Diff *d, const source_oid *id, source_oid *tree) {
     if (!source_refs_commit_tree(&d->odb, id, tree, NULL, NULL)) return true;
     source_obj_type type;
     *tree = *id;
-    return !source_odb_read_header(&d->odb, id, &type) && type == SOURCE_OBJ_TREE;
+    if (!source_odb_read_header(&d->odb, id, &type)) return type == SOURCE_OBJ_TREE;
+    if (source_hash_git_object(d->odb.hash_alg, "tree", NULL, 0, false, tree) || !source_oid_eq(tree, id))
+        return false;
+    tree->len = 0;
+    return true;
 }
 
-static SOURCE_COLD bool trees(Diff *d, const source_repo *repo, source_oid *ids, int count) {
-    source_oid from, to;
+static SOURCE_COLD bool commit_diff(Diff *d, const source_oid *id, char *path) {
+    source_oid parent, from, to;
+    uint8_t *raw;
+    size_t len;
+    source_obj_type type;
+    if (source_odb_read(&d->odb, id, &type, &raw, &len)) return false;
+    const uint8_t *p = raw;
+    bool ok = type == SOURCE_OBJ_COMMIT && source_refs_take_oid(&d->odb, &p, &len, "tree ", &to);
+    bool has_parent = ok && source_refs_take_oid(&d->odb, &p, &len, "parent ", &parent);
+    ok = ok && (len < 7 || memcmp(p, "parent ", 7));
+    free(raw);
+    if (!ok) return false;
+    if (has_parent) {
+        if (!root(d, &parent, &from)) return false;
+    } else if (!d->show_root) return true;
+    if (!d->no_id) {
+        char hex[65];
+        source_oid_to_hex(id, hex);
+        if (source_buf_appendf(&d->out, "%s%c", hex, d->terminator)) return false;
+    }
+    return walk(d, has_parent ? &from : NULL, &to, NULL, path, 0, NULL, 0);
+}
+
+static SOURCE_COLD bool trees(Diff *d, const source_repo *repo, const char **revs, int count) {
+    source_oid ids[2], from, to;
     char path[SOURCE_PATH_MAX];
     size_t pos = 0;
+    for (int i = 0; i < count; i++) {
+        const char *name = revs[i];
+        size_t n = strcspn(name, "^~");
+        if ((d->commit || name[n]) && (source_joined_stat(repo->common_dir, "shallow", NULL, false) ||
+                                       source_joined_stat(repo->common_dir, "info/grafts", NULL, false))) return false;
+        bool parent_spec = false;
+        if (name[n]) {
+            parent_spec = source_word_index(name + n, "^\0^1\0~\0~1\0") >= 0;
+            if (n >= sizeof(path) || (!parent_spec && (count != 2 || strcmp(name + n, "^{tree}")))) return false;
+            memcpy(path, name, n);
+            path[n] = 0;
+            name = path;
+        }
+        if (revision(repo, d->odb.hash_alg, name, ids + i)) return false;
+        if (parent_spec) {
+            bool parent;
+            if (source_refs_commit_tree(&d->odb, ids + i, NULL, ids + i, &parent) || !parent) return false;
+        }
+    }
     if (!count) {
         int rc = source_refs_read_head(repo->git_dir, repo->common_dir, d->odb.hash_alg, ids, path, sizeof(path));
         if (rc == SOURCE_ERR_NOTFOUND && !strncmp(path, "refs/heads/", 11))
             return additions(d, &pos, NULL);
         if (rc) return false;
     }
+    if (d->commit) return commit_diff(d, ids, path);
     if (!root(d, ids, &from)) return false;
     if (count == 2) {
         if (!root(d, ids + 1, &to)) return false;
         return source_oid_eq(&from, &to) || walk(d, &from, &to, NULL, path, 0, NULL, 0);
     }
+    if (!from.len) return additions(d, &pos, NULL);
     if (d->index.has_root_tree && source_oid_eq(&from, &d->index.root_tree_oid))
         return !d->tree_to_work || range_diff(d, 0, d->index.count);
     return walk(d, &from, NULL, cached_root(d), path, 0, &pos, 0) && additions(d, &pos, NULL);
@@ -1292,11 +1366,12 @@ index_objects:
     return ok;
 }
 
-SOURCE_COLD int source_diff_main(char **args, source_query *query) {
+SOURCE_COLD int source_diff_main(char **args, source_query *query, bool tree, bool raw_paths) {
     Diff d = {.paths.default_block_size = 32768};
     enum { CACHED, STAGED, OPT_STAT, NAME_ONLY, OPT_NUMSTAT, NAME_STATUS, SHORT_PATCH, LONG_PATCH,
-           NO_RENAMES, ZERO, QUIET, NO_EXT, NO_COLOR, NEVER, IGNORE_DIRTY };
-    unsigned flags = 0;
+           NO_RENAMES, ZERO, QUIET, NO_EXT, NO_COLOR, NEVER, IGNORE_DIRTY, NO_TEXTCONV, RELATIVE,
+           EXIT_CODE, UNIFIED, RECURSE, TREES, OPT_RAW, NO_ID, ROOT };
+    unsigned flags = 0, include = 0, exclude = 0;
     bool all = false;
     char **end = args + 1;
     while (*end && strcmp(*end, "--")) end++;
@@ -1309,16 +1384,22 @@ SOURCE_COLD int source_diff_main(char **args, source_query *query) {
         const char *arg = *it;
         int opt = source_word_index(arg, "--cached\0--staged\0--stat\0--name-only\0--numstat\0--name-status\0-p\0--patch\0"
                                          "--no-renames\0-z\0--quiet\0--no-ext-diff\0--no-color\0--color=never\0"
-                                         "--ignore-submodules=dirty\0--no-textconv\0--relative\0");
+                                         "--ignore-submodules=dirty\0--no-textconv\0--relative\0--exit-code\0-u\0"
+                                         "-r\0-t\0--raw\0--no-commit-id\0--root\0");
         if (opt >= 0) {
+            if (!tree && opt >= EXIT_CODE) return -1;
             flags |= 1u << opt;
             if (opt >= OPT_STAT && opt <= NAME_STATUS) {
                 if (d.format != PATCH) return -1;
                 d.format = opt - OPT_STAT + STAT;
             }
-        } else if (!d.filter && !strncmp(arg, "--diff-filter=", 14)) {
-            d.filter = arg + 14;
-            if (!*d.filter || d.filter[strspn(d.filter, "AMDT")]) return -1;
+        } else if (!strncmp(arg, "--diff-filter=", 14)) {
+            for (const char *p = arg + 14; *p; p++) {
+                if (strchr(tree ? "ACDMRTUXB" : "AMDT", *p)) include |= status_bit(*p);
+                else if (tree && *p == '*') d.all_or_none = true;
+                else if (tree && strchr("acdmrtuxb", *p)) exclude |= status_bit((char)(*p - 'a' + 'A'));
+                else return -1;
+            }
         } else if (*arg == '-') return -1;
         else if (!explicit_paths && !absent(arg)) {
             d.specs = it;
@@ -1339,19 +1420,33 @@ SOURCE_COLD int source_diff_main(char **args, source_query *query) {
     }
     bool cached = flags & (1u << CACHED | 1u << STAGED);
     bool ignore_dirty = flags & (1u << IGNORE_DIRTY);
-    if ((cached && count > 1) || ((flags & (1u << SHORT_PATCH | 1u << LONG_PATCH)) && d.format != PATCH)) return -1;
-    d.tree_to_work = !cached && count == 1;
+    bool patch = flags & (1u << SHORT_PATCH | 1u << LONG_PATCH | 1u << UNIFIED);
+    if ((cached && count > 1) || (patch && d.format != PATCH)) return -1;
+    if (tree) {
+        if (cached || !count || ((flags & (1u << OPT_RAW)) && (patch || d.format != PATCH))) return -1;
+        if (!patch && d.format == PATCH) d.format = TREE_RAW;
+        d.commit = count == 1;
+        d.no_id = flags & (1u << NO_ID);
+        d.show_root = flags & (1u << ROOT);
+        bool files = d.format <= STAT || d.format == NUMSTAT;
+        d.recursive = files || (flags & (1u << RECURSE | 1u << TREES));
+        d.directories = !files && (!d.recursive || (flags & (1u << TREES)));
+    }
+    d.tree_to_work = !tree && !cached && count == 1;
     d.quiet = flags & (1u << QUIET);
-    d.nul = (flags & (1u << ZERO)) && d.format > STAT;
-    d.no_color = d.quiet || d.nul || (flags & (1u << NO_COLOR | 1u << NEVER));
-    d.no_renames = (flags & (1u << NO_RENAMES)) || (!cached && !count) ||
-                   (d.filter ? !strpbrk(d.filter, "AD") : d.quiet);
+    d.terminator = flags & (1u << ZERO) ? 0 : '\n';
+    d.nul = !d.terminator && d.format > STAT;
+    d.no_color = tree || d.quiet || d.nul || (flags & (1u << NO_COLOR | 1u << NEVER));
+    d.filter = (exclude && !include && !d.all_or_none ? ~0u : include) & ~exclude;
+    d.no_renames = tree || (flags & (1u << NO_RENAMES)) || (!cached && !count) ||
+                   (d.filter ? !(d.filter & (status_bit('A') | status_bit('D'))) : d.quiet);
     source_repo repo;
     char index[SOURCE_PATH_MAX];
-    if ((!d.no_color && isatty(STDOUT_FILENO)) || source_repo_env() || !source_safe_config_keys(false) ||
+    if ((!d.no_color && isatty(STDOUT_FILENO)) || source_repo_env() ||
         (!(flags & (1u << NO_EXT)) && getenv("GIT_EXTERNAL_DIFF")) || (ignore_dirty && !absent(".gitmodules")) ||
+        (!tree && getenv("GIT_ALTERNATE_OBJECT_DIRECTORIES")) ||
         source_env_any("GIT_DIFF_OPTS\0GIT_PAGER_IN_USE\0GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0"
-                       "GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0GIT_ICASE_PATHSPECS\0"
+                       "GIT_ATTR_SOURCE\0GIT_CONFIG\0GIT_ICASE_PATHSPECS\0"
                        "GIT_CONFIG_SYSTEM\0GIT_CONFIG_PARAMETERS\0GIT_GLOB_PATHSPECS\0") || access(".git", F_OK) ||
         source_repo_discover(NULL, &repo) || repo.is_bare ||
         source_path_join(index, sizeof(index), repo.git_dir, "index"))
@@ -1360,16 +1455,7 @@ SOURCE_COLD int source_diff_main(char **args, source_query *query) {
         return -1;
     source_hash_alg alg = d.odb.hash_alg;
     d.no_renames |= d.renames_off;
-    source_oid ids[2];
-    for (int i = 0; i < count; i++)
-        if (revision(&repo, alg, revs[i], ids + i)) return -1;
-    const char *config = getenv("GIT_CONFIG_COUNT");
-    int keys = config && !d.quiet && !d.nul ? atoi(config) : 0;
-    for (int i = 0; i < keys; i++) {
-        char key[32];
-        snprintf(key, sizeof(key), "GIT_CONFIG_KEY_%d", i);
-        if (source_str_eq_ci(getenv(key), "core.quotepath")) d.raw_utf8 = true;
-    }
+    d.raw_utf8 |= raw_paths;
     for (char **s = d.specs; s && *s; s++) {
         const char *path = literal(*s);
         size_t len = strlen(path);
@@ -1386,7 +1472,7 @@ SOURCE_COLD int source_diff_main(char **args, source_query *query) {
         }
     }
     if (all) d.specs = NULL;
-    if (count != 2) {
+    if (!tree && count != 2) {
         int rc = source_index_read(index, alg, &d.index);
         if (rc && rc != SOURCE_ERR_NOTFOUND) return -1;
     }
@@ -1397,14 +1483,17 @@ SOURCE_COLD int source_diff_main(char **args, source_query *query) {
              (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000);
     }
     if (ok && !source_odb_prepare(&d.odb, repo.common_dir, alg)) {
-        ok = (cached || count == 2 ? !source_odb_index(&d.odb) : scan_index(&d, query)) &&
-             (cached || count ? trees(&d, &repo, ids, count) : d.out.len || range_diff(&d, 0, d.index.count)) &&
+        ok = (tree || cached || count == 2 ? !source_odb_index(&d.odb) : scan_index(&d, query)) &&
+             (cached || count ? trees(&d, &repo, revs, count) : d.out.len || range_diff(&d, 0, d.index.count)) &&
              no_rename_pairs(&d) && (d.format != STAT || table(&d));
         source_odb_close(&d.odb);
     } else
         ok = false;
+    if (d.quiet && d.changed && d.no_renames) ok = true;
+    if (tree && !d.changed) d.out.len = 0;
     int result = ok ? 0 : -1;
-    if ((d.changed && (ok || d.no_renames)) || (ok && d.out.len && source_write_all(STDOUT_FILENO, d.out.data, d.out.len))) result = 1;
+    if (ok && ((d.out.len && source_write_all(STDOUT_FILENO, d.out.data, d.out.len)) ||
+               (d.changed && (d.quiet || (flags & (1u << EXIT_CODE)))))) result = 1;
     free(d.clean);
     source_buf_free(&d.work);
     source_buf_free(&d.out);
