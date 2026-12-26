@@ -109,7 +109,7 @@ def act_fetch(fmt):
     rewind = "refs/heads/previous:" + dst
     result = subprocess.run([*args, rewind], env=native_env, timeout=20, capture_output=True)
     assert result.returncode == 1 and git(client, "rev-parse", dst) == tip, result
-    subprocess.check_call([*args, "+" + rewind, spec + "-copy"], env=native_env, timeout=20)
+    subprocess.check_call([*args[:4], "--force", *args[4:], rewind, spec + "-copy"], env=native_env, timeout=20)
     assert git(client, "rev-parse", dst) == git(source, "rev-parse", "main^")
     assert git(client, "rev-parse", dst + "-copy") == tip
     subprocess.check_call([*args, spec], env=native_env, timeout=20)
@@ -132,6 +132,64 @@ def act_fetch(fmt):
     denied.unlink()
 
 
+def remote_sync(fmt):
+    client = Path(tmp, "sync-" + fmt)
+    git(tmp, "clone", "-q", source, client)
+    git(client, "remote", "set-url", "origin", url)
+    git(client, "remote", "add", "second", url + "/second")
+    dot = client / ".git"
+    prefix = "refs/remotes/origin/"
+    tip = git(client, "rev-parse", "HEAD")
+
+    def sync(*args, status=0):
+        p = subprocess.run([src, "-C", client, "fetch", *args], env=dict(os.environ, PATH="", GIT_EXEC_PATH=""),
+                           timeout=20, capture_output=True)
+        assert p.returncode == status, (fmt, args, p)
+
+    git(client, "update-ref", prefix + "packed", tip)
+    git(client, "tag", "-am", "local", "local")
+    git(client, "pack-refs", "--all")
+    git(client, "update-ref", prefix + "old/loose", tip)
+    git(client, "update-ref", "refs/remotes/second/stale", tip)
+    sync("--prune", "origin", "main")
+    sync("--prune", "origin", "missing", status=1)
+    git(client, "config", "fetch.prune", "true")
+    git(client, "config", "remote.origin.prune", "false")
+    sync("origin")
+    git(client, "config", "remote.origin.prune", "true")
+    sync("--no-prune", "origin")
+    lock = dot / "packed-refs.lock"
+    lock.touch()
+    sync("-p", "origin", status=1)
+    assert lock.exists() and git(client, "rev-parse", prefix + "packed") == tip
+    assert (dot / prefix / "old/loose").exists()
+    lock.unlink()
+    sync("--all", "--prune")
+    assert not (dot / prefix / "old").exists()
+    assert not git(client, "for-each-ref", prefix + "packed", "refs/remotes/second/stale")
+    assert git(client, "symbolic-ref", prefix + "HEAD") == prefix + "main"
+    assert git(client, "rev-parse", "second/main") == tip
+    entries = (dot / "FETCH_HEAD").read_text().splitlines()
+    assert len(entries) == 2 and entries[1].endswith("/second"), entries
+    assert git(client, "tag") == "local"
+    sync("-P", "origin")
+    assert not git(client, "tag")
+    git(client, "config", "remote.origin.fetch", "refs/heads/*:refs/remotes/origin/*")
+    git(client, "update-ref", prefix + "stale", tip)
+    git(source, "reset", "--hard", "HEAD^")
+    sync("-p", "origin", status=1)
+    assert git(client, "rev-parse", "origin/main") == git(client, "rev-parse", "origin/stale") == tip
+    sync("-f", "origin")
+    assert git(client, "rev-parse", "origin/main") == git(source, "rev-parse", "HEAD")
+    assert not git(client, "for-each-ref", prefix + "stale")
+    git(source, "reset", "--hard", tip)
+    git(client, "remote", "set-url", "origin", "http://127.0.0.1:1/missing")
+    git(client, "update-ref", "-d", "refs/remotes/second/main")
+    sync("--all", status=1)
+    assert git(client, "rev-parse", "second/main") == tip
+    git(client, "fsck", "--full", "--strict")
+
+
 def native(repo, *args, status=0):
     p = subprocess.run([src, "-C", repo, "fetch", "-q", *args], timeout=20,
                        env=dict(os.environ, PATH=tmp, GIT_EXEC_PATH=tmp))
@@ -139,13 +197,10 @@ def native(repo, *args, status=0):
     assert p.returncode == status, (args, p.returncode)
 
 
-def parity(*args, delegated=False):
+def parity(*args):
     git(control, "-c", "protocol.version=2", "fetch", "-q", *args)
     before = packs
-    if delegated:
-        subprocess.check_call([src, "-C", repo, "fetch", "-q", *args], timeout=20)
-    else:
-        native(repo, *args)
+    native(repo, *args)
     expected = (control / ".git" / "FETCH_HEAD").read_bytes()
     assert head.read_bytes() == expected, (head.read_bytes(), expected)
     assert git(repo, "show-ref") == git(control, "show-ref")
@@ -328,7 +383,11 @@ if [ "$1" = get ]; then echo username=test; echo password="$TEST_PASSWORD"; fi
     git(source, "branch", "-f", "stale")
     parity("origin", "stale")
     git(source, "branch", "-D", "topic", "stale")
-    parity("--prune", "origin", delegated=True)
+    for clone in (repo, control):
+        git(clone, "update-ref", "refs/remotes/custom/stale", "HEAD")
+    parity("-p", "origin", "refs/heads/*:refs/remotes/custom/*")
+    assert git(repo, "rev-parse", "origin/stale") and not git(repo, "for-each-ref", "refs/remotes/custom/stale")
+    parity("--prune", "origin")
 
     git(source, "tag", "main")
     parity("origin", "main")
@@ -351,6 +410,7 @@ if [ "$1" = get ]; then echo username=test; echo password="$TEST_PASSWORD"; fi
             git(source, "add", "file")
             git(source, "commit", "-qm", str(n))
         act_fetch(fmt)
+        remote_sync(fmt)
         repo = Path(tmp, "shallow-" + fmt)
         control = Path(tmp, "reference-" + fmt)
         for tree in (repo, control):

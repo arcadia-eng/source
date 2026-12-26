@@ -19,6 +19,8 @@
 
 bool source_is_ancestor(source_odb *odb, const source_oid *old, const source_oid *tip);
 bool source_push_core(const char *key, const char *value);
+bool source_visit_refs(const source_repo *r, source_hash_alg format, const char *prefix,
+                       bool (*visit)(void *, const char *, const source_oid *), void *ctx);
 
 #define HEADS "refs/heads/"
 #define HEADS_LEN (sizeof HEADS - 1)
@@ -99,15 +101,30 @@ static bool qualify(update *u, const char *prefix, const char *name) {
     return (size_t)snprintf(u->dst, sizeof u->dst, "%s%s", starts(name, "refs/") ? "" : prefix, name) < sizeof u->dst;
 }
 
+static bool tracking(push *p, update *u) {
+    if (starts(u->dst, HEADS) && p->target.name) {
+        int n = snprintf(u->tracking, sizeof u->tracking, "refs/remotes/%s/%s", p->target.name, u->dst + HEADS_LEN);
+        if ((size_t)n >= sizeof u->tracking || !strcmp(u->dst + HEADS_LEN, "HEAD")) return false;
+    }
+    if (p->opt[UPSTREAM] && (!starts(u->src, HEADS) || !*u->tracking || strpbrk(u->src, "\"") ||
+        strpbrk(p->target.name, "\"#;"))) return false;
+    return true;
+}
+
 static bool refspec(push *p, update *u) {
     const char *arg = u->spec;
+    u->old.len = u->tip.len = (uint8_t)source_oid_rawsz(p->target.alg);
+    if (p->opt[REMOVE]) {
+        if (!source_refs_is_valid_branch_name(arg) || strlen(arg) >= sizeof u->dst) return false;
+        strcpy(u->dst, arg);
+        return true;
+    }
     u->force = p->opt[FORCE] || *arg == '+';
     arg += *arg == '+';
     char *dst = source_arena_strndup(&p->target.storage, arg, strlen(arg));
     if (!dst) return false;
-    const char *name = p->opt[REMOVE] ? "" : strsep(&dst, ":");
+    const char *name = strsep(&dst, ":");
     if (!dst) dst = u->src;
-    u->old.len = u->tip.len = (uint8_t)source_oid_rawsz(p->target.alg);
     if (*name) {
         if (!strcmp(name, "HEAD")) {
             if (source_refs_read_head(p->target.repo.git_dir, p->target.repo.common_dir, p->target.alg, &u->tip, u->src, sizeof u->src)) return false;
@@ -132,13 +149,7 @@ static bool refspec(push *p, update *u) {
         if (source_oid_is_zero(&u->tip)) return false;
     }
     if (!source_refs_is_valid_branch_name(dst) || !qualify(u, starts(u->src, TAGS) ? TAGS : HEADS, dst)) return false;
-    if (starts(u->dst, HEADS) && p->target.name) {
-        int n = snprintf(u->tracking, sizeof u->tracking, "refs/remotes/%s/%s", p->target.name, u->dst + HEADS_LEN);
-        if ((size_t)n >= sizeof u->tracking || !strcmp(u->dst + HEADS_LEN, "HEAD")) return false;
-    }
-    if (p->opt[UPSTREAM] && (!starts(u->src, HEADS) || !*u->tracking || strpbrk(u->src, "\"") ||
-        strpbrk(p->target.name, "\"#;"))) return false;
-    return true;
+    return tracking(p, u);
 }
 
 static void init_graph(graph *g) {
@@ -488,7 +499,13 @@ static update *lookup(push *p, const char *name) {
     return NULL;
 }
 
-static bool tag(push *p, const char *name, const source_oid *oid) {
+static bool add_ref(void *ctx, const char *name, const source_oid *oid) {
+    push *p = ctx;
+    source_oid loose;
+    if (!oid) {
+        if (resolve(p, name, &loose)) return false;
+        oid = &loose;
+    }
     if (!source_refs_is_valid_branch_name(name) || strlen(name) >= sizeof p->refs->dst) return false;
     if (lookup(p, name)) return true;
     size_t n = (size_t)(p->end - p->refs);
@@ -498,12 +515,20 @@ static bool tag(push *p, const char *name, const source_oid *oid) {
     *u = (update){.tip = *oid, .old.len = oid->len, .force = p->opt[FORCE]};
     strcpy(u->dst, name);
     strcpy(u->src, name);
-    return !source_oid_is_zero(oid);
+    return !source_oid_is_zero(oid) && tracking(p, u);
 }
 
-static bool loose_tags(push *p, char *ref, size_t len) {
+typedef struct {
+    const char *dir;
+    bool (*visit)(void *, const char *, const source_oid *);
+    void *ctx;
+    char ref[1024];
+} ref_walk;
+
+static bool loose_refs(ref_walk *walk, size_t len) {
+    char *ref = walk->ref;
     char path[SOURCE_PATH_MAX];
-    if (source_path_join(path, sizeof path, p->target.repo.common_dir, ref)) return false;
+    if (source_path_join(path, sizeof path, walk->dir, ref)) return false;
     DIR *dir = opendir(path);
     if (!dir) return errno == ENOENT;
     bool ok = true;
@@ -519,28 +544,31 @@ static bool loose_tags(push *p, char *ref, size_t len) {
         size_t n = strlen(name);
         if (n >= 5 && !strcmp(name + n - 5, ".lock")) continue;
         struct stat st;
-        if (len + n + 2 > sizeof p->refs->dst || fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW)) {
+        if (len + n + 2 > sizeof walk->ref || fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW)) {
             ok = false;
             break;
         }
         strcpy(ref + len, name);
         if (S_ISDIR(st.st_mode)) {
             strcpy(ref + len + n, "/");
-            ok = loose_tags(p, ref, len + n + 1);
+            ok = loose_refs(walk, len + n + 1);
         } else {
-            source_oid oid;
-            ok = S_ISREG(st.st_mode) && !resolve(p, ref, &oid) && tag(p, ref, &oid);
+            ok = S_ISREG(st.st_mode) && walk->visit(walk->ctx, ref, NULL);
         }
     }
     return !closedir(dir) && ok;
 }
 
-static bool all_tags(push *p) {
-    char ref[sizeof p->refs->dst] = TAGS;
-    if (!loose_tags(p, ref, sizeof TAGS - 1)) return false;
+bool source_visit_refs(const source_repo *r, source_hash_alg format, const char *prefix,
+                       bool (*visit)(void *, const char *, const source_oid *), void *ctx) {
+    ref_walk walk = {.dir = r->common_dir, .visit = visit, .ctx = ctx};
+    size_t len = strlen(prefix);
+    if (len >= sizeof walk.ref) return false;
+    strcpy(walk.ref, prefix);
+    if (!loose_refs(&walk, len)) return false;
     uint8_t *raw;
-    size_t size, hex = source_oid_hexsz(p->target.alg);
-    int rc = source_read_joined_file(p->target.repo.common_dir, "packed-refs", &raw, &size);
+    size_t size, hex = source_oid_hexsz(format);
+    int rc = source_read_joined_file(r->common_dir, "packed-refs", &raw, &size);
     if (rc) return rc == SOURCE_ERR_NOTFOUND;
     bool ok = !memchr(raw, 0, size);
     char *rest = (char *)raw;
@@ -549,8 +577,8 @@ static bool all_tags(push *p) {
         if (!rest) { ok = false; break; }
         if (*line == '#' || *line == '^') continue;
         source_oid oid;
-        ok = strlen(line) > hex && line[hex] == ' ' && !source_oid_from_hex(line, hex, p->target.alg, &oid);
-        if (ok && starts(line + hex + 1, TAGS)) ok = tag(p, line + hex + 1, &oid);
+        ok = strlen(line) > hex && line[hex] == ' ' && !source_oid_from_hex(line, hex, format, &oid);
+        if (ok && starts(line + hex + 1, prefix)) ok = visit(ctx, line + hex + 1, &oid);
     }
     free(raw);
     return ok;
@@ -600,8 +628,23 @@ static bool receive(push *p, bool status) {
         }
         source_trim_ws_end(name);
         if (!source_oid_is_zero(&oid) && !enqueue(&p->objects, &oid, REMOTE)) return false;
-        update *u = lookup(p, name);
-        if (u) u->old = oid;
+        if (p->opt[REMOVE]) {
+            const char *short_name = starts(name, HEADS) ? name + HEADS_LEN :
+                                     starts(name, TAGS) ? name + sizeof TAGS - 1 : NULL;
+            for (update *u = p->refs; u < p->end; u++) {
+                if (starts(u->spec, "refs/") ? strcmp(name, u->spec) : !short_name || strcmp(short_name, u->spec)) continue;
+                if (!source_oid_is_zero(&u->old)) {
+                    u->reason = "Remote ref is ambiguous";
+                    continue;
+                }
+                if (strlen(name) >= sizeof u->dst) return false;
+                strcpy(u->dst, name);
+                u->old = oid;
+            }
+        } else {
+            update *u = lookup(p, name);
+            if (u) u->old = oid;
+        }
     }
     return !n && p->cap[REPORT];
 }
@@ -734,6 +777,13 @@ static int execute(push *p, bool atomic) {
     if (source_net_connect(&p->reader.conn, &p->target.url, p->target.control, TIMEOUT) || !receive(p, false))
         return source_error(p->json, "Cannot read receive-pack advertisement", 1);
     if (atomic && !p->cap[TRANSACTION]) return SOURCE_ERR_FALLBACK;
+    if (p->opt[REMOVE]) {
+        for (update *u = p->refs; u < p->end; u++) {
+            if (u->reason) return source_error(p->json, u->reason, 1);
+            if (source_oid_is_zero(&u->old)) return source_error(p->json, "Remote ref does not exist", 1);
+            if (lookup(p, u->dst) != u || !tracking(p, u)) return source_error(p->json, "Invalid deletion", 1);
+        }
+    }
     bool need_pack = false;
     graph *g = &p->objects;
     source_buf *b = &p->request;
@@ -930,7 +980,7 @@ static int prepare(push *p, bool implicit) {
 }
 
 static int command(push *p, int argc, char **argv) {
-    bool tags = false, options = true;
+    bool tags = false, all = false, options = true;
     p->capacity = (size_t)argc + 1;
     p->refs = calloc(p->capacity, sizeof *p->refs);
     if (!p->refs) return 1;
@@ -946,9 +996,10 @@ static int command(push *p, int argc, char **argv) {
             else next++->spec = arg;
             continue;
         }
-        int k = source_word_index(arg, "--quiet\0--force\0--dry-run\0--set-upstream\0--delete\0--atomic\0-q\0-f\0-n\0-u\0");
+        int k = source_word_index(arg, "--quiet\0--force\0--dry-run\0--set-upstream\0--delete\0--atomic\0-q\0-f\0-n\0-u\0-d\0");
         if (k >= 0) p->opt[k % OPTIONS] = true;
         else if (!strcmp(arg, "--tags")) tags = true;
+        else if (!strcmp(arg, "--all")) all = true;
         else if (!strcmp(arg, "--porcelain")) p->porcelain = !p->json;
         else {
             if (p->lease || !starts(arg, "--force-with-lease")) return SOURCE_ERR_FALLBACK;
@@ -957,15 +1008,20 @@ static int command(push *p, int argc, char **argv) {
             p->lease = arg;
         }
     }
-    bool implicit = !tags && next == p->refs;
-    if ((implicit && p->opt[REMOVE]) || (tags && (p->opt[REMOVE] || p->opt[UPSTREAM]))) return SOURCE_ERR_FALLBACK;
+    if (all && (tags || next != p->refs || p->opt[REMOVE]))
+        return source_error(p->json, "Cannot combine --all with --tags, --delete or refspecs", 128);
+    if (p->opt[REMOVE] && (tags || next == p->refs)) return source_error(p->json, "Specify refs to delete", 128);
+    if (tags && p->opt[UPSTREAM]) return SOURCE_ERR_FALLBACK;
+    bool implicit = !tags && !all && next == p->refs;
     int prepared = prepare(p, implicit);
     if (prepared) return prepared;
     if (implicit) next++;
     p->http = p->target.url.scheme <= SOURCE_NET_HTTPS;
     for (p->end = p->refs; p->end < next; p->end++)
         if (!refspec(p, p->end) || lookup(p, p->end->dst)) return SOURCE_ERR_FALLBACK;
-    if (tags && !all_tags(p)) return SOURCE_ERR_FALLBACK;
+    if ((all || tags) && !source_visit_refs(&p->target.repo, p->target.alg, all ? HEADS : TAGS, add_ref, p))
+        return source_error(p->json, "Cannot read local refs", 1);
+    if (all && p->refs == p->end) return source_error(p->json, "No branches to push", 1);
     if (source_odb_prepare(&p->odb, p->target.repo.common_dir, p->target.alg)) return SOURCE_ERR_FALLBACK;
     void (*prev)(int) = signal(SIGPIPE, SIG_IGN);
     int rc = execute(p, p->opt[ATOMIC]);

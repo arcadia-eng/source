@@ -192,6 +192,22 @@ def exercise(src, root, fmt, server=None, other=None):
     assert not git(repo, "for-each-ref", "refs/remotes/origin/second")
     assert tip(repo, "origin/main") == base
 
+    git(repo, "branch", "nested/loose")
+    git(repo, "tag", "local-only")
+    push("--all", "origin", "main", status=128)
+    push("--all", "--tags", status=128)
+    push("--all")
+    assert tip(remote) == tip(remote, "nested/loose") == tip(repo, "origin/nested/loose") == new
+    assert not git(remote, "for-each-ref", "refs/tags/local-only")
+    git(remote, "tag", "nested/loose", new)
+    git(remote, "tag", "remote-only", new)
+    push("-d", "origin", "nested/loose", status=1)
+    push("--delete", "origin", "remote-only", "missing", status=1)
+    assert tip(remote, "refs/tags/remote-only") == tip(remote, "refs/tags/nested/loose") == new
+    push("-d", "origin", "refs/tags/nested/loose", "remote-only", "refs/heads/nested/loose")
+    assert not git(remote, "for-each-ref", "refs/tags", "refs/heads/nested/loose")
+    assert not git(repo, "for-each-ref", "refs/remotes/origin/nested/loose")
+    git(remote, "update-ref", "refs/heads/main", base)
     git(repo, "remote", "rename", "origin", "upstream")
     git(repo, "config", "push.default", "simple")
     git(repo, "config", "branch.main.merge", "refs/heads/other")

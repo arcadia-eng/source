@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+extern bool source_fetch_append;
 bool source_fetch_is_shallow(const source_oid *oid);
 bool source_fetch_publish_shallow(void);
 bool source_is_ancestor(source_odb *odb, const source_oid *old, const source_oid *tip);
@@ -330,6 +331,13 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
     pending_ref *locks = calloc(count + 1, sizeof(*locks));
     if (!locks) return SOURCE_ERR_NOMEM;
     size_t start = result->len;
+    if (source_fetch_append && !no_write_fetch_head) {
+        uint8_t *previous = NULL;
+        size_t len;
+        rc = source_read_joined_file(repo->git_dir, "FETCH_HEAD", &previous, &len);
+        if (!rc) rc = source_buf_append(result, previous, len);
+        free(previous);
+    }
     source_buf msg = {0};
     pending_ref *end = locks;
     const char *dir = repo->common_dir;
