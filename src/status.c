@@ -1250,7 +1250,7 @@ static SOURCE_COLD bool safe_pair(const char *key, const char *value) {
     case 3: return source_word_index_ci(value, "0\0" "1\0true\0false\0") >= 0;
     case 4:
         if (!*value) return true;
-        [[fallthrough]];
+        __attribute__((fallthrough));
     case 5: return source_word_index_ci(value, "0\0false\0no\0off\0") >= 0;
     default: return false;
     }
