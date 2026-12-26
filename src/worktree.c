@@ -66,9 +66,9 @@ static SOURCE_WT_NOINLINE __attribute__((format(printf, 1, 2))) int fatal_err(co
     va_start(ap, fmt);
     (void)source_buf_vappendf(&b, fmt, ap);
     va_end(ap);
-    fprintf(stderr, "fatal: %s\n", b.data != NULL ? b.data : "");
+    int rc = source_error(false, b.data != NULL ? b.data : "", 128);
     source_buf_free(&b);
-    return 128;
+    return rc;
 }
 
 static SOURCE_WT_NOINLINE int write_joined_file(const char *dir, const char *name, const void *data, size_t len) {
@@ -1416,14 +1416,6 @@ static SOURCE_WT_COLD bool reflog_path_writable(
 typedef struct {
     union {
         struct {
-            source_stats stats;
-            source_plan plan;
-            source_cow_probe_result probe;
-            source_oid head_commit;
-            source_oid head_tree;
-            source_oid target_commit;
-            source_oid target_tree;
-            source_config_extra cfg_extra;
             const char *repo_cwd;
             const char *common_dir;
             const char *git_dir;
@@ -1441,6 +1433,14 @@ typedef struct {
             bool check_admin_change;
             bool src_has_gitdir;
             char target_hex[SOURCE_OID_MAX_HEXSZ + 1];
+            source_stats stats;
+            source_plan plan;
+            source_cow_probe_result probe;
+            source_oid head_commit;
+            source_oid head_tree;
+            source_oid target_commit;
+            source_oid target_tree;
+            source_config_extra cfg_extra;
             source_config cfg;
             source_repo repo;
         };
