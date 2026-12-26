@@ -49,7 +49,8 @@ def check(alg):
     git("update-index", "--add", "--cacheinfo", "160000," + base + ",module")
     with Path("sub/dir/file").open("ab") as f:
         f.write(b"next")
-    git("commit", "-qam", "First line\nnext line\n\nBody")
+    git("add", "sub/dir/file")
+    git("commit", "-qm", "First line\nnext line\n\nBody")
     git("tag", "-a", "v1", "-m", "Release")
     git("tag", "packed", base)
     git("worktree", "add", "-q", "-b", "other", "linked", base)
@@ -74,10 +75,12 @@ def check(alg):
             git("symbolic-ref", "refs/remotes/origin/alias", "refs/remotes/origin/main")
             git("tag", "build/one", base)
             git("update-ref", "refs/remotes/origin/next", base)
-        for args in [(), ("--show-current",), ("-r",), ("--remotes",), ("-a",), ("--all",)]:
+        for args in [(), ("--show-current",), ("-r",), ("--remotes",), ("-a",), ("--all",),
+                     ("--list", "feature/*", "m?in"), ("-l", "[om]*"), ("--list", "absent"),
+                     ("-a", "-l", "origin/*", "main"), ("--list", "-r", "--", "*/HEAD")]:
             parity("branch", *args)
         parity("-C", "linked", "branch")
-        for args in [(), ("-l",), ("--list",)]:
+        for args in [(), ("-l",), ("--list",), ("-l", "v[0-9]"), ("--list", "build/*", "p?ck*"), ("-l", "absent")]:
             parity("tag", *args)
         git("switch", "-q", "--detach")
         parity("branch", "--show-current")
@@ -87,7 +90,12 @@ def check(alg):
         for args in [("HEAD",), ("-d", "HEAD"), ("--name-only", "HEAD"), ("-z", "HEAD:sub"),
                      ("-r", "-z", "HEAD"), ("-r", "-t", "--name-only", "-z", "HEAD"),
                      ("-r", "-d", "HEAD"), ("-r", "HEAD", "sub/dir"), ("v1", "sub/dir/file"),
-                     ("-r", "--name-only", "HEAD", "sub/dir/"), ("HEAD", "missing")]:
+                     ("-r", "--name-only", "HEAD", "sub/dir/"), ("HEAD", "missing"),
+                     ("-r", "HEAD"), ("-z", "HEAD", "--", "sub/"), ("-d", "HEAD", "--", "sub/dir"),
+                     ("-r", "-z", "--name-only", "HEAD", "sub/link", "sub/dir", "sub/dir/file"),
+                     ("-t", "HEAD", "--", "sub/run me", "sub/dir/file"), ("-rd", "HEAD", "--", "sub"),
+                     ("-rz", "HEAD", "--", "sub", "sub/dir/file"), ("-d", "HEAD", "--", "module/"),
+                     ("-z", "HEAD", "./sub//dir/.."), ("-t", "HEAD", "--", "sub/dir/.")]:
             parity("ls-tree", *args)
         for option in ("--batch-check", "--batch"):
             parity("cat-file", option, data=data)
@@ -102,8 +110,8 @@ def check(alg):
         for fmt in ("raw", "oneline", "%H", "%s", "%H %s"):
             parity("show", "--no-patch", "--format=" + fmt, "main")
         for args in [("show", "-s", "--format=%an %P"), ("cat-file", "--batch", "--buffer"),
-                     ("branch", "-v"), ("branch", "--list", "feature/*"), ("branch", "new"),
-                     ("tag", "new"), ("tag", "-d", "v1"), ("ls-tree", "-r", "HEAD")]:
+                     ("branch", "-v"), ("branch", "new"), ("branch", "-d", "other"), ("branch", "-M", "new"),
+                     ("tag", "new"), ("tag", "-d", "v1"), ("tag", "-s", "new"), ("tag", "-l", "*", "--sort=refname")]:
             assert run(SRC, *args)[:2] == (127, b""), args
 
     pairs = [("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"), ("maintenance.auto", "false"),
