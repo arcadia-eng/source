@@ -6,6 +6,7 @@
 #include "sync.h"
 #include "config.h"
 #include "hash.h"
+#include "history.h"
 #include "index.h"
 #include "refs.h"
 #include "tree.h"
@@ -37,9 +38,11 @@ static source_repo repo;
 static source_config cfg;
 static source_index idx;
 static source_index_entry absent;
-static source_oid head_oid;
+static source_oid head_oid, upstream_oid;
+static const char *tracking;
+static unsigned ahead, behind;
 static char branch[SOURCE_PATH_MAX];
-static bool upstream, copies, detect_renames, raw_paths;
+static bool copies, detect_renames, raw_paths;
 static char root[SOURCE_PATH_MAX];
 
 enum { UNTRACKED_NO = 1, UNTRACKED_ALL, UNTRACKED_NORMAL, V2, BRANCH = 8, NUL = 16, NO_RENAMES = 32 };
@@ -231,11 +234,96 @@ static SOURCE_COLD bool remember_origin(const char *origin, const char *key, con
     return !source_path_dirname(path, dir, sizeof(dir)) && remember_config_path(dir, value);
 }
 
+static SOURCE_COLD const char *track_branch(const source_buf *list, const char *remote, const char *merge) {
+    if (!remote || strncmp(merge, "refs/heads/", 11))
+        return NULL;
+    char ref[SOURCE_PATH_MAX];
+    const char *name = merge + 11;
+    if (strcmp(remote, ".")) {
+        char rule[SOURCE_PATH_MAX];
+        if ((size_t)snprintf(rule, sizeof(rule), "remote.%s.fetch\n+refs/heads/"
+                             "*:refs/remotes/%s/" "*", remote, remote) >= sizeof(rule) ||
+            source_word_index(rule, list->data) < 0 ||
+            (size_t)snprintf(ref, sizeof(ref), "refs/remotes/%s/%s", remote, name) >= sizeof(ref))
+            return NULL;
+        merge = ref;
+        name = ref + 13;
+    }
+    const char *path;
+    if (!source_refs_is_valid_branch_name(name) || !(path = remember(repo.common_dir, merge)) ||
+        source_read_symref_joined(repo.common_dir, merge, NULL, 0) ||
+        source_refs_is_ambiguous_name(repo.git_dir, repo.common_dir, cfg.hash_alg, name))
+        return NULL;
+    int rc = source_refs_resolve_ref(repo.git_dir, repo.common_dir, cfg.hash_alg, merge, &upstream_oid);
+    if (rc == SOURCE_ERR_NOTFOUND)
+        upstream_oid.len = 0;
+    else if (rc)
+        return NULL;
+    return path + strlen(path) - strlen(name);
+}
+
+static SOURCE_COLD __attribute__((noinline)) bool count_branches(history *h) {
+    commit *queue[4096];
+    size_t tail = 2;
+    bool linear = true, joined = false;
+    queue[0] = source_graph_commit(h, &head_oid);
+    queue[1] = source_graph_commit(h, &upstream_oid);
+    if (!queue[0] || !queue[1])
+        return false;
+    queue[0]->marks = POSITIVE;
+    queue[1]->marks = NEGATIVE;
+    for (size_t i = 0; i < tail; i++) {
+        commit *c = queue[i];
+        if (linear && joined && !c->loaded)
+            continue;
+        if (!source_graph_load(h, c))
+            return false;
+        linear &= c->count <= 1;
+        for (size_t j = 0; j < c->count; j++) {
+            commit *p = c->parents[j];
+            if ((p->marks & c->marks) == c->marks)
+                continue;
+            if (tail == sizeof(queue) / sizeof(*queue))
+                return false;
+            joined |= p->marks != 0;
+            p->marks |= c->marks;
+            queue[tail++] = p;
+        }
+    }
+    for (size_t i = 0; i < tail; i++) {
+        ahead += queue[i]->marks == POSITIVE;
+        behind += queue[i]->marks == NEGATIVE;
+    }
+    return true;
+}
+
+static SOURCE_COLD bool branch_status(source_buf *out, char end) {
+    if (!ahead && !behind && upstream_oid.len && !source_oid_eq(&head_oid, &upstream_oid)) {
+        for (const char *file = "shallow\0info/grafts\0"; *file; file += strlen(file) + 1) {
+            const char *path = remember(repo.common_dir, file);
+            if (!path || !access(path, F_OK))
+                return false;
+        }
+        history h = {0};
+        if (!head_oid.len || source_odb_prepare(&h.odb, repo.common_dir, cfg.hash_alg))
+            return false;
+        bool ok = source_graph_open(&h) && count_branches(&h);
+        source_graph_close(&h);
+        source_odb_close(&h.odb);
+        if (!ok)
+            return false;
+    }
+    return !source_buf_appendf(out, "# branch.upstream %s%c", tracking, end) &&
+           (!upstream_oid.len || !source_buf_appendf(out, "# branch.ab +%u -%u%c", ahead, behind, end));
+}
+
 static SOURCE_COLD bool parse_config(source_buf *list) {
     source_config_init(&cfg);
     untracked = UNTRACKED_NORMAL;
-    upstream = copies = false;
-    char merge_key[SOURCE_PATH_MAX + 16];
+    copies = false;
+    const char *remote = NULL, *merge = NULL;
+    char merge_key[SOURCE_PATH_MAX + 16], remote_key[SOURCE_PATH_MAX + 16];
+    snprintf(remote_key, sizeof(remote_key), "branch.%s.remote", branch);
     snprintf(merge_key, sizeof(merge_key), "branch.%s.merge", branch);
     default_order = true;
     const char *excludes = NULL;
@@ -262,8 +350,10 @@ static SOURCE_COLD bool parse_config(source_buf *list) {
             if (!strncmp(key, "filter.", 7) && value && *value &&
                 source_word_index(strrchr(key, '.') + 1, "clean\0smudge\0process\0") >= 0)
                 return false;
-            if (!strcmp(key, merge_key))
-                upstream = true;
+            if (!merge && !strcmp(key, merge_key))
+                merge = value ? value : "";
+            if (!strcmp(key, remote_key))
+                remote = value;
             if ((!strcmp(key, "diff.renames") || !strcmp(key, "status.renames")) && value &&
                 source_word_index_ci(value, "copy\0copies\0") >= 0)
                 copies = true;
@@ -310,6 +400,8 @@ static SOURCE_COLD bool parse_config(source_buf *list) {
         if (value)
             value[-1] = '\n';
     }
+    ahead = behind = 0;
+    tracking = merge ? track_branch(list, remote, merge) : "";
     return untracked && !cfg.sparse_checkout && !cfg.autocrlf && !cfg.has_fsmonitor &&
            !cfg.has_reftable && !attributes && (!excludes || !*excludes || remember_config_path(root, excludes));
 }
@@ -866,8 +958,9 @@ static bool render(char mode, source_buf *out) {
         if (mode & BRANCH) {
             char hex[65];
             source_oid_to_hex(&head_oid, hex);
-            if (upstream || source_buf_appendf(out, "# branch.oid %s%c# branch.head %s%c",
-                *hex ? hex : "(initial)", end, *branch ? branch : "(detached)", end))
+            if (source_buf_appendf(out, "# branch.oid %s%c# branch.head %s%c",
+                *hex ? hex : "(initial)", end, *branch ? branch : "(detached)", end) ||
+                (!tracking || (*tracking && !branch_status(out, end))))
                 return false;
         }
         mode &= 3;
@@ -911,7 +1004,7 @@ static bool render(char mode, source_buf *out) {
                 return false;
             continue;
         }
-        for (const unsigned char *s = (const unsigned char *)p->name; *s; s++)
+        for (const unsigned char *s = (const unsigned char *)p->name; end && *s; s++)
             if (*s <= 32 || *s >= 127 || *s == '"' || *s == '\\')
                 return false;
         const char prefix[] = {dirty[i]->x, dirty[i]->y, ' '};
@@ -1121,7 +1214,7 @@ static bool query(char mode, source_buf *out) {
     source_oid key;
     source_hash_ctx hash;
     source_hash_init(&hash, SOURCE_HASH_SHA256, false);
-    const char *identity[] = {raw_paths ? "status-v5-raw" : "status-v5", root, getenv("HOME"), getenv("XDG_CONFIG_HOME"),
+    const char *identity[] = {raw_paths ? "status-v6-raw" : "status-v6", root, getenv("HOME"), getenv("XDG_CONFIG_HOME"),
                               getenv("GIT_CONFIG_NOSYSTEM")};
     for (size_t i = 0; i < sizeof(identity) / sizeof(*identity); i++) {
         const char *s = identity[i] ? identity[i] : "";
@@ -1150,7 +1243,7 @@ static bool query(char mode, source_buf *out) {
     return ok;
 }
 
-static SOURCE_COLD int show_status(source_buf *out, bool json) {
+static SOURCE_COLD int show_status(source_buf *out, bool json, const char *path, bool nul) {
     source_buf escaped = {0};
     int rc = 1;
     if (json)
@@ -1160,9 +1253,14 @@ static SOURCE_COLD int show_status(source_buf *out, bool json) {
         size_t n = strlen(r);
         if (n < 4)
             goto done;
-        if (!json)
-            puts(r);
-        else {
+        if (!json) {
+            if (!path || source_path_is_within(path, r + 3)) {
+                if (nul)
+                    fwrite(r, 1, n + 1, stdout);
+                else
+                    puts(r);
+            }
+        } else {
             const char *comma = i ? "," : "";
             source_buf_reset(&escaped);
             source_json_append_escaped(&escaped, r + 3);
@@ -1222,7 +1320,7 @@ static SOURCE_COLD int run_diff(char **args, source_buf *out, bool names) {
 
 static SOURCE_COLD bool safe_config(void) {
     return !source_env_any("GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0GIT_ALTERNATE_OBJECT_DIRECTORIES\0GIT_ATTR_SOURCE\0GIT_CONFIG\0"
-                           "GIT_CONFIG_GLOBAL\0GIT_CONFIG_SYSTEM\0GIT_CONFIG_PARAMETERS\0") &&
+                           "GIT_CONFIG_GLOBAL\0GIT_CONFIG_SYSTEM\0GIT_CONFIG_PARAMETERS\0GIT_GRAFT_FILE\0GIT_SHALLOW_FILE\0") &&
            source_safe_config_keys(false);
 }
 
@@ -1355,8 +1453,10 @@ SOURCE_COLD int main(int argc, char **argv) {
         if (tree) goto delegate;
     }
 
-    char mode = 0, flags = 0;
-    bool short_form = false;
+    enum { SHORT = 64, V1 = 128 };
+    char mode = 0;
+    int flags = 0;
+    const char *path = NULL;
     const char *untracked_arg = NULL;
     if (diff) {
         if (getenv("GIT_GLOB_PATHSPECS"))
@@ -1371,27 +1471,38 @@ SOURCE_COLD int main(int argc, char **argv) {
             mode = 'u';
     } else {
         for (int j = 1; args[j]; j++) {
-            int opt = source_word_index(args[j], "--json\0-uno\0-uall\0-u\0-unormal\0"
+            if (!strcmp(args[j], "--")) {
+                path = args[j + 1];
+                if (json || (path && (args[j + 2] || !(flags & V1) ||
+                    ((mode != UNTRACKED_ALL && mode != UNTRACKED_NO) && strchr(path, '/')) ||
+                    strpbrk(path, ":*?[\\") || strstr(path, "..") || !source_path_is_safe(path, strlen(path)) ||
+                    getenv("GIT_ICASE_PATHSPECS"))))
+                    fast = false;
+                break;
+            }
+            int opt = source_word_index(args[j], "--json\0-uno\0-uall\0-unormal\0--untracked-files=no\0"
+                                                "--untracked-files=all\0--untracked-files=normal\0-u\0"
                                                 "--short\0-s\0--porcelain\0--porcelain=v1\0"
                                                 "--porcelain=v2\0--porcelain=2\0-b\0--branch\0-z\0--no-renames\0");
             if (opt < 0)
                 fast = false;
             else if (!opt)
                 json = true;
-            else if (opt <= 4) {
-                static const char modes[] = {UNTRACKED_NO, UNTRACKED_ALL, UNTRACKED_ALL, UNTRACKED_NORMAL};
+            else if (opt <= 7) {
+                static const char modes[] = {UNTRACKED_NO, UNTRACKED_ALL, UNTRACKED_NORMAL,
+                                             UNTRACKED_NO, UNTRACKED_ALL, UNTRACKED_NORMAL, UNTRACKED_ALL};
                 mode = modes[opt - 1];
                 untracked_arg = args[j];
-            } else if (opt <= 8)
-                short_form = true;
-            else {
-                static const char bits[] = {V2, V2, BRANCH, BRANCH, NUL, NO_RENAMES};
-                flags |= bits[opt - 9];
+            } else {
+                static const unsigned char bits[] = {SHORT, SHORT, V1, V1, V2, V2, BRANCH, BRANCH, NUL, NO_RENAMES};
+                flags |= bits[opt - 8];
             }
         }
-        if (flags && (!(flags & V2) || short_form || json))
+        int form = flags & (SHORT | V1 | V2);
+        flags &= V2 | BRANCH | NUL | NO_RENAMES;
+        if (flags && (json || (form != V2 && (form != V1 || (flags & BRANCH)))))
             fast = false;
-        mode |= flags;
+        mode |= (char)flags;
     }
     source_buf out = {0};
     if (json && !fast) {
@@ -1400,10 +1511,10 @@ SOURCE_COLD int main(int argc, char **argv) {
     }
     int result = -1;
     if (fast && !source_repo_env() && safe_config() && query(mode, &out)) {
-        if (flags || (mode == 'u' && out.len && out.data[out.len - 1] == '\n'))
+        if ((!path && (flags & (V2 | NUL))) || (mode == 'u' && out.len && out.data[out.len - 1] == '\n'))
             result = source_write_all(STDOUT_FILENO, out.data, out.len) ? 1 : 0;
         else
-            result = diff ? run_diff(args, &out, mode == 'l') : show_status(&out, json);
+            result = diff ? run_diff(args, &out, mode == 'l') : show_status(&out, json, path, flags & NUL);
     }
     source_buf_free(&out);
     if (result >= 0)
@@ -1412,7 +1523,7 @@ SOURCE_COLD int main(int argc, char **argv) {
         const char *v[] = {"status", "--porcelain=v1", "-z", untracked_arg, NULL};
         int rc = source_run_git_capture(NULL, v, false, &out);
         if (!rc)
-            rc = show_status(&out, true);
+            rc = show_status(&out, true, NULL, false);
         source_buf_free(&out);
         return rc;
     }
