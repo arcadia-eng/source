@@ -57,7 +57,7 @@ src remove ../wt-parser
 
 Run the example in a repository with at least one commit. It creates a worktree beside the repository, checks status and disk savings, then removes the example worktree.
 
-Keep `src` and `src-sync` together when you install a release archive. `src` runs worktree commands directly and starts `src-sync` for fetch, status, diff, switch, history, and lane commands.
+Install `src`, `src-sync`, and `src-net` together. Run `src` for all commands. It looks for both helpers beside itself, then in `../libexec/source/`.
 
 ## Commands
 
@@ -65,7 +65,8 @@ Keep `src` and `src-sync` together when you install a release archive. `src` run
 | --- | --- | --- |
 | Worktrees | `add`, `list`, `remove`, `prune`, `lock`, `unlock`, `move`, `repair` | Copy-on-write `add` and Git-compatible worktree management |
 | Diagnostics and storage | `doctor`, `include`, `dedupe`, `gc`, `attic` | Environment checks, ignored-file rules, block deduplication, and cleanup snapshots |
-| Sync and working tree | `fetch`, `status`, `diff`, `switch` | Coordinated fetch, live index status and diff, and copy-on-write branch switch via `src-sync` |
+| Network | `clone`, `fetch`, `push` | Copy a repository, download changes, or send commits to a remote with `src-net` |
+| Working tree | `status`, `diff`, `switch` | Check local changes or switch branches with `src-sync` |
 | History and lanes | `rev-list`, `log`, `merge-base`, `lane` | Native commit-graph walks and `src -C <dir> lane snapshot --base <ref> --json` via `src-sync` |
 
 - `src add --json` reports the new worktree's final commit in `checkout.head` and its hash algorithm in `checkout.algorithm`. Source omits `checkout` if it cannot verify `HEAD`.
@@ -74,7 +75,7 @@ Keep `src` and `src-sync` together when you install a release archive. `src` run
 - `src prune --dry-run` previews stale registrations. Source also prunes a missing worktree if its lock says exactly `initializing` and is over an hour old. Use `--expire=<time>` to change the cutoff. Use a different lock reason for offline worktrees.
 - `src gc --dry-run` shows which linked worktrees are eligible for cleanup. The default age is 24 hours.
 - `src gc --attic` saves eligible worktrees with local changes or unmerged commits before removal. It does not save ignored files. Restore a snapshot with `src attic restore <id>`, or remove it with `src attic drop <id>`.
-- `src fetch`, `src status`, `src diff`, `src switch`, `src rev-list`, `src log`, and `src merge-base` delegate unsupported flags or repository layouts to `git`.
+- `clone`, `fetch`, `push`, `status`, `diff`, `switch`, `rev-list`, `log`, and `merge-base` use Git for unsupported options or repository layouts.
 
 ## Benchmarks
 
@@ -97,6 +98,6 @@ Give each agent its own branch and worktree. Use `src add --no-include` to start
 
 ## Development
 
-Source uses C23 and system libraries. Run `make` at the repository root to build `bin/src` and `bin/src-sync`. Run `make size` and `make test` before you submit a pull request.
+Source uses C23 and system libraries. Run `make` at the repository root to build `bin/src`, `bin/src-sync`, and `bin/src-net`. Run `make size` and `make test` before you submit a pull request.
 
 [Report a security issue privately](https://github.com/arcadia-eng/source/security/advisories/new) | [MIT license](LICENSE)

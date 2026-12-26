@@ -21,7 +21,7 @@ function __src_needs_action
 end
 
 for name in src git-src
-    complete -c $name -n __src_subcommand -f -a 'add list remove prune lock unlock move repair doctor include dedupe gc attic fetch status diff switch rev-list log merge-base lane help version'
+    complete -c $name -n __src_subcommand -f -a 'add list remove prune lock unlock move repair doctor include dedupe gc attic clone fetch push status diff switch rev-list log merge-base lane help version'
     complete -c $name -n __src_subcommand -s C -x -a '(__fish_complete_directories)'
     complete -c $name -n __src_subcommand -s h -l help
     complete -c $name -n __src_subcommand -s V -l version
@@ -85,11 +85,21 @@ for name in src git-src
     complete -c $name -n '__src_subcommand attic' -s h -l help
     complete -c $name -n '__src_subcommand repair' -l relative-paths
     complete -c $name -n '__src_subcommand repair' -l no-relative-paths
-    complete -c $name -n '__src_subcommand fetch' -s q
-    complete -c $name -n '__src_subcommand fetch' -l quiet
+    complete -c $name -n '__src_subcommand clone fetch push' -s q -l quiet
+    complete -c $name -n '__src_subcommand clone fetch push' -l json
+    complete -c $name -n '__src_subcommand clone' -l bare
+    complete -c $name -n '__src_subcommand clone' -s n -l no-checkout
+    complete -c $name -n '__src_subcommand clone' -l single-branch
+    complete -c $name -n '__src_subcommand clone' -s b -l branch -x
+    complete -c $name -n '__src_subcommand fetch' -l tags
     complete -c $name -n '__src_subcommand fetch' -l no-tags
     complete -c $name -n '__src_subcommand fetch' -l no-write-fetch-head
-    complete -c $name -n '__src_subcommand fetch' -l json
+    complete -c $name -n '__src_subcommand push' -s n -l dry-run
+    complete -c $name -n '__src_subcommand push' -s u -l set-upstream
+    complete -c $name -n '__src_subcommand push' -l delete
+    complete -c $name -n '__src_subcommand push' -l atomic
+    complete -c $name -n '__src_subcommand push' -s f -l force
+    complete -c $name -n '__src_subcommand push' -l force-with-lease
     complete -c $name -n '__src_subcommand status' -s s
     complete -c $name -n '__src_subcommand status' -l short
     complete -c $name -n '__src_subcommand status' -l porcelain
