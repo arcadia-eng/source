@@ -22,7 +22,7 @@ static SOURCE_COLD void print_usage(void) {
     puts(
         "Run Arcadia Source as 'src' or 'arcadia source'. Bash and zsh have a 'source' builtin.\n"
         "usage: src [-C <dir>] <cmd> [args]\n"
-        "clone\0fetch\0push\0lane\0ls-remote\0switch\0status\0diff\0diff-tree\0rev-list\0log\0merge-base\0rev-parse\0"
+        "add|list|lock|unlock|move|remove|repair|prune|clone|fetch|push|ls-remote|switch|status|diff|diff-tree|include|doctor|dedupe|gc|attic\n"
         "add: --verify=stat|hash --[no-]include --require-cow --index-version=2|3|4 --json\n"
         "dedupe: --apply --json -q\n"
         "gc: -n --dry-run --older-than <dur> --attic --json | attic: list|restore|drop"
