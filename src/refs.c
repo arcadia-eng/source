@@ -115,18 +115,17 @@ static SOURCE_COLD int peel_to_commit(
         int rc = source_odb_read(odb, start_oid, &type, &raw, &len);
         if (rc) return rc;
         const uint8_t *p = raw;
-        if (type == SOURCE_OBJ_TAG) {
-            bool ok = source_refs_take_oid(odb, &p, &len, "object ", &target);
-            start_oid = &target;
-            free(raw);
-            if (!ok) return SOURCE_ERR_FORMAT;
-            continue;
-        }
-        bool ok = type == SOURCE_OBJ_COMMIT && source_refs_take_oid(odb, &p, &len, "tree ", tree_oid_out);
-        bool parent = ok && len >= 7 && !memcmp(p, "parent ", 7);
+        bool tag = type == SOURCE_OBJ_TAG;
+        bool ok = tag ? source_refs_take_oid(odb, &p, &len, "object ", &target)
+                      : type == SOURCE_OBJ_COMMIT && source_refs_take_oid(odb, &p, &len, "tree ", tree_oid_out);
+        bool parent = ok && !tag && len >= 7 && !memcmp(p, "parent ", 7);
         if (parent) ok = source_refs_take_oid(odb, &p, &len, "parent ", first_parent_out);
         free(raw);
         if (!ok) return SOURCE_ERR_FORMAT;
+        if (tag) {
+            start_oid = &target;
+            continue;
+        }
         if (has_parent_out) *has_parent_out = parent;
         if (commit_oid_out) *commit_oid_out = *start_oid;
         return SOURCE_OK;

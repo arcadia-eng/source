@@ -201,7 +201,9 @@ static enum result inspect(int fd, const char *name, size_t i) {
 }
 
 static enum result directory(char *dir, source_buf *extra, bool indexed) {
-    char path[SOURCE_PATH_MAX];
+    char record[SOURCE_PATH_MAX + 2];
+    memcpy(record, "./", 2);
+    char *path = record + 2;
     size_t prefix = strlen(dir);
     memcpy(path, dir, prefix);
     if (prefix) path[prefix++] = '/';
@@ -222,7 +224,7 @@ static enum result directory(char *dir, source_buf *extra, bool indexed) {
             break;
         }
         size_t n = strlen(name) + prefix;
-        if (n + 1 >= sizeof(path)) {
+        if (n + 1 >= SOURCE_PATH_MAX) {
             err = LIMIT;
             break;
         }
@@ -251,7 +253,7 @@ static enum result directory(char *dir, source_buf *extra, bool indexed) {
                 }
             }
         }
-        if (source_buf_append(extra, "./", 2) || source_buf_append(extra, path, n + 1)) err = UNAVAILABLE;
+        if (source_buf_append(extra, record, n + 3)) err = UNAVAILABLE;
     }
     closedir(d);
     return err;
@@ -305,25 +307,17 @@ static enum result compare_index(void) {
     if (g.index.has_root_tree && source_oid_eq(&g.tree, &g.index.root_tree_oid)) return KNOWN;
     source_odb odb;
     if (source_odb_open(&odb, g.repo.common_dir, g.alg)) return UNSUPPORTED;
-    int rc = source_tree_diff(&odb, &g.tree, g.index.has_root_tree ? &g.index.root_tree_oid : NULL,
-                              &g.index, &g.cached);
+    const source_oid *root = g.index.has_root_tree ? &g.index.root_tree_oid : NULL;
+    int rc = source_tree_diff(&odb, &g.tree, root, NULL, &g.cached);
     source_odb_close(&odb);
     if (rc) return UNSUPPORTED;
-    size_t i = 0, j = 0, count = 0;
-    while (i < g.cached.count || (!g.index.has_root_tree && j < g.index.count)) {
-        if (i == g.cached.count) {
-            g.raw_index = true;
-            break;
-        }
-        source_change *c = &g.cached.items[i++];
-        const source_index_entry *a = &c->before;
-        if (!g.index.has_root_tree && j < g.index.count) {
+    size_t j = 0, count = 0, entries = root ? 0 : g.index.count;
+    for (size_t i = 0; i < g.cached.count; i++) {
+        const source_index_entry *a = &g.cached.items[i].before;
+        if (j < entries) {
             const source_index_entry *b = &g.index.entries[j];
             int order = strcmp(a->path, b->path);
-            if (order > 0) {
-                g.raw_index = true;
-                break;
-            }
+            if (order > 0) break;
             if (!order) {
                 j++;
                 if (a->mode == b->mode && source_oid_eq(&a->oid, &b->oid)) continue;
@@ -335,6 +329,7 @@ static enum result compare_index(void) {
         }
         g.cached.items[count++].before.path = a->path;
     }
+    if (j < entries) g.raw_index = true;
     g.cached.count = count;
     return KNOWN;
 }
@@ -398,23 +393,22 @@ static enum result scan_worktree(bool first) {
     return err;
 }
 
+static enum result changes(const source_diff *diff, bool raw, const char *const *args) {
+    if (raw) return run(RAW, args);
+    for (size_t i = 0; i < diff->count; i++) {
+        enum result err = insert(diff->items[i].before.path);
+        if (err) return err;
+    }
+    return KNOWN;
+}
+
 static enum result read_set(source_buf *out, bool first) {
 #define DIFF "--raw", "-z", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "-C", "--find-copies-harder"
     static const char *const staged[] = {"diff", "--cached", "--no-color", DIFF, g.head, "--", NULL};
     static const char *const tree[] = {"diff-tree", "-r", DIFF, g.base, g.head, "--", NULL};
-    enum result err = KNOWN;
-    if (g.raw_tree) err = run(RAW, tree);
-    else {
-        for (size_t i = 0; !err && i < g.diff.count; i++)
-            err = insert(g.diff.items[i].after.path);
-    }
-    if (err) return err;
-    err = scan_worktree(first);
-    if (err) return err;
-    if (g.raw_index) err = run(RAW, staged);
-    else {
-        for (size_t i = 0; !err && i < g.cached.count; i++) err = insert(g.cached.items[i].before.path);
-    }
+    enum result err = changes(&g.diff, g.raw_tree, tree);
+    if (!err) err = scan_worktree(first);
+    if (!err) err = changes(&g.cached, g.raw_index, staged);
     if (err) return err;
     qsort(g.name, g.count, sizeof(char *), cmp);
     if (source_buf_appendf(out, "{\"state\":\"known\",\"base\":\"%s\",\"head\":\"%s\",\"paths\":[", g.base, g.head) ||
@@ -448,7 +442,7 @@ static enum result check_base(const char *base, const source_oid *head) {
             source_joined_stat(g.repo.common_dir, "info/grafts", NULL, false)) err = run(ANCESTOR, ancestor);
         source_oid from;
         g.raw_tree = err || g.complex || source_refs_commit_tree(&odb, &oid, &from, NULL, NULL) ||
-                source_tree_diff(&odb, &from, &g.tree, &g.index, &g.diff);
+                source_tree_diff(&odb, &from, &g.tree, NULL, &g.diff);
         for (size_t i = 0; !g.raw_tree && i < g.diff.count; i++) {
             source_change *c = &g.diff.items[i];
             g.raw_tree = !S_ISREG(c->before.mode) || (c->after.mode && !S_ISREG(c->after.mode));
