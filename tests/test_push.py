@@ -216,12 +216,27 @@ def exercise(src, root, fmt, server=None, other=None):
         private = git(repo, "commit-tree", "HEAD^{tree}", "-m", "private")
         git(repo, "update-ref", "refs/heads/private", private)
         git(repo, "repack", "-adq")
+        global_config = root / ".gitconfig"
+        global_config.write_text('[include]\n path = missing\n')
+        with config.open("a") as f:
+            f.write(f'[includeIf "gitdir:{repo.resolve()}/"]\n path = ../../local\n')
+        local = root / "local"
+        local.write_text('[hook "check"]\n event = pre-push\n')
+        guard = root / "guard"
+        guard.mkdir()
+        script(guard / "git", 'test "$1" = push && exit 99\n')
+        push("origin", "main", path=str(guard), status=99)
+        assert not git(remote, "for-each-ref")
+        local.write_text("[user]\n name = Test\n")
     before = config.read_bytes()
     push("--dry-run", "-u", "origin", "main")
     assert config.read_bytes() == before and not git(remote, "for-each-ref")
     push("-u", "origin", "main")
     assert tip(remote) == tip(repo, "origin/main") == base
     if not server:
+        assert git(repo, "config", "--get", "user.name") == "Test"
+        push()
+        global_config.unlink()
         assert subprocess.run(["git", "-C", remote, "cat-file", "-e", private]).returncode == 1
     else:
         assert server.clients[-2] == server.clients[-1]
@@ -270,6 +285,8 @@ def exercise(src, root, fmt, server=None, other=None):
     push("--all", "origin", "main", status=128)
     push("--all", "--tags", status=128)
     push("--all")
+    if not server:
+        git(repo, "config", "--unset", f"includeIf.gitdir:{repo.resolve()}/.path")
     assert tip(remote) == tip(remote, "nested/loose") == tip(repo, "origin/nested/loose") == new
     assert not git(remote, "for-each-ref", "refs/tags/local-only")
     git(remote, "tag", "nested/loose", new)
