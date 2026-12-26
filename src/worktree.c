@@ -129,25 +129,21 @@ static SOURCE_WT_COLD int resolve_common_dir(const char *git_dir, char *common_o
 }
 
 static SOURCE_WT_COLD size_t ceiling_prefix_len(const char *cur, char *ent) {
-    const char *env = source_getenv_nonempty("GIT_CEILING_DIRECTORIES");
-    if (env == NULL) {
-        return 0;
-    }
+    const char *p = getenv("GIT_CEILING_DIRECTORIES");
     size_t best = 0;
     bool resolve_symlinks = true;
-    const char *p = env;
-    for (;;) {
+    while (p != NULL) {
         size_t elen = strcspn(p, ":");
         if (elen == 0) {
             resolve_symlinks = false;
         } else if (p[0] == '/' && elen < SOURCE_PATH_MAX) {
             memcpy(ent, p, elen);
             ent[elen] = '\0';
-            ent[source_path_trim_len(ent)] = '\0';
-            if (resolve_symlinks) {
-                (void)source_path_realpath(ent, ent, SOURCE_PATH_MAX);
-            }
             size_t nlen = source_path_trim_len(ent);
+            ent[nlen] = '\0';
+            if (resolve_symlinks && source_path_realpath(ent, ent, SOURCE_PATH_MAX) == SOURCE_OK) {
+                nlen = strlen(ent);
+            }
             if (nlen > best && source_path_is_within(ent, cur) && cur[nlen] != '\0') {
                 best = nlen;
             }
@@ -173,48 +169,40 @@ SOURCE_WT_COLD int source_repo_discover(const char *start_dir, source_repo *repo
         return SOURCE_ERR_IO;
     }
     size_t ceil_len = ceiling_prefix_len(cur, dotgit);
-    const char *across_env = source_getenv_nonempty("GIT_DISCOVERY_ACROSS_FILESYSTEM");
-    bool across_fs = across_env != NULL && source_config_parse_bool(across_env, false);
-    struct stat cur_st;
-    bool have_dev = !across_fs && stat(cur, &cur_st) == 0;
-    dev_t start_dev = have_dev ? cur_st.st_dev : 0;
+    const char *across_env = getenv("GIT_DISCOVERY_ACROSS_FILESYSTEM");
+    bool across_fs = across_env != NULL && source_parse_git_bool(across_env, false) > 0;
+    struct stat st;
+    bool have_dev = !across_fs && stat(cur, &st) == 0;
+    dev_t start_dev = have_dev ? st.st_dev : 0;
 
     for (;;) {
-        const char *found_gd = NULL;
-        if (source_path_join(dotgit, SOURCE_PATH_MAX, cur, ".git") == SOURCE_OK) {
-            struct stat st;
-            if (stat(dotgit, &st) == 0) {
-                if (S_ISDIR(st.st_mode) && is_git_dir(dotgit)) {
-                    found_gd = dotgit;
-                } else if (S_ISREG(st.st_mode)) {
-                    int gr = source_read_dotgit_gitdir(cur, dotgit, SOURCE_PATH_MAX);
-                    if (gr < 0) {
-                        return SOURCE_ERR_FORMAT;
-                    }
-                    if (gr > 0) {
-                        found_gd = dotgit;
-                    }
-                }
-                if (found_gd != NULL) {
-                    source_copy_cstr(repo->top_level, sizeof(repo->top_level), cur);
+        int found = 0;
+        if (source_path_join(dotgit, SOURCE_PATH_MAX, cur, ".git") == SOURCE_OK && stat(dotgit, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                found = is_git_dir(dotgit);
+            } else if (S_ISREG(st.st_mode)) {
+                found = source_read_dotgit_gitdir(cur, dotgit, SOURCE_PATH_MAX);
+                if (found < 0) {
+                    return SOURCE_ERR_FORMAT;
                 }
             }
         }
-        if (found_gd == NULL && is_git_dir(cur)) {
+        if (found > 0) {
+            source_copy_cstr(repo->top_level, sizeof(repo->top_level), cur);
+        } else if (is_git_dir(cur)) {
             repo->is_bare = true;
-            found_gd = cur;
-        }
-        if (found_gd != NULL) {
-            if (source_path_realpath(found_gd, repo->git_dir, sizeof(repo->git_dir)) != SOURCE_OK) {
-                return SOURCE_ERR_IO;
+            dotgit = cur;
+        } else {
+            if (!source_path_step_parent(cur, SOURCE_PATH_MAX) || strlen(cur) <= ceil_len ||
+                (have_dev && (stat(cur, &st) != 0 || st.st_dev != start_dev))) {
+                break;
             }
-            return resolve_common_dir(repo->git_dir, repo->common_dir, sizeof(repo->common_dir));
+            continue;
         }
-        if (!source_path_step_parent(cur, SOURCE_PATH_MAX) ||
-            (ceil_len > 0 && strlen(cur) <= ceil_len) ||
-            (have_dev && (stat(cur, &cur_st) != 0 || cur_st.st_dev != start_dev))) {
-            break;
+        if (source_path_realpath(dotgit, repo->git_dir, SOURCE_PATH_MAX) != SOURCE_OK) {
+            return SOURCE_ERR_IO;
         }
+        return resolve_common_dir(repo->git_dir, repo->common_dir, sizeof(repo->common_dir));
     }
     repo->git_dir[0] = '\0';
     repo->common_dir[0] = '\0';
