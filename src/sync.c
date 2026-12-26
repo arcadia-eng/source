@@ -6,7 +6,7 @@
 #include "config.h"
 #include "sync.h"
 #include "fetch_refs.h"
-#include "net.h"
+#include "push.h"
 #include "pack_index.h"
 #include "util.h"
 #include <errno.h>
@@ -46,7 +46,7 @@ typedef struct {
 static source_repo repo;
 static source_hash_alg alg;
 static source_net_url endpoint;
-static source_net_conn *conn;
+static source_packet_reader reader;
 static source_odb odb;
 static source_fetch_ref_update *updates;
 static size_t count, capacity;
@@ -57,7 +57,7 @@ static char *remote, *url, *mapping, *merge_ref, *head, *result_path;
 static char **fetch_args;
 static enum { FOLLOW_TAGS, NO_TAGS, ALL_TAGS } tag_mode;
 static bool no_write, json, quiet, log_refs;
-static int lock_fd, head_fd, peer;
+static int lock_fd, head_fd;
 static uint64_t start;
 static source_arena arena;
 static source_buf request, result;
@@ -82,15 +82,14 @@ static char *str(const char *fmt, ...) {
     return s;
 }
 static bool eq(const char *a, const char *b) { return a && b && !strcmp(a, b); }
-static char *runtime_dir(void) {
+static bool runtime_dir(char *dir, size_t cap) {
     const char *base = source_getenv_nonempty("XDG_RUNTIME_DIR");
     if (!base)
         base = getenv("TMPDIR");
     if (!base || *base != '/' ||
         strlen(base) + 76 >= sizeof(((struct sockaddr_un *)0)->sun_path))
         base = "/tmp";
-    char *dir = str("%s/source-%u", base, (unsigned)getuid());
-    return source_private_dir(dir, getuid()) ? dir : NULL;
+    return (size_t)snprintf(dir, cap, "%s/source-%u", base, (unsigned)getuid()) < cap && source_private_dir(dir, getuid());
 }
 static bool lock_head(void) {
     if (no_write)
@@ -135,34 +134,47 @@ static bool shell_entry(const char *entry) {
 static char *branch_remote, *spec;
 static bool custom_ssh;
 
-static bool config_file(const char *path, const char *current, source_hash_ctx *key) {
-    uint8_t *raw;
-    size_t len;
-    int rc = source_read_entire_file(path, &raw, &len);
-    if (rc) return rc == SOURCE_ERR_NOTFOUND;
-    hash_text(key, (char *)raw);
-    char *data = source_arena_strndup(&arena, (char *)raw, len);
-    free(raw);
-    if (!data || strlen(data) != len) return false;
-    char *save, *section = "", *subsection = NULL;
-    for (char *p = strtok_r(data, "\n", &save); p; p = strtok_r(NULL, "\n", &save)) {
-        p += strspn(p, " \t");
+typedef struct {
+    source_arena *storage;
+    source_hash_ctx *fetch_key;
+    const char *name, *branch;
+    char *address;
+    source_hash_alg format;
+} remote_config;
+
+static bool config_lines(remote_config *cfg, char *data, const char *raw, FILE *out) {
+    char *section = "", *subsection = NULL, *rest = data;
+    const char *keep = raw;
+    while (rest && *rest) {
+        char *start_line = rest;
+        rest = strchr(start_line, '\n');
+        if (rest) *rest++ = 0;
+        if ((unsigned char)*start_line == 0xef) return false;
+        char *p = start_line + strspn(start_line, " \t");
         source_trim_ws_end(p);
         if (!*p || *p == '#' || *p == ';') continue;
         if (p[strlen(p) - 1] == '\\') return false;
         if (*p == '[') {
             section = ++p;
-            p += strcspn(p, " \t]");
-            if (!*p || strchr(section, ']') == NULL || memchr(section, '.', (size_t)(p - section))) return false;
-            subsection = strchr(p, '"');
-            if (subsection) {
-                char *end = strchr(++subsection, '"');
-                if (!end) return false;
-                *end = 0;
+            char *end = strchr(p, ']');
+            if (!end) return false;
+            char tail = end[1 + strspn(end + 1, " \t")];
+            if (tail && tail != '#' && tail != ';') return false;
+            *end = 0;
+            p += strcspn(p, " \t.");
+            if (*p == '.') return false;
+            if (*p) *p++ = 0;
+            subsection = NULL;
+            p += strspn(p, " \t");
+            if (*p) {
+                if (*p != '"') return false;
+                subsection = ++p;
+                char *quote = strchr(p, '"');
+                if (!quote || quote[1]) return false;
+                *quote = 0;
             }
-            *p = 0;
-            if (source_word_index_ci(section, "include\0includeif\0url\0http\0protocol\0submodule\0") >= 0)
-                return false;
+            if (source_word_index_ci(section, "include\0includeif\0url\0http\0protocol\0submodule\0") >= 0 ||
+                (!cfg->fetch_key && source_word_index_ci(section, "hook\0push\0") >= 0)) return false;
             continue;
         }
         char *value = strchr(p, '=');
@@ -171,30 +183,142 @@ static bool config_file(const char *path, const char *current, source_hash_ctx *
             source_trim_ws_end(p);
             value += strspn(value, " \t");
         } else value = "true";
-        if (source_str_eq_ci(section, "remote") && eq(subsection, remote)) {
+        if (!cfg->fetch_key && source_word_index_ci(p, "hookspath\0refstorage\0worktreeconfig\0pushurl\0receivepack\0mirror\0"
+                                                "push\0pushdefault\0pushremote\0sshcommand\0") >= 0) return false;
+        if (source_str_eq_ci(section, "remote") && eq(subsection, cfg->name)) {
             if (strpbrk(value, "\\\"#;")) return false;
             if (source_str_eq_ci(p, "url")) {
-                if (url) return false;
-                url = value;
-            } else if (source_str_eq_ci(p, "fetch")) {
+                if (cfg->address || !*value) return false;
+                cfg->address = value;
+            } else if (!cfg->fetch_key) continue;
+            else if (source_str_eq_ci(p, "fetch")) {
                 if (spec) return false;
                 spec = value + (*value == '+');
             } else if (source_str_eq_ci(p, "tagopt") && eq(value, "--no-tags")) {
                 if (tag_mode == FOLLOW_TAGS) tag_mode = NO_TAGS;
             } else if (!source_str_eq_ci(p, "pushurl")) return false;
-        } else if (source_str_eq_ci(section, "branch") && eq(subsection, current)) {
-            if (source_str_eq_ci(p, "remote")) branch_remote = value;
-            if (source_str_eq_ci(p, "merge")) merge_ref = value;
+        } else if (source_str_eq_ci(section, "branch") && eq(subsection, cfg->branch)) {
+            int k = source_word_index_ci(p, "remote\0merge\0");
+            if (out && k >= 0) {
+                size_t n = (size_t)(raw + (start_line - data) - keep);
+                if (fwrite(keep, 1, n, out) != n) return false;
+                keep = raw + (rest ? rest - data : (ptrdiff_t)strlen(raw));
+            } else if (k == 0) branch_remote = value;
+            else if (k == 1) merge_ref = value;
         } else if (source_str_eq_ci(section, "extensions")) {
-            if (source_str_eq_ci(p, "objectformat") && eq(value, "sha256")) alg = SOURCE_HASH_SHA256;
+            if (source_str_eq_ci(p, "objectformat") && eq(value, "sha256")) cfg->format = SOURCE_HASH_SHA256;
             else if (!source_str_eq_ci(p, "refstorage") || !eq(value, "files")) return false;
-        } else if (source_str_eq_ci(section, "fetch") && source_parse_git_bool(value, false)) return false;
+        } else if (!cfg->fetch_key) continue;
+        else if (source_str_eq_ci(section, "fetch") && source_parse_git_bool(value, false)) return false;
         else if (source_str_eq_ci(section, "core")) {
             if (source_str_eq_ci(p, "sshcommand")) custom_ssh = true;
             if (source_str_eq_ci(p, "logallrefupdates")) log_refs = source_parse_git_bool(value, false) != 0;
         }
     }
+    return !out || fputs(keep, out) >= 0;
+}
+
+static bool config_file(remote_config *cfg, const char *path, FILE *out) {
+    uint8_t *raw;
+    size_t len;
+    int rc = source_read_entire_file(path, &raw, &len);
+    if (rc) return !out && rc == SOURCE_ERR_NOTFOUND;
+    if (cfg->fetch_key) hash_text(cfg->fetch_key, (char *)raw);
+    char *data = out ? source_strdup_n((char *)raw, len) : source_arena_strndup(cfg->storage, (char *)raw, len);
+    bool ok = data && strlen(data) == len && config_lines(cfg, data, (char *)raw, out);
+    if (out) free(data);
+    free(raw);
+    return ok;
+}
+
+static bool read_config(remote_config *cfg, const char *dir) {
+    const char *system = getenv("GIT_CONFIG_SYSTEM"), *global = getenv("GIT_CONFIG_GLOBAL"), *home = getenv("HOME");
+    const char *nosys = getenv("GIT_CONFIG_NOSYSTEM");
+    char buf[SOURCE_PATH_MAX];
+    cfg->format = SOURCE_HASH_SHA1;
+    if ((!nosys || !source_config_parse_bool(nosys, false)) &&
+        !config_file(cfg, system ? system : "/etc/gitconfig", NULL)) return false;
+    if (global) {
+        if (!config_file(cfg, global, NULL)) return false;
+    } else if ((source_xdg_git_path("config", buf, sizeof buf) && !config_file(cfg, buf, NULL)) ||
+               (home && (source_path_join(buf, sizeof buf, home, ".gitconfig") || !config_file(cfg, buf, NULL)))) return false;
+    return !source_path_join(buf, sizeof buf, dir, "config") && config_file(cfg, buf, NULL);
+}
+
+bool source_push_prepare(source_push_remote *target) {
+    source_repo *r = &target->repo;
+    char path[SOURCE_PATH_MAX];
+    remote_config cfg = {.storage = &target->storage, .name = target->name};
+    if (source_repo_env() || source_env_any("GIT_CONFIG\0GIT_CONFIG_PARAMETERS\0GIT_CONFIG_COUNT\0GIT_SSH\0GIT_SSH_COMMAND\0"
+            "GIT_OBJECT_DIRECTORY\0GIT_NAMESPACE\0GIT_ALLOW_PROTOCOL\0GIT_PROTOCOL_FROM_USER\0") ||
+        source_repo_discover(NULL, r) || source_path_join(path, sizeof path, r->common_dir, "hooks/pre-push") ||
+        !access(path, X_OK) || (errno != ENOENT && errno != EACCES) || !read_config(&cfg, r->common_dir)) return false;
+    target->alg = cfg.format;
+    if (cfg.address) {
+        if (!source_refs_is_valid_branch_name(target->name)) return false;
+    } else {
+        if (!strpbrk(target->name, ":/")) return false;
+        target->name = NULL;
+    }
+    if (source_net_parse_url(cfg.address ? cfg.address : cfg.name, &target->url)) return false;
+    target->url.receive_pack = true;
+    if (target->url.scheme == SOURCE_NET_SSH) {
+        if (!runtime_dir(path, sizeof path) || source_path_join(target->control, sizeof target->control, path, "ssh-%C"))
+            return false;
+    }
     return true;
+}
+
+static bool prune_tracking(FILE *out, const char *path, const char *tracking) {
+    FILE *in = fopen(path, "r");
+    if (!in) return false;
+    size_t n = strlen(tracking);
+    bool skip = false;
+    char *text = NULL;
+    size_t cap = 0;
+    ssize_t len;
+    while ((len = getline(&text, &cap, in)) > 0) {
+        if (strlen(text) != (size_t)len) break;
+        if (skip && *text == '^') continue;
+        char *ref = strchr(text, ' ');
+        skip = ref && !strncmp(ref + 1, tracking, n) && (!ref[n + 1] || ref[n + 1] == '\n');
+        if (!skip && fputs(text, out) < 0) break;
+    }
+    bool ok = len < 0 && feof(in) && !ferror(in);
+    free(text);
+    fclose(in);
+    return ok;
+}
+
+static bool rewrite(source_push_remote *target, const char *tracking, const char *branch, const char *merge) {
+    source_ref_lock lock = {0};
+    if (source_refs_stage(&lock, target->repo.common_dir, branch ? "config" : "packed-refs", NULL, 0)) return false;
+    FILE *out = fopen(lock.lock.data, "w");
+    struct stat st;
+    bool ok = out && !lstat(lock.path, &st) && S_ISREG(st.st_mode) && !fchmod(fileno(out), st.st_mode & 0777);
+    if (ok && branch) {
+        remote_config cfg = {.branch = branch};
+        ok = config_file(&cfg, lock.path, out) &&
+             fprintf(out, "\n[branch \"%s\"]\n\tremote = %s\n\tmerge = \"%s\"\n", branch, target->name, merge) > 0;
+    } else if (ok) ok = prune_tracking(out, lock.path, tracking);
+    if (ok && (fflush(out) || fsync(fileno(out)))) ok = false;
+    if (out && fclose(out)) ok = false;
+    return !source_refs_finish(&lock, ok) && ok;
+}
+
+bool source_push_track(source_push_remote *target, const char *tracking, const source_oid *tip,
+                       const char *branch, const char *merge) {
+    if (!*tracking) return true;
+    const char *dir = target->repo.common_dir;
+    if (!source_oid_is_zero(tip))
+        return !source_refs_write_branch(dir, tracking, tip, true) && (!branch || rewrite(target, tracking, branch, merge));
+    source_ref_lock lock = {0};
+    if (source_refs_has_df_conflict(dir, tracking) || source_refs_stage(&lock, dir, tracking, NULL, 0)) return false;
+    int rc = source_scan_packed_refs(dir, tracking, 0, (int)target->alg, NULL);
+    bool ok = (rc == SOURCE_ERR_NOTFOUND || (!rc && rewrite(target, tracking, NULL, NULL))) &&
+              (!unlink(lock.path) || errno == ENOENT);
+    source_refs_finish(&lock, false);
+    return ok;
 }
 
 static bool configure(char *key) {
@@ -208,17 +332,12 @@ static bool configure(char *key) {
     for (char **e = environ; *e; e++) if (!shell_entry(*e)) hash_text(&ctx, *e);
     hash_text(&ctx, repo.common_dir);
     hash_text(&ctx, remote);
-    alg = SOURCE_HASH_SHA1;
-    char buf[SOURCE_PATH_MAX], current[512] = {0};
-    source_read_head_symref(repo.git_dir, current, sizeof(current), NULL, 0);
-    const char *system = getenv("GIT_CONFIG_SYSTEM"), *global = getenv("GIT_CONFIG_GLOBAL"), *home = getenv("HOME");
-    if (!getenv("GIT_CONFIG_NOSYSTEM") &&
-        !config_file(system ? system : "/etc/gitconfig", current, &ctx)) return false;
-    if (global) {
-        if (!config_file(global, current, &ctx)) return false;
-    } else if ((source_xdg_git_path("config", buf, sizeof(buf)) && !config_file(buf, current, &ctx)) ||
-               (home && !config_file(str("%s/.gitconfig", home), current, &ctx))) return false;
-    if (!config_file(str("%s/config", repo.common_dir), current, &ctx)) return false;
+    char current[512] = {0};
+    source_read_head_symref(repo.git_dir, current, sizeof current, NULL, 0);
+    remote_config cfg = {.storage = &arena, .fetch_key = &ctx, .name = remote, .branch = current};
+    if (!read_config(&cfg, repo.common_dir)) return false;
+    alg = cfg.format;
+    url = cfg.address;
     if (!eq(branch_remote, remote)) merge_ref = NULL;
     if (url) {
         if (!spec || strncmp(spec, "refs/heads/", 11)) return false;
@@ -265,10 +384,10 @@ static int save_advert(void *ctx, const uint8_t *data, size_t size) {
 }
 
 static bool exchange(int fd, source_buf *advert) {
-    if (!conn) {
-        if (source_net_connect(&conn, &endpoint, NULL, TIMEOUT)) return false;
+    if (!reader.conn) {
+        if (source_net_connect(&reader.conn, &endpoint, NULL, TIMEOUT)) return false;
         source_buf_reset(advert);
-        if (source_net_http(conn, NULL, save_advert, advert, TIMEOUT)) return false;
+        if (source_net_http(reader.conn, NULL, save_advert, advert, TIMEOUT)) return false;
     }
     if (!advert->len || frame(&fd, (uint8_t *)advert->data, advert->len) || frame(&fd, NULL, 0)) return false;
     size_t n;
@@ -276,7 +395,7 @@ static bool exchange(int fd, source_buf *advert) {
         source_buf_reset(&request);
         if (n > 67108864 || source_buf_reserve(&request, n) || !receive(fd, request.data, n)) return false;
         request.len = n;
-        if (source_net_http(conn, &request, frame, &fd, TIMEOUT) || frame(&fd, NULL, 0)) return false;
+        if (source_net_http(reader.conn, &request, frame, &fd, TIMEOUT) || frame(&fd, NULL, 0)) return false;
     }
     return true;
 }
@@ -303,41 +422,51 @@ static void serve(int listener, const char *dir, const char *path,
         if (fd < 0)
             break;
         if (source_peer_ok(fd) && !exchange(fd, &advert)) {
-            source_net_close(conn);
-            conn = NULL;
+            source_net_close(reader.conn);
+            reader.conn = NULL;
         }
         close(fd);
     }
     close(guard);
-    source_net_close(conn);
+    source_net_close(reader.conn);
 }
 
 static bool connect_remote(const char *key) {
-    char *dir = runtime_dir();
-    if (!dir) return false;
+    char dir[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    if (!runtime_dir(dir, sizeof dir)) return false;
     if (endpoint.scheme > SOURCE_NET_HTTPS)
-        return !source_net_connect(&conn, &endpoint, str("%s/ssh-%.32s", dir, key), TIMEOUT);
-    peer = source_service_connect(dir, str("fetch-%.24s", key), serve);
-    return peer >= 0;
+        return !source_net_connect(&reader.conn, &endpoint, str("%s/ssh-%.32s", dir, key), TIMEOUT);
+    reader.peer = source_service_connect(dir, str("fetch-%.24s", key), serve);
+    return reader.peer >= 0;
 }
 
-static size_t pos, end;
-static uint8_t input[32768];
+static int collect(void *ctx, const uint8_t *data, size_t size) {
+    return source_buf_append(ctx, data, size);
+}
 
-static bool take(void *dst, size_t n) {
+bool source_receive_request(source_packet_reader *r, const source_buf *post, int timeout_ms) {
+    source_buf_reset(&r->body);
+    if (source_net_http(r->conn, post, collect, &r->body, timeout_ms)) return false;
+    r->pos = 0;
+    r->end = r->body.len;
+    return r->end != 0;
+}
+
+static bool take(source_packet_reader *r, void *dst, size_t n) {
     while (n) {
-        if (pos == end) {
-            pos = 0;
-            if (conn) {
-                ssize_t got = source_net_stream_read(conn, input, sizeof(input), TIMEOUT);
+        if (r->pos == r->end) {
+            r->pos = 0;
+            if (r->body.data) return false;
+            if (r->conn) {
+                ssize_t got = source_net_stream_read(r->conn, r->input, sizeof r->input, TIMEOUT);
                 if (got <= 0) return false;
-                end = (size_t)got;
-            } else if (!receive(peer, &end, sizeof(end)) || !end || end > sizeof(input) || !receive(peer, input, end))
-                return false;
+                r->end = (size_t)got;
+            } else if (!receive(r->peer, &r->end, sizeof r->end) || !r->end || r->end > sizeof r->input ||
+                       !receive(r->peer, r->input, r->end)) return false;
         }
-        size_t part = end - pos < n ? end - pos : n;
-        memcpy(dst, input + pos, part);
-        pos += part;
+        size_t part = r->end - r->pos < n ? r->end - r->pos : n;
+        memcpy(dst, (r->body.data ? r->body.data : r->input) + r->pos, part);
+        r->pos += part;
         n -= part;
         dst = (char *)dst + part;
     }
@@ -346,17 +475,23 @@ static bool take(void *dst, size_t n) {
 
 static bool response_end(void) {
     size_t n;
-    return conn || (pos == end && receive(peer, &n, sizeof(n)) && !n);
+    return reader.conn || (reader.pos == reader.end && receive(reader.peer, &n, sizeof(n)) && !n);
+}
+
+int source_read_packet(source_packet_reader *r, char *data) {
+    char h[5] = {0};
+    if (!take(r, h, 4) || strspn(h, "0123456789abcdefABCDEF") != 4) return -1;
+    int n = (int)strtol(h, NULL, 16);
+    if (n <= 2) return n;
+    if (n <= 4 || n > 65520 || !take(r, data, (size_t)n - 4)) return -1;
+    data[n - 4] = 0;
+    return n;
 }
 
 static char line[65521];
 static int packet(bool binary) {
-    char h[5] = {0};
-    if (!take(h, 4) || strspn(h, "0123456789abcdefABCDEF") != 4) return -1;
-    int n = (int)strtol(h, NULL, 16);
-    if (n <= 2) return n;
-    if (n <= 4 || n > 65520 || !take(line, (size_t)n - 4)) return -1;
-    if (!binary) {
+    int n = source_read_packet(&reader, line);
+    if (!binary && n > 4) {
         int len = n - 4;
         if (line[len - 1] == '\n') len--;
         line[len] = 0;
@@ -400,8 +535,8 @@ static void command(const char *name) {
 
 static bool send_command(void) {
     if (source_buf_append_str(&request, "0000")) return false;
-    if (conn) return !source_net_stream_write(conn, request.data, request.len, TIMEOUT);
-    return !frame(&peer, (uint8_t *)request.data, request.len);
+    if (reader.conn) return !source_net_stream_write(reader.conn, request.data, request.len, TIMEOUT);
+    return !frame(&reader.peer, (uint8_t *)request.data, request.len);
 }
 
 static bool listed(const advertised *ref, bool store_tag) {
@@ -696,12 +831,12 @@ static int run(int argc, char **argv) {
 }
 
 int source_fetch_main(int argc, char **argv) {
-    lock_fd = head_fd = peer = -1;
+    lock_fd = head_fd = reader.peer = -1;
     arena.default_block_size = 4096;
     int status = run(argc, argv);
     if (head_fd >= 0) close(head_fd);
-    if (peer >= 0) close(peer);
-    source_net_close(conn);
+    if (reader.peer >= 0) close(reader.peer);
+    source_net_close(reader.conn);
     if (odb.objects_dir[0]) source_odb_close(&odb);
     source_buf_free(&request);
     source_buf_free(&result);

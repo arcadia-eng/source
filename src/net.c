@@ -26,6 +26,7 @@
 
 struct source_net_conn {
     source_net_url url;
+    const char *service;
     source_buf auth, credentials;
     char redirected[SOURCE_PATH_MAX];
     bool approved;
@@ -34,7 +35,7 @@ struct source_net_conn {
     void *tls;
     short want;
     double until;
-    bool reused;
+    bool reused, finished;
 };
 
 static bool copy_part(char *out, size_t cap, const char *start, const char *end) {
@@ -406,6 +407,8 @@ static int open_http(source_net_conn *c, const source_net_url *u) {
     return SOURCE_OK;
 }
 
+static const char receive_pack[] = "git-receive-pack";
+
 static int spawn_stream(source_net_conn *c, const char *control) {
     const source_net_url *u = &c->url;
     int pair[2];
@@ -415,19 +418,20 @@ static int spawn_stream(source_net_conn *c, const char *control) {
         if (!c->child) {
             close(pair[0]);
             if (setpgid(0, 0) || dup2(pair[1], STDIN_FILENO) < 0 || dup2(pair[1], STDOUT_FILENO) < 0 ||
-                setenv("GIT_PROTOCOL", "version=2", 1)) _exit(127);
+                (u->receive_pack ? unsetenv("GIT_PROTOCOL") : setenv("GIT_PROTOCOL", "version=2", 1))) _exit(127);
             if (pair[1] > STDOUT_FILENO) close(pair[1]);
             if (u->scheme == SOURCE_NET_LOCAL) {
-                execlp("git-upload-pack", "git-upload-pack", u->path, (char *)NULL);
+                execlp(u->receive_pack ? "/usr/bin/git-receive-pack" : c->service, c->service, u->path, (char *)NULL);
                 _exit(127);
             }
             char host[384], command[SOURCE_PATH_MAX + 32], option[SOURCE_PATH_MAX + 16];
             snprintf(host, sizeof host, "%s%s%s", u->user, *u->user ? "@" : "", u->host);
-            snprintf(command, sizeof command, "git-upload-pack '%s'", u->path);
+            snprintf(command, sizeof command, "%s '%s'", c->service, u->path);
             snprintf(option, sizeof option, "-oControlPath=%s", control && *control ? control : "none");
             char *args[14] = {"ssh", "-T", "-oBatchMode=yes", "-oClearAllForwardings=yes", "-oControlMaster=auto",
-                              "-oControlPersist=120", option, "-oSendEnv=GIT_PROTOCOL"};
-            int i = 8;
+                              "-oControlPersist=120", option};
+            int i = 7;
+            if (!u->receive_pack) args[i++] = "-oSendEnv=GIT_PROTOCOL";
             if (*u->port) {
                 args[i++] = "-p";
                 args[i++] = (char *)u->port;
@@ -457,6 +461,7 @@ int source_net_connect(source_net_conn **out, const source_net_url *u, const cha
     if (!c) return SOURCE_ERR_NOMEM;
     c->fd = -1;
     c->url = *u;
+    c->service = u->receive_pack ? receive_pack : "git-upload-pack";
     c->until = deadline(timeout_ms);
     int rc = u->scheme <= SOURCE_NET_HTTPS ? open_http(c, u) : spawn_stream(c, control);
     if (rc) source_net_close(c);
@@ -468,12 +473,21 @@ void source_net_close(source_net_conn *c) {
     if (!c) return;
     disconnect(c);
     if (c->child > 0) {
-        kill(-c->child, SIGKILL);
+        if (!c->finished) kill(-c->child, SIGKILL);
         while (waitpid(c->child, NULL, 0) < 0 && errno == EINTR) {}
     }
     source_buf_free(&c->credentials);
     source_buf_free(&c->auth);
     free(c);
+}
+
+void source_net_finish(source_net_conn *c) {
+    if (c && c->child > 0) {
+        char byte;
+        shutdown(c->fd, SHUT_WR);
+        c->finished = transfer(c, READ_DATA, &byte, 1) == 0;
+    }
+    source_net_close(c);
 }
 
 static int send_all(source_net_conn *c, const void *buf, size_t len) {
@@ -498,19 +512,20 @@ ssize_t source_net_stream_read(source_net_conn *c, void *buf, size_t cap, int ti
 
 typedef int (*sink_fn)(void *, const uint8_t *, size_t);
 
-static const char discovery[] = "/info/refs?service=git-upload-pack";
+static const char discovery[] = "/info/refs?service=";
 
 static int send_request(source_net_conn *c, const source_buf *request) {
     const source_net_url *u = &c->url;
     source_buf b = {0};
     int rc = SOURCE_ERR_NOMEM;
-    if (!source_buf_appendf(&b, "%s %.*s%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: git/source\r\n"
-                            "Git-Protocol: version=2\r\nConnection: keep-alive\r\n%s",
+    if (!source_buf_appendf(&b, "%s %.*s%s%s HTTP/1.1\r\nHost: %.*s\r\nUser-Agent: git/source\r\n"
+                            "%sConnection: keep-alive\r\n%s",
                             request ? "POST" : "GET", (int)source_path_trim_len(u->path), u->path,
-                            request ? "/git-upload-pack" : discovery,
+                            request ? "/" : discovery, c->service,
                             (int)(u->path - u->authority), u->authority,
-                            c->auth.len ? c->auth.data : "") &&
-        (!request || !source_buf_appendf(&b, "Content-Type: application/x-git-upload-pack-request\r\nContent-Length: %zu\r\n", request->len)) &&
+                            c->service == receive_pack ? "" : "Git-Protocol: version=2\r\n", c->auth.len ? c->auth.data : "") &&
+        (!request || !source_buf_appendf(&b, "Content-Type: application/x-%s-request\r\nContent-Length: %zu\r\n",
+                                         c->service, request->len)) &&
         !source_buf_append_str(&b, "\r\n")) {
         rc = send_all(c, b.data, b.len);
         if (!rc && request) rc = send_all(c, request->data, request->len);
@@ -677,9 +692,9 @@ static bool authenticate(source_net_conn *c) {
 }
 
 static bool redirect(source_net_conn *c, char *location) {
-    char *suffix = strstr(location, discovery);
-    if (!suffix || suffix[sizeof discovery - 1]) return false;
     source_net_url *u = &c->url;
+    char *suffix = strstr(location, discovery);
+    if (!suffix || strcmp(suffix + sizeof discovery - 1, c->service)) return false;
     size_t prefix = 0;
     if (*location == '/') {
         const char *end = location[1] == '/' ? u->authority - 2 : u->path;

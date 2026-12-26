@@ -15,13 +15,25 @@ typedef struct {
     char host[256];
     char port[16];
     char user[128];
+    bool receive_pack;
 } source_net_url;
 
 typedef struct source_net_conn source_net_conn;
 
+typedef struct {
+    source_net_conn *conn;
+    int peer;
+    size_t pos, end;
+    source_buf body;
+    char input[32768];
+} source_packet_reader;
+
+int source_read_packet(source_packet_reader *r, char *line);
+bool source_receive_request(source_packet_reader *r, const source_buf *request, int timeout_ms);
 int source_net_parse_url(const char *url, source_net_url *out);
 int source_net_connect(source_net_conn **out, const source_net_url *u, const char *ssh_control_path, int timeout_ms);
 void source_net_close(source_net_conn *c);
+void source_net_finish(source_net_conn *c);
 int source_net_http(source_net_conn *c, const source_buf *request, int (*consume)(void *, const uint8_t *, size_t),
                     void *context, int timeout_ms);
 int source_net_stream_write(source_net_conn *c, const void *buf, size_t len, int timeout_ms);
