@@ -247,7 +247,6 @@ static struct tls_api *load_tls(void) {
     void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", flags);
 #else
     void *lib = dlopen("libssl.so.3", flags);
-    if (!lib) lib = dlopen("libssl.so.1.1", flags);
 #endif
     a = malloc(sizeof *a);
     if (a && lib) {
