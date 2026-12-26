@@ -18,6 +18,7 @@
 
 bool source_fetch_is_shallow(const source_oid *oid);
 bool source_fetch_publish_shallow(void);
+bool source_is_ancestor(source_odb *odb, const source_oid *old, const source_oid *tip);
 
 typedef struct {
     source_odb *odb;
@@ -116,6 +117,35 @@ static bool enqueue(commit_queue *q, const source_oid *oid) {
     q->items[q->count++] = (visit){*oid, *bucket};
     *bucket = (uint32_t)q->count;
     return true;
+}
+
+bool source_is_ancestor(source_odb *odb, const source_oid *old, const source_oid *tip) {
+    commit_queue q = {.buckets = calloc(65536, sizeof(uint32_t))};
+    if (!q.buckets) return false;
+    bool found = false;
+    bool ok = enqueue(&q, tip);
+    for (size_t i = 0; ok && !found && i < q.count; i++) {
+        const source_oid *oid = &q.items[i].oid;
+        if (source_fetch_is_shallow(oid)) continue;
+        uint8_t *raw = NULL;
+        size_t len;
+        if (source_odb_read_commit(odb, oid, &raw, &len)) {
+            free(raw);
+            break;
+        }
+        const uint8_t *p = raw;
+        source_oid id;
+        ok = source_refs_take_oid(odb, &p, &len, "tree ", &id);
+        while (ok && source_refs_take_oid(odb, &p, &len, "parent ", &id)) {
+            found = source_oid_eq(old, &id);
+            if (found) break;
+            ok = enqueue(&q, &id);
+        }
+        free(raw);
+    }
+    free(q.items);
+    free(q.buckets);
+    return found;
 }
 
 static const char types[][sizeof("commit")] = {"", "commit", "tree", "blob", "tag"};
@@ -318,7 +348,7 @@ int source_fetch_publish_refs(const source_repo *repo, source_hash_alg alg,
             ref = u->local_ref;
             source_oid_to_hex(&u->new_oid, hex);
             if (strpbrk(u->remote_ref, "\r\n\t")) rc = SOURCE_ERR_FORMAT;
-            else if (!no_write_fetch_head) rc = fetch_head(result, u, hex, display_url);
+            else if (!no_write_fetch_head && *u->remote_ref) rc = fetch_head(result, u, hex, display_url);
             if (rc || !*ref || unchanged(u)) continue;
             if (strncmp(ref, "refs/", 5) || !source_refs_is_valid_branch_name(ref)) rc = SOURCE_ERR_FORMAT;
             else if (source_refs_has_df_conflict(dir, ref)) rc = SOURCE_ERR_EXISTS;

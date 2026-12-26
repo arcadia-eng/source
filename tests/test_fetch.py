@@ -84,6 +84,54 @@ class Upload(http.server.BaseHTTPRequestHandler):
         pass
 
 
+def act_fetch(fmt):
+    env = dict(os.environ, GIT_CONFIG_COUNT="6", GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_GLOBAL=os.devnull)
+    for i, (key, value) in enumerate((("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"),
+                                      ("maintenance.auto", "false"), ("gc.auto", "0"),
+                                      ("core.quotepath", "false"), ("core.lockfilePid", "true"))):
+        env[f"GIT_CONFIG_KEY_{i}"] = key
+        env[f"GIT_CONFIG_VALUE_{i}"] = value
+    client = Path(tmp, "act-" + fmt)
+    git(tmp, "init", "-q", "-b", "local", "--object-format=" + fmt, client)
+    git(client, "remote", "add", "origin", url)
+    git(client, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/default/*")
+    marker = client / ".git/FETCH_HEAD"
+    marker.write_bytes(b"preserve\n")
+    args = [src, "-C", client, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+            "--no-write-fetch-head", "--refmap=", "--", "origin"]
+    dst = "refs/remotes/origin/main"
+    spec = "refs/heads/main:" + dst
+    native_env = dict(env, PATH="", GIT_EXEC_PATH="")
+    subprocess.check_call([*args, "+" + spec], env=native_env, timeout=20)
+    tip = git(source, "rev-parse", "main")
+    assert git(client, "rev-parse", dst) == tip
+    git(source, "branch", "previous", "main^")
+    rewind = "refs/heads/previous:" + dst
+    result = subprocess.run([*args, rewind], env=native_env, timeout=20, capture_output=True)
+    assert result.returncode == 1 and git(client, "rev-parse", dst) == tip, result
+    subprocess.check_call([*args, "+" + rewind, spec + "-copy"], env=native_env, timeout=20)
+    assert git(client, "rev-parse", dst) == git(source, "rev-parse", "main^")
+    assert git(client, "rev-parse", dst + "-copy") == tip
+    subprocess.check_call([*args, spec], env=native_env, timeout=20)
+    assert git(client, "rev-parse", dst) == tip and not git(client, "for-each-ref", "refs/remotes/default")
+    assert marker.read_bytes() == b"preserve\n"
+    git(source, "branch", "-D", "previous")
+    git(source, "tag", "act")
+    subprocess.check_call([*args, "refs/tags/act:refs/tags/copy"], env=native_env, timeout=20)
+    assert git(client, "rev-parse", "refs/tags/copy") == tip
+    git(source, "tag", "-d", "act")
+    for bad in ({"GIT_CONFIG_VALUE_0": "/tmp/evil"}, {"GIT_CONFIG_VALUE_1": "true"},
+                {"GIT_CONFIG_KEY_3": "unknown.key"}, {"GIT_CONFIG_COUNT": "6x"},
+                {"GIT_CONFIG_COUNT": "7", "GIT_CONFIG_KEY_6": "core.fsmonitor"},
+                {"GIT_CONFIG_PARAMETERS": "'core.hooksPath'='/tmp/evil'"}):
+        p = subprocess.run([*args, "+" + spec], env=dict(env, PATH=tmp, **bad), timeout=20)
+        assert p.returncode == 99 and denied.read_text().endswith("git fetch\n"), (bad, p)
+        denied.unlink()
+    p = subprocess.run([*args[:8], "--refmap=" + spec, "--", "origin", "+" + spec], env=dict(env, PATH=tmp), timeout=20)
+    assert p.returncode == 99 and denied.exists(), p
+    denied.unlink()
+
+
 def native(repo, *args, status=0):
     p = subprocess.run([src, "-C", repo, "fetch", "-q", *args], timeout=20,
                        env=dict(os.environ, PATH=tmp, GIT_EXEC_PATH=tmp))
@@ -302,6 +350,7 @@ if [ "$1" = get ]; then echo username=test; echo password="$TEST_PASSWORD"; fi
             (source / "file").write_text(str(n))
             git(source, "add", "file")
             git(source, "commit", "-qm", str(n))
+        act_fetch(fmt)
         repo = Path(tmp, "shallow-" + fmt)
         control = Path(tmp, "reference-" + fmt)
         for tree in (repo, control):
