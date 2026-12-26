@@ -165,14 +165,15 @@ int source_zlib_inflate_prefix(const uint8_t *src, size_t src_len, uint8_t *dst,
 #else
 
 #define INF_MAXBITS 15
-#define INF_FASTBITS 10
+#define INF_FASTBITS 9
 #define INF_FASTMASK ((1u << INF_FASTBITS) - 1u)
 #define INF_MAXLCODES 288
 #define INF_MAXDCODES 30
 
 typedef struct {
     uint16_t fast[1u << INF_FASTBITS];
-    uint16_t count[INF_MAXBITS + 1];
+    uint16_t limit[INF_MAXBITS + 1];
+    uint16_t base[INF_MAXBITS + 1];
     uint16_t symbol[INF_MAXLCODES];
 } inf_huff;
 
@@ -195,6 +196,12 @@ static uint32_t adler32_compute(const uint8_t *data, size_t len) {
     while (len > 0) {
         size_t chunk = len > 5552 ? 5552 : len;
         len -= chunk;
+        while (chunk >= 4) {
+            s2 += 4 * (s1 + data[0]) + 3u * data[1] + 2u * data[2] + data[3];
+            s1 += (uint32_t)data[0] + data[1] + data[2] + data[3];
+            data += 4;
+            chunk -= 4;
+        }
         while (chunk-- > 0) {
             s1 += *data++;
             s2 += s1;
@@ -206,13 +213,24 @@ static uint32_t adler32_compute(const uint8_t *data, size_t len) {
 }
 
 static void inf_refill(inf_state *s) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    if (s->src_len - s->pos >= sizeof(uint64_t)) {
+        uint64_t word;
+        memcpy(&word, s->src + s->pos, sizeof word);
+        s->bitbuf |= word << s->bitcnt;
+        unsigned bytes = (64u - s->bitcnt) >> 3;
+        s->pos += bytes;
+        s->bitcnt += bytes * 8;
+        return;
+    }
+#endif
     while (s->bitcnt <= 56 && s->pos < s->src_len) {
         s->bitbuf |= (uint64_t)s->src[s->pos++] << s->bitcnt;
         s->bitcnt += 8u;
     }
 }
 
-static int inf_bits(inf_state *s, unsigned n, uint32_t *out) {
+static inline __attribute__((always_inline)) int inf_bits(inf_state *s, unsigned n, uint32_t *out) {
     if (s->bitcnt < n) {
         inf_refill(s);
         if (s->bitcnt < n) {
@@ -225,105 +243,82 @@ static int inf_bits(inf_state *s, unsigned n, uint32_t *out) {
     return SOURCE_OK;
 }
 
+static uint16_t reverse16(uint16_t code) {
+#if defined(__clang__)
+    return __builtin_bitreverse16(code);
+#else
+    unsigned v = code;
+    v = ((v & 0x5555u) << 1) | ((v >> 1) & 0x5555u);
+    v = ((v & 0x3333u) << 2) | ((v >> 2) & 0x3333u);
+    v = ((v & 0x0f0fu) << 4) | ((v >> 4) & 0x0f0fu);
+    return __builtin_bswap16((uint16_t)v);
+#endif
+}
+
 static int inf_build_huff(inf_huff *h, const uint8_t *lengths, int num_syms) {
-    memset(h, 0, sizeof(h->fast) + sizeof(h->count));
+    uint16_t count[INF_MAXBITS + 1] = {0};
+    memset(h->fast, 0, sizeof h->fast);
     for (int i = 0; i < num_syms; i++) {
         if (lengths[i] > INF_MAXBITS) {
             return SOURCE_ERR_FORMAT;
         }
-        h->count[lengths[i]]++;
+        count[lengths[i]]++;
     }
-    if (h->count[0] == (uint16_t)num_syms) {
-        return SOURCE_OK;
-    }
-    int left = 1;
-    uint16_t *offs = h->fast;
-    for (int len = 1; len <= INF_MAXBITS; len++) {
-        left = (left << 1) - (int)h->count[len];
-        if (left < 0) {
-            return SOURCE_ERR_FORMAT;
-        }
-        if (len < INF_MAXBITS) {
-            offs[len + 1] = (uint16_t)(offs[len] + h->count[len]);
-        }
+    uint16_t offs[INF_MAXBITS + 1];
+    unsigned code = 0, idx = 0;
+    for (unsigned len = 1; len <= INF_MAXBITS; len++) {
+        offs[len] = (uint16_t)idx;
+        h->base[len] = (uint16_t)(code - idx);
+        code += count[len];
+        if (code > (1u << len)) return SOURCE_ERR_FORMAT;
+        h->limit[len] = (uint16_t)code;
+        idx += count[len];
+        code <<= 1;
     }
     for (int sym = 0; sym < num_syms; sym++) {
         if (lengths[sym] != 0) {
             h->symbol[offs[lengths[sym]]++] = (uint16_t)sym;
         }
     }
-    memset(offs, 0, (INF_MAXBITS + 1) * sizeof(uint16_t));
-    uint16_t code = 0;
-    int idx = 0;
+    code = 0;
+    idx = 0;
     for (unsigned len = 1; len <= INF_FASTBITS; len++) {
-        uint16_t cnt = h->count[len];
-        for (uint16_t j = 0; j < cnt; j++) {
+        while (code < h->limit[len]) {
             uint16_t sym = h->symbol[idx++];
-#if defined(__clang__)
-            uint16_t rev = (uint16_t)(__builtin_bitreverse16(code) >> (16u - len));
-#else
-            uint16_t rev = 0;
-            uint16_t v = code;
-            for (unsigned b = 0; b < len; b++) {
-                rev = (uint16_t)(((unsigned)rev << 1) | ((unsigned)v & 1u));
-                v >>= 1;
-            }
-#endif
+            unsigned rev = (unsigned)reverse16((uint16_t)code) >> (16u - len);
             uint16_t entry = (uint16_t)(((unsigned)sym << 4) | len);
             for (uint32_t k = rev; k < (1u << INF_FASTBITS); k += 1u << len) {
                 h->fast[k] = entry;
             }
             code++;
         }
-        code = (uint16_t)(code << 1);
+        code <<= 1;
     }
     return SOURCE_OK;
 }
 
-static int inf_decode_sym(inf_state *s, const inf_huff *h, uint16_t *sym_out) {
-    if (s->bitcnt < INF_MAXBITS) {
-        inf_refill(s);
-    }
-    uint16_t entry = h->fast[s->bitbuf & INF_FASTMASK];
-    if (entry != 0) {
-        unsigned len = entry & 0xfu;
-        if (s->bitcnt < len) {
-            return SOURCE_ERR_FORMAT;
+static inline __attribute__((always_inline)) unsigned inf_symbol(inf_state *s, const inf_huff *h) {
+    if (s->bitcnt < INF_MAXBITS) inf_refill(s);
+    unsigned entry = h->fast[s->bitbuf & INF_FASTMASK];
+    unsigned len = entry & 15u;
+    unsigned symbol = entry >> 4;
+    if (!len) {
+        unsigned bits = reverse16((uint16_t)s->bitbuf);
+        len = INF_FASTBITS + 1;
+        while ((bits >> (16u - len)) >= h->limit[len]) {
+            if (++len > INF_MAXBITS) return UINT16_MAX;
         }
-        s->bitbuf >>= len;
-        s->bitcnt -= len;
-        *sym_out = (uint16_t)(entry >> 4);
-        return SOURCE_OK;
+        symbol = h->symbol[(bits >> (16u - len)) - h->base[len]];
     }
-    int code = 0;
-    int first = 0;
-    int index = 0;
-    for (unsigned len = 1; len <= INF_MAXBITS; len++) {
-        uint32_t bit = 0;
-        if (inf_bits(s, 1, &bit) != SOURCE_OK) {
-            return SOURCE_ERR_FORMAT;
-        }
-        code |= (int)bit;
-        int count = (int)h->count[len];
-        if (code - count < first) {
-            *sym_out = h->symbol[index + (code - first)];
-            return SOURCE_OK;
-        }
-        index += count;
-        first = (first + count) << 1;
-        code <<= 1;
-    }
-    return SOURCE_ERR_FORMAT;
+    if (s->bitcnt < len) return UINT16_MAX;
+    s->bitbuf >>= len;
+    s->bitcnt -= len;
+    return symbol;
 }
 
-static int inf_ensure_dst(inf_state *s, size_t add) {
-    if (add > SIZE_MAX - s->dst_len - 1) {
-        return SOURCE_ERR_NOMEM;
-    }
+static int inf_grow(inf_state *s, size_t add) {
+    if (add > SIZE_MAX - s->dst_len - 1) return SOURCE_ERR_NOMEM;
     size_t need = s->dst_len + add;
-    if (need <= s->dst_cap) {
-        return SOURCE_OK;
-    }
     if (!s->owned_dst) {
         return SOURCE_ERR_FORMAT;
     }
@@ -352,7 +347,7 @@ static void inf_align_byte(inf_state *s) {
 
 static int inf_block_stored(inf_state *s) {
     inf_align_byte(s);
-    if (s->pos + 4 > s->src_len) {
+    if (s->src_len - s->pos < 4) {
         return SOURCE_ERR_FORMAT;
     }
     uint16_t len = (uint16_t)((uint16_t)s->src[s->pos] | ((uint16_t)s->src[s->pos + 1] << 8));
@@ -362,17 +357,13 @@ static int inf_block_stored(inf_state *s) {
         return SOURCE_ERR_FORMAT;
     }
     size_t take = len;
-    if (s->stop_at_cap) {
-        size_t avail = s->dst_cap - s->dst_len;
-        if (take > avail) {
-            take = avail;
-        }
-    }
-    if (s->pos + take > s->src_len) {
+    size_t avail = s->dst_cap - s->dst_len;
+    if (s->stop_at_cap && take > avail) take = avail;
+    if (take > s->src_len - s->pos) {
         return SOURCE_ERR_FORMAT;
     }
-    if (!s->stop_at_cap) {
-        int rc = inf_ensure_dst(s, take);
+    if (take > avail) {
+        int rc = inf_grow(s, take);
         if (rc != SOURCE_OK) {
             return rc;
         }
@@ -390,68 +381,53 @@ static int inf_block_huff(inf_state *s, const inf_huff *lit, const inf_huff *dis
         if (s->stop_at_cap && s->dst_len >= s->dst_cap) {
             return SOURCE_OK;
         }
-        uint16_t sym = 0;
-        int rc = inf_decode_sym(s, lit, &sym);
-        if (rc != SOURCE_OK) {
-            return rc;
-        }
+        unsigned sym = inf_symbol(s, lit);
+        int rc;
         if (sym < 256) {
-            rc = inf_ensure_dst(s, 1);
-            if (rc != SOURCE_OK) {
-                return rc;
-            }
+            if (s->dst_len == s->dst_cap && (rc = inf_grow(s, 1))) return rc;
             s->dst[s->dst_len++] = (uint8_t)sym;
         } else if (sym == 256) {
             return SOURCE_OK;
         } else {
-            unsigned lidx = (unsigned)sym - 257u;
+            unsigned lidx = sym - 257u;
             if (lidx >= 29u) {
                 return SOURCE_ERR_FORMAT;
             }
+            static const uint16_t lengths[] = {
+                3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+                35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
+            };
+            static const uint16_t distances[] = {
+                1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+                257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
+            };
             unsigned le = (lidx < 8u || lidx == 28u) ? 0u : ((lidx - 4u) >> 2);
-            size_t match_len = lidx == 28u ? 258u
-                : (lidx < 8u ? (size_t)lidx + 3u : (((size_t)(lidx & 3u) + 4u) << le) + 3u);
-            uint32_t extra = 0;
-            if (le > 0u) {
-                rc = inf_bits(s, le, &extra);
-                if (rc != SOURCE_OK) {
-                    return rc;
-                }
-                match_len += extra;
-            }
-            uint16_t dsym = 0;
-            rc = inf_decode_sym(s, dist, &dsym);
-            if (rc != SOURCE_OK || dsym >= 30u) {
-                return SOURCE_ERR_FORMAT;
-            }
-            unsigned de = dsym < 4u ? 0u : ((unsigned)(dsym - 2u) >> 1);
-            size_t match_dist = dsym < 4u ? (size_t)dsym + 1u
-                : (((size_t)(dsym & 1u) + 2u) << de) + 1u;
-            if (de > 0u) {
-                rc = inf_bits(s, de, &extra);
-                if (rc != SOURCE_OK) {
-                    return rc;
-                }
-                match_dist += extra;
-            }
+            uint32_t extra;
+            if (inf_bits(s, le, &extra)) return SOURCE_ERR_FORMAT;
+            size_t match_len = lengths[lidx] + extra;
+            unsigned dsym = inf_symbol(s, dist);
+            if (dsym >= 30u) return SOURCE_ERR_FORMAT;
+            unsigned de = dsym < 4u ? 0u : ((dsym - 2u) >> 1);
+            if (inf_bits(s, de, &extra)) return SOURCE_ERR_FORMAT;
+            size_t match_dist = distances[dsym] + extra;
             if (match_dist > s->dst_len) {
                 return SOURCE_ERR_FORMAT;
             }
             size_t copy_len = match_len;
-            if (s->stop_at_cap) {
-                size_t avail = s->dst_cap - s->dst_len;
-                if (copy_len > avail) {
-                    copy_len = avail;
-                }
-            } else {
-                rc = inf_ensure_dst(s, copy_len);
+            size_t avail = s->dst_cap - s->dst_len;
+            if (s->stop_at_cap && copy_len > avail) {
+                copy_len = avail;
+            } else if (copy_len > avail) {
+                rc = inf_grow(s, copy_len);
                 if (rc != SOURCE_OK) {
                     return rc;
                 }
             }
             uint8_t *out = s->dst + s->dst_len;
             const uint8_t *ref = out - match_dist;
-            if (match_dist >= copy_len) {
+            if (match_dist == 1) {
+                memset(out, *ref, copy_len);
+            } else if (match_dist >= copy_len) {
                 memcpy(out, ref, copy_len);
             } else {
                 for (size_t i = 0; i < copy_len; i++) {
@@ -504,10 +480,7 @@ static int inf_block_trees(inf_state *s, bool dynamic) {
         int total = nlen + ndist;
         int idx = 0;
         while (idx < total) {
-            uint16_t sym = 0;
-            if (inf_decode_sym(s, &code_huff, &sym) != SOURCE_OK) {
-                return SOURCE_ERR_FORMAT;
-            }
+            unsigned sym = inf_symbol(s, &code_huff);
             if (sym < 16) {
                 lengths[idx++] = (uint8_t)sym;
             } else {
@@ -573,7 +546,7 @@ static int inf_run_zlib(inf_state *s, size_t *consumed_out) {
     } while ((bhdr & 1u) == 0u);
 
     inf_align_byte(s);
-    if (s->pos + 4 > s->src_len ||
+    if (s->src_len - s->pos < 4 ||
         source_get_be32(s->src + s->pos) != adler32_compute(s->dst, s->dst_len)) {
         return SOURCE_ERR_FORMAT;
     }
