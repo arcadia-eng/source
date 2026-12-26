@@ -13,6 +13,8 @@ int source_service_connect(const char *dir, const char *name, source_service *se
 bool source_peer_ok(int fd);
 int source_cmd_switch(int argc, char **argv);
 bool source_safe_config_keys(bool history);
+typedef bool source_query(char, source_buf *);
+int source_diff_main(char **args, source_query *query);
 int source_history_main(char **args);
 int source_fetch_main(int argc, char **argv);
 bool source_diff_patch(source_buf *out, const char *common_dir, source_hash_alg alg,
