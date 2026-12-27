@@ -1313,11 +1313,16 @@ static SOURCE_COLD bool safe_config(void) {
            source_safe_config_keys(false);
 }
 
-static SOURCE_COLD bool safe_pair(const char *key, const char *value) {
+static SOURCE_COLD bool safe_pair(const char *key, const char *value, bool switching) {
     if (!key || !value)
         return false;
-    switch (source_word_index_ci(key, "gc.auto\0maintenance.auto\0core.hooksPath\0core.lockfilePid\0"
-                                      "core.fsmonitor\0core.quotepath\0")) {
+    int field = source_word_index_ci(key, "gc.auto\0maintenance.auto\0core.hooksPath\0core.lockfilePid\0"
+                                          "core.fsmonitor\0core.quotepath\0");
+    if (switching) {
+        static const char values[][sizeof("/dev/null")] = {"0", "false", "/dev/null", "true", "false", "false"};
+        return field >= 0 && !strcmp(value, values[field]);
+    }
+    switch (field) {
     case 0: return !strcmp(value, "0");
     case 1: return source_str_eq_ci(value, "false");
     case 2: return !strcmp(value, "/dev/null");
@@ -1330,10 +1335,12 @@ static SOURCE_COLD bool safe_pair(const char *key, const char *value) {
     }
 }
 
-static SOURCE_COLD int config_count(void) {
+static SOURCE_COLD int config_count(bool switching) {
     const char *s = getenv("GIT_CONFIG_COUNT");
     if (!s)
         return 0;
+    if (switching)
+        return *s >= '0' && *s <= '6' && !s[1] ? *s - '0' : -1;
     if (!*s || s[strspn(s, "0123456789")])
         return -1;
     long n = strtol(s, NULL, 10);
@@ -1345,13 +1352,13 @@ static SOURCE_COLD void config_names(int i, char *key, char *value) {
     snprintf(value, 32, "GIT_CONFIG_VALUE_%d", i);
 }
 
-SOURCE_COLD bool source_safe_config_keys(bool) {
-    int n = config_count();
+SOURCE_COLD bool source_safe_config_keys(bool switching) {
+    int n = config_count(switching);
     for (int i = 0; i < n; i++) {
         char key[32], value[32];
         config_names(i, key, value);
         const char *name = getenv(key);
-        if (!safe_pair(name, getenv(value)))
+        if (!safe_pair(name, getenv(value), switching))
             return false;
         raw_paths |= source_str_eq_ci(name, "core.quotepath");
     }
@@ -1359,7 +1366,7 @@ SOURCE_COLD bool source_safe_config_keys(bool) {
 }
 
 static SOURCE_COLD void number_parameters(char *p) {
-    int n = config_count();
+    int n = config_count(false);
     if (n < 0)
         return;
     while (*p) {
@@ -1377,7 +1384,7 @@ static SOURCE_COLD void number_parameters(char *p) {
             eq += 2;
         } else
             *eq++ = 0;
-        if (!safe_pair(pair, eq))
+        if (!safe_pair(pair, eq, false))
             return;
         config_names(n++, key, value);
         if (setenv(key, pair, 1) || setenv(value, eq, 1))

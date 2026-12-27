@@ -1762,7 +1762,7 @@ static SOURCE_WT_COLD void finalize_worktree_lock(const char *admin_dir, const s
     }
 }
 
-static SOURCE_WT_COLD void emit_add_summary(add_ctx *a, const source_add_opts *opts, int hook_rc) {
+static SOURCE_WT_COLD void emit_add_summary(add_ctx *a, const source_add_opts *opts, int hook_rc, bool as_git) {
     if (opts->json_output) {
         if (hook_rc != 0) {
             emit_json_error("source", hook_rc, NULL, "post-checkout hook failed");
@@ -1773,14 +1773,13 @@ static SOURCE_WT_COLD void emit_add_summary(add_ctx *a, const source_add_opts *o
         extract_commit_subject(&a->odb, &a->target_commit, a->scratch, 256);
         fprintf(
             stderr,
-            "Preparing worktree (%s%.*s%s)\nHEAD is now at %.7s %s\n",
+            "Preparing worktree (%s%.*s%s)\n",
             a->detach ? "detached HEAD " : (a->create_new_branch ? "new branch '" : "checking out '"),
             a->detach ? 7 : -1,
             a->detach ? a->target_hex : a->target_short_branch,
-            a->detach ? "" : "'",
-            a->target_hex,
-            a->scratch
+            a->detach ? "" : "'"
         );
+        fprintf(as_git ? stdout : stderr, "HEAD is now at %.7s %s\n", a->target_hex, a->scratch);
     }
 }
 
@@ -2134,7 +2133,8 @@ static SOURCE_WT_COLD int add_worktree(add_ctx *a, const source_add_opts *opts, 
         finalize_worktree_lock(a->admin_dir, opts);
     }
 
-    bool do_include = opts->include_explicit ? opts->include_ignored : a->cfg.auto_include;
+    bool as_git = source_git_wrapper_active();
+    bool do_include = opts->include_explicit ? opts->include_ignored : !as_git && a->cfg.auto_include;
     if (do_include && !a->repo.is_bare && a->repo.top_level[0] != '\0') {
         (void)apply_include_file(a->repo.top_level, a->git_dir, a->dest_abs, a->admin_dir, a->cfg.hash_alg, &a->stats.included_entries);
     }
@@ -2151,7 +2151,7 @@ static SOURCE_WT_COLD int add_worktree(add_ctx *a, const source_add_opts *opts, 
     if (opts->json_output) {
         a->stats.ms_total = source_now_ms() - t_start;
     }
-    emit_add_summary(a, opts, hook_rc);
+    emit_add_summary(a, opts, hook_rc, as_git);
     return hook_rc;
 
 cleanup_fail:

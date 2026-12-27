@@ -53,6 +53,36 @@ Measured on macOS 27.3 arm64 (Apple Git 2.54.0, 7 shuffled pairs per operation, 
 | History | `merge-base` | 12.9 | 3.1 | 4.18x |
 | History | `merge-base --is-ancestor` | 10.1 | 4.0 | 2.54x |
 
+### Verified write, plumbing, and batch results at `c056f92d01df`
+
+Measured on macOS 27.3 arm64 (Apple Git 2.54.0, 15 shuffled pairs with 2 warmup pairs per operation, dedicated 2 GiB Spotlight-disabled APFS sparse image) against `facebook/react` at `d1a08db8453db70462bb43f156b2b34203d45ca3` (7,312 tracked files, including its root `.gitattributes` with `* text=auto`). All Source commands ran with `PATH=""` to prove zero Git delegation, with full stdout, index, ref, and `git fsck --full --strict --no-dangling` parity. Source beat Git on all 23 operations:
+
+| Group | Operation | Git (ms) | Source (ms) | Speedup | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Batch | `batch` (100 mixed read and write ops) | 1,117.0 | 28.9 | 38.68x | 15/15 |
+| Batch | `batch` (100 ops incl. 10 full-tree `dirty` scans) | 1,201.3 | 76.7 | 15.66x | 15/15 |
+| Write | `commit --tree-only` (5 direct files vs `add` + `commit`) | 39.1 | 5.0 | 7.82x | 15/15 |
+| Write | `commit` (10 staged files) | 26.3 | 7.7 | 3.43x | 15/15 |
+| Write | `stage` (25 modified files) | 31.0 | 13.3 | 2.33x | 15/15 |
+| Write | `stage` (25 new files) | 26.0 | 12.9 | 2.01x | 15/15 |
+| Write | `stage` (1 modified file) | 15.7 | 8.8 | 1.79x | 15/15 |
+| Write | `update-ref` (single ref) | 8.8 | 3.9 | 2.25x | 15/15 |
+| Write | `update-ref --stdin` (100 refs) | 25.1 | 24.1 | 1.04x | 10/15 |
+| Write | `reset --hard` (20 modified files) | 28.2 | 15.2 | 1.85x | 15/15 |
+| Write | `clean -fd` (50 untracked files) | 29.3 | 15.9 | 1.85x | 14/15 |
+| Write | `mv` (20 tracked files) | 15.2 | 9.7 | 1.57x | 15/15 |
+| Write | `rm` (20 tracked files) | 15.9 | 10.2 | 1.56x | 15/15 |
+| Write | `restore` (20 explicit paths) | 15.3 | 10.3 | 1.49x | 15/15 |
+| Plumbing | `diff-tree HEAD~10 HEAD` | 19.7 | 7.7 | 2.56x | 15/15 |
+| Plumbing | `check-ignore --stdin` (50 paths) | 16.1 | 6.4 | 2.50x | 15/15 |
+| Plumbing | `config --get user.name` | 12.5 | 5.0 | 2.49x | 14/15 |
+| Plumbing | `write-tree` (7,312 files) | 17.4 | 7.1 | 2.44x | 15/15 |
+| Plumbing | `for-each-ref` | 15.6 | 6.5 | 2.40x | 15/15 |
+| Plumbing | `hash-object` (JS file) | 15.8 | 6.6 | 2.39x | 14/15 |
+| Plumbing | `diff-index --cached HEAD` | 15.5 | 6.7 | 2.32x | 15/15 |
+| Plumbing | `ls-files` (7,312 files) | 21.8 | 9.9 | 2.21x | 14/15 |
+| Plumbing | `diff-index HEAD` (working tree, 7,312 files) | 19.9 | 11.5 | 1.73x | 15/15 |
+
 ## Run the comparison on React
 
 Use a disposable clone on a [dedicated volume](#volume-isolation-and-fairness-rules). Check free space first. Keep the donor and worktrees on that volume. If Git refuses removal, `bench.py` stops and prints the scratch path. Inspect the retained checkout before you retry.

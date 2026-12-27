@@ -569,6 +569,10 @@ collected:
     return ok ? 0 : -1;
 }
 
+static bool default_ref_sort(const char *section, const char *, const char *key, const char *) {
+    return source_word_index_ci(section, "branch\0tag\0") < 0 || !source_str_eq_ci(key, "sort");
+}
+
 SOURCE_COLD __attribute__((noinline)) int source_show_main(char **args) {
     const char *rev = NULL;
     reader r;
@@ -579,7 +583,8 @@ SOURCE_COLD __attribute__((noinline)) int source_show_main(char **args) {
     source_repo *repo = &r.repo;
     source_config cfg;
     if (r.mode < 0 || source_repo_env() || source_repo_discover(NULL, repo) ||
-        source_config_load(repo->git_dir, repo->common_dir, NULL, NULL, &cfg, NULL) || cfg.has_reftable)
+        source_config_scan(repo->git_dir, repo->common_dir, &cfg, NULL, NULL, NULL,
+                           r.mode > CURRENT ? default_ref_sort : NULL) || cfg.has_reftable)
         return -1;
     r.db.hash_alg = cfg.hash_alg;
     bool objects = r.mode < CURRENT;

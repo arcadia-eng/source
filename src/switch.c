@@ -205,6 +205,7 @@ static int prepare(const source_index *idx, source_hash_alg alg, source_change *
         !source_oid_eq(&e->oid, &c->before.oid) || (e->flags & SOURCE_CE_VALID) ||
         e->ext_flags) return SOURCE_ERR_FALLBACK;
     if (!matches(file->fd, file->leaf, e, alg, &file->expected, idx)) {
+        if (source_git_wrapper_active()) return SOURCE_ERR_FALLBACK;
         fprintf(stderr, "local changes would be overwritten by switch: %s\n", path);
         return SOURCE_ERR_EXISTS;
     }
@@ -753,28 +754,6 @@ done:
     return rc;
 }
 
-static SWITCH_SETUP bool switch_config(void) {
-    const char *count = getenv("GIT_CONFIG_COUNT");
-    if (!count) return true;
-    static const char names[][2][sizeof("GIT_CONFIG_VALUE_0")] = {
-        {"GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"}, {"GIT_CONFIG_KEY_1", "GIT_CONFIG_VALUE_1"},
-        {"GIT_CONFIG_KEY_2", "GIT_CONFIG_VALUE_2"}, {"GIT_CONFIG_KEY_3", "GIT_CONFIG_VALUE_3"},
-        {"GIT_CONFIG_KEY_4", "GIT_CONFIG_VALUE_4"}, {"GIT_CONFIG_KEY_5", "GIT_CONFIG_VALUE_5"}
-    };
-    unsigned limit = (unsigned)(*count - '0');
-    if (limit > sizeof(names) / sizeof(*names) || count[1]) return false;
-    static const char values[][sizeof("/dev/null")] = {"/dev/null", "false", "false", "0", "false", "true"};
-    for (unsigned i = 0; i < limit; i++) {
-        const char *key = getenv(names[i][0]);
-        if (!key) return false;
-        int n = source_word_index_ci(key, "core.hooksPath\0core.fsmonitor\0maintenance.auto\0"
-                                          "gc.auto\0core.quotepath\0core.lockfilePid\0");
-        const char *value = getenv(names[i][1]);
-        if (n < 0 || !value || strcmp(value, values[n])) return false;
-    }
-    return true;
-}
-
 static SWITCH_SETUP bool eligible(const source_repo *repo, source_config *cfg, switch_state *state) {
     char attrs[SOURCE_PATH_MAX];
     source_config_extra *extra = &state->extra;
@@ -821,7 +800,7 @@ static int native_switch(switch_state *state) {
     state->repo = &repo;
     if (source_repo_env() || source_env_any("GIT_INDEX_FILE\0GIT_OBJECT_DIRECTORY\0GIT_ATTR_SOURCE\0"
                                             "GIT_CONFIG\0GIT_CONFIG_PARAMETERS\0") ||
-        !switch_config() || source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, state) ||
+        !source_safe_config_keys(true) || source_repo_discover(NULL, &repo) || repo.is_bare || !eligible(&repo, &cfg, state) ||
         !getcwd(state->cwd, sizeof(state->cwd))) return SOURCE_ERR_FALLBACK;
     static const char paths[SWITCH_PATHS][sizeof("index.lock")] = {
         [INDEX] = "index", [INDEX_LOCK] = "index.lock", [HEAD_LOCK] = "HEAD.lock",

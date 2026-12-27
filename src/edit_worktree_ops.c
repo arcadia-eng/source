@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,8 @@ typedef struct {
 typedef struct {
     const char *path, *to;
     source_index_entry *entry, *replace;
+    const char *group;
+    size_t order;
     bool directory, display_only, hidden;
 } change;
 
@@ -40,6 +43,7 @@ typedef struct {
     source_repo repo;
     source_config cfg;
     source_index index;
+    const char **keys;
     source_arena arena;
 } operation;
 
@@ -132,6 +136,46 @@ static int compare_entry(const void *x, const void *y) {
     return strcmp(((const source_index_entry *)x)->path, ((const source_index_entry *)y)->path);
 }
 
+static int compare_key(const void *x, const void *y) {
+    return strcmp(*(const char *const *)x, *(const char *const *)y);
+}
+
+static bool prepare_index(operation *op) {
+    source_index *idx = &op->index;
+    for (size_t i = 0; i < idx->count; i++) {
+        source_index_entry *e = idx->entries + i;
+        if (e->ext_flags || (e->mode != 0100644 && e->mode != 0100755 && e->mode != 0120000) ||
+            !source_path_is_safe(e->path, e->path_len) || (i && strcmp(e[-1].path, e->path) >= 0)) return false;
+    }
+    if (op->command == CLEAN && idx->count) {
+        op->keys = source_arena_alloc(&op->arena, idx->count * sizeof(*op->keys), alignof(char *));
+        if (!op->keys) return false;
+        for (size_t i = 0; i < idx->count; i++) {
+            source_index_entry *e = idx->entries + i;
+            if (!op->cfg.ignore_case) op->keys[i] = e->path;
+            else {
+                char *key = source_arena_strndup(&op->arena, e->path, e->path_len);
+                if (!key) return false;
+                source_ascii_tolower_buf(key, e->path_len);
+                op->keys[i] = key;
+            }
+        }
+        if (op->cfg.ignore_case) {
+#ifdef __APPLE__
+            if (mergesort(op->keys, idx->count, sizeof(*op->keys), compare_key)) return false;
+#else
+            qsort(op->keys, idx->count, sizeof(*op->keys), compare_key);
+#endif
+        }
+    }
+    return true;
+}
+
+static void *verify_index(void *arg) {
+    operation *op = arg;
+    return source_index_verified(&op->index, op->cfg.hash_alg) ? NULL : arg;
+}
+
 static bool read_index(operation *op, const char *file) {
     source_index *idx = &op->index;
     int rc = source_index_read(file, op->cfg.hash_alg, idx);
@@ -139,13 +183,13 @@ static bool read_index(operation *op, const char *file) {
         idx->version = 2;
         return rc == SOURCE_ERR_NOTFOUND;
     }
-    if (!source_index_verified(idx, op->cfg.hash_alg)) return false;
-    for (size_t i = 0; i < idx->count; i++) {
-        source_index_entry *e = idx->entries + i;
-        if (e->ext_flags || (e->mode != 0100644 && e->mode != 0100755 && e->mode != 0120000) ||
-            !source_path_is_safe(e->path, e->path_len) || (i && strcmp(e[-1].path, e->path) >= 0)) return false;
-    }
-    return true;
+    pthread_t thread;
+    if (op->command != CLEAN || op->nargs || idx->count <= SOURCE_SCAN_CHUNK ||
+        pthread_create(&thread, NULL, verify_index, op)) return !verify_index(op) && prepare_index(op);
+    bool ok = prepare_index(op);
+    void *error;
+    pthread_join(thread, &error);
+    return ok && !error;
 }
 
 static bool matches_disk(operation *op, const source_index_entry *e, int fd, const char *name, const struct stat *st) {
@@ -162,6 +206,10 @@ static bool matches_disk(operation *op, const source_index_entry *e, int fd, con
     return source_oid_eq(&oid, &e->oid);
 }
 
+static int refuse_plan(operation *op, const char *reason, int code) {
+    return source_git_wrapper_active() ? -1 : source_error(op->json, reason, code);
+}
+
 static int prepare_rm(operation *op, source_odb *odb, source_oid tree) {
     source_index *idx = &op->index;
     bool pristine = idx->has_root_tree && source_oid_eq(&tree, &idx->root_tree_oid);
@@ -173,7 +221,7 @@ static int prepare_rm(operation *op, source_odb *odb, source_oid tree) {
             operand *a = op->args + j;
             if (!under(e->path, a->path)) continue;
             if (strcmp(e->path, a->path)) {
-                if (!op->recursive) return source_error(op->json, "not removing a directory without -r", 128);
+                if (!op->recursive) return refuse_plan(op, "not removing a directory without -r", 128);
             } else if (a->directory) continue;
             a->matched = remove = true;
         }
@@ -200,14 +248,14 @@ static int prepare_rm(operation *op, source_odb *odb, source_oid tree) {
             if ((op->cached && !head && !matches_disk(op, e, fd, name, &st)) ||
                 (!op->cached && (!head || !matches_disk(op, e, fd, name, &st)))) {
                 release(fd);
-                return source_error(op->json, "file has staged or local changes; use -f to remove it", 1);
+                return refuse_plan(op, "file has staged or local changes; use -f to remove it", 1);
             }
         }
         release(fd);
         if (!append(op, (change){.path = e->path, .display_only = op->cached || !file})) return -1;
     }
     for (size_t i = 0; i < op->nargs; i++)
-        if (!op->args[i].matched && !op->ignore_unmatch) return source_error(op->json, "pathspec did not match any files", 128);
+        if (!op->args[i].matched && !op->ignore_unmatch) return refuse_plan(op, "pathspec did not match any files", 128);
     idx->count = keep;
     return 0;
 }
@@ -293,7 +341,7 @@ static int plan_mv(operation *op) {
     operand dst = op->args[op->nargs - 1];
     struct stat st;
     bool into = !*dst.path || (inspect(dst.path, &st) == 1 && S_ISDIR(st.st_mode));
-    if (!into && (op->nargs > 2 || dst.directory)) return source_error(op->json, "destination is not a directory", 128);
+    if (!into && (op->nargs > 2 || dst.directory)) return refuse_plan(op, "destination is not a directory", 128);
     for (size_t i = 0; i + 1 < op->nargs; i++) {
         operand src = op->args[i];
         const char *to = dst.path;
@@ -309,7 +357,7 @@ static int plan_mv(operation *op) {
         }
         int rc = plan_move(op, src, to);
         if (rc < 0) return -1;
-        if (rc && !op->skip) return source_error(op->json, "invalid source or destination already exists", 128);
+        if (rc && !op->skip) return refuse_plan(op, "invalid source or destination already exists", 128);
     }
     for (size_t i = 0; i < op->count; i++) {
         change *c = op->changes + i;
@@ -330,22 +378,34 @@ static int plan_mv(operation *op) {
 
 typedef struct excludes {
     const struct excludes *parent;
+    struct excludes *next;
     source_pattern_rule *rules;
     size_t count, offset;
     bool removing;
 } excludes;
 
-static bool load_rules(operation *op, excludes *set, const char *path, bool local) {
+static bool load_rules(operation *op, excludes *set, int parent, const char *path) {
     if (op->all) return true;
-    struct stat st;
-    if (local) {
-        if (lstat(path, &st)) return errno == ENOENT;
-        if (!S_ISREG(st.st_mode)) return S_ISLNK(st.st_mode);
-    }
     uint8_t *raw;
     size_t len;
-    int rc = source_read_entire_file(path, &raw, &len);
-    if (rc) return rc == SOURCE_ERR_NOTFOUND;
+    int rc;
+    if (parent == AT_FDCWD) {
+        rc = source_read_entire_file(path, &raw, &len);
+        if (rc) return rc == SOURCE_ERR_NOTFOUND;
+    } else {
+        int fd = openat(parent, path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) return errno == ENOENT || errno == ELOOP;
+        struct stat st;
+        bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0;
+        len = ok ? (size_t)st.st_size : 0;
+        raw = ok ? malloc(len + 1) : NULL;
+        ok = raw && read(fd, raw, len + 1) == st.st_size;
+        close(fd);
+        if (!ok) {
+            free(raw);
+            return false;
+        }
+    }
     size_t bom = len >= 3 && !memcmp(raw, "\xef\xbb\xbf", 3) ? 3u : 0u;
     rc = source_parse_pattern_rules(raw + bom, len - bom, op->cfg.ignore_case ? SOURCE_RULE_IGNORE_CASE : 0,
                                     &set->rules, &set->count, NULL);
@@ -366,19 +426,83 @@ static bool excluded(const excludes *set, const char *path, bool dir) {
 }
 
 typedef struct {
+    const excludes *parent;
+    const char *path;
+    int fd;
+    bool ignored;
+} scan_job;
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t ready;
+    scan_job jobs[32];
+    size_t count, active;
+    bool failed;
+} scan_queue;
+
+typedef struct {
+    operation *op;
+    scan_queue *queue;
+    excludes *loaded;
+    source_buf entries;
     char path[SOURCE_PATH_MAX], folded[SOURCE_PATH_MAX];
 } walk;
 
-static int scan_dir(operation *op, walk *w, int fd, size_t len, const excludes *parent, bool inherited, bool removing);
+static bool enqueue(walk *w, int fd, size_t len, const excludes *parent, bool ignored) {
+    scan_queue *q = w->queue;
+    const char *path = source_arena_strndup(&w->op->arena, w->path, len);
+    if (!path || pthread_mutex_trylock(&q->lock)) return false;
+    bool queued = q->count < sizeof(q->jobs) / sizeof(*q->jobs);
+    if (queued) {
+        q->jobs[q->count++] = (scan_job){parent, path, fd, ignored};
+        pthread_cond_signal(&q->ready);
+    }
+    pthread_mutex_unlock(&q->lock);
+    return queued;
+}
 
-static int scan_item(operation *op, walk *w, int fd, const struct dirent *de, const excludes *rules, bool inherited) {
-    const char *name = de->d_name;
+enum { KEPT, EMPTY, NESTED_REPO, PARTIAL };
+
+static int partial_group(operation *op, const char *path, size_t len, size_t first) {
+    const char *group = source_arena_strndup(&op->arena, path, len);
+    if (!group) return -1;
+    size_t removed = 0;
+    for (size_t i = first; i < op->count; i++) {
+        change *c = op->changes + i;
+        if (c->group) c->order -= removed;
+        else if (c->display_only) c->order = i - removed;
+        else removed++;
+    }
+    for (size_t i = first; i < op->count; i++) {
+        change *c = op->changes + i;
+        if (!c->group && !c->display_only) c->order = op->count - removed--;
+        c->group = group;
+    }
+    return PARTIAL;
+}
+
+static int scan_dir(walk *w, int fd, size_t len, const excludes *parent, bool inherited, bool removing);
+
+static bool contains(operation *op, const char *path, size_t len) {
+    size_t lo = 0, hi = op->index.count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        int cmp = strncmp(op->keys[mid], path, len);
+        if (!cmp) return true;
+        if (cmp < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return false;
+}
+
+static int scan_item(walk *w, int fd, const char *name, unsigned char type, const excludes *rules, bool inherited) {
+    operation *op = w->op;
     char *path = w->path;
     size_t len = rules->offset + strlen(name);
     if (len + 2 >= sizeof(w->path)) return -1;
     memcpy(path + rules->offset, name, len - rules->offset + 1);
-    bool dir = de->d_type == DT_DIR;
-    if (de->d_type == DT_UNKNOWN) {
+    bool dir = type == DT_DIR;
+    if (type == DT_UNKNOWN) {
         struct stat st;
         if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW)) return -1;
         dir = S_ISDIR(st.st_mode);
@@ -390,13 +514,13 @@ static int scan_item(operation *op, walk *w, int fd, const struct dirent *de, co
         if (dir && under(a.path, path)) ancestor = true;
     }
     if (!selected && !ancestor) return 0;
-    const char *key = path;
+    char *key = path;
     if (op->cfg.ignore_case) {
         memcpy(w->folded, path, len + 1);
         source_ascii_tolower_buf(w->folded, len);
         key = w->folded;
     }
-    if (tracked(&op->index, key)) return 0;
+    if (contains(op, key, len + 1)) return 0;
 #ifdef __APPLE__
     for (const unsigned char *p = (const unsigned char *)name; *p; p++)
         if (*p >= 128) return -1;
@@ -405,22 +529,28 @@ static int scan_item(operation *op, walk *w, int fd, const struct dirent *de, co
     if (ignored && !op->ignored) return 0;
     size_t first = op->count;
     if (dir) {
-        bool indexed = first_child(&op->index, key) < op->index.count;
+        key[len] = '/';
+        bool indexed = contains(op, key, len + 1);
+        key[len] = 0;
         bool descend = op->recursive || op->nargs;
         if (!indexed && !descend && (!op->ignored || ignored)) return 0;
         int sub = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
         if (sub < 0) return -1;
-        struct stat st;
-        if (!fstatat(sub, ".git", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) {
-            close(sub);
+        const excludes *parent = rules->count ? rules : rules->parent;
+        if (indexed && w->queue && enqueue(w, sub, len, parent, ignored)) return 0;
+        int empty = scan_dir(w, sub, len, parent, ignored, !indexed && selected && ignored == op->ignored);
+        path[len] = 0;
+        if (empty == NESTED_REPO) {
             if (rules->removing && !op->json && !op->quiet) {
                 char *copy = source_arena_strndup(&op->arena, path, len);
                 if (!copy || !append(op, (change){.path = copy, .display_only = true})) return -1;
             }
-            return 0;
+            return rules->removing ? PARTIAL : KEPT;
         }
-        int empty = scan_dir(op, w, sub, len, rules, ignored, !indexed && selected && ignored == op->ignored);
-        path[len] = 0;
+        if (empty == PARTIAL) {
+            if (indexed || !descend || !selected || (op->quiet && !op->json)) return KEPT;
+            return partial_group(op, path, len, first);
+        }
         if (empty <= 0) return empty;
         if (!descend) op->count = first;
         if (indexed || !descend || !selected || (op->ignored && !ignored && op->count == first)) return 0;
@@ -430,56 +560,160 @@ static int scan_item(operation *op, walk *w, int fd, const struct dirent *de, co
     return copy && append(op, (change){.path = copy, .directory = dir}) ? 1 : -1;
 }
 
-static int scan_dir(operation *op, walk *w, int fd, size_t len, const excludes *parent, bool inherited, bool removing) {
+static int scan_dir(walk *w, int fd, size_t len, const excludes *parent, bool inherited, bool removing) {
     DIR *d = fdopendir(fd);
     if (!d) {
         close(fd);
         return -1;
     }
-    if (len) w->path[len++] = '/';
-    excludes local = {.parent = parent, .offset = len, .removing = removing};
-    int empty = 1;
-    if (len + sizeof(".gitignore") > sizeof(w->path)) empty = -1;
-    else if (!inherited && !op->all) {
-        memcpy(w->path + len, ".gitignore", sizeof(".gitignore"));
-        if (!load_rules(op, &local, w->path, true)) empty = -1;
-    }
-    while (empty >= 0) {
+    source_buf *entries = &w->entries;
+    size_t start = entries->len;
+    bool ignore = false;
+    int empty = EMPTY;
+    size_t first = w->op->count;
+    for (;;) {
         errno = 0;
         struct dirent *de = readdir(d);
         if (!de) {
             if (errno) empty = -1;
             break;
         }
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        int rc = source_str_eq_ci(de->d_name, ".git") ? 0 : scan_item(op, w, fd, de, &local, inherited);
-        if (rc <= 0) empty = rc;
+        const char *name = de->d_name;
+        if (*name == '.') {
+            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+            if (source_str_eq_ci(name, ".git")) {
+                struct stat st;
+                if (!len || (fstatat(fd, ".git", &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT)) {
+                    empty = 0;
+                    continue;
+                }
+                empty = NESTED_REPO;
+                goto done;
+            }
+            if (source_str_eq_ci(name, ".gitignore")) ignore = true;
+        }
+        if (source_buf_append_ch(entries, (char)de->d_type) || source_buf_append(entries, name, strlen(name) + 1)) {
+            empty = -1;
+            break;
+        }
     }
-    source_free_pattern_rules(local.rules, local.count);
+    if (len) w->path[len++] = '/';
+    excludes local = {.parent = parent, .offset = len, .removing = removing};
+    excludes *rules = &local;
+    if (ignore && !inherited && !load_rules(w->op, &local, fd, ".gitignore")) empty = -1;
+    else if (w->queue && local.count) {
+        excludes *saved = source_arena_alloc(&w->op->arena, sizeof(*saved), alignof(excludes));
+        if (!saved) empty = -1;
+        else {
+            *saved = local;
+            saved->next = w->loaded;
+            w->loaded = rules = saved;
+        }
+    }
+    for (size_t pos = start; empty >= 0 && pos < entries->len;) {
+        unsigned char type = (unsigned char)entries->data[pos++];
+        const char *name = entries->data + pos;
+        pos += strlen(name) + 1;
+        int rc = scan_item(w, fd, name, type, rules, inherited);
+        if (rc <= 0 || (rc == PARTIAL && empty == EMPTY)) empty = rc;
+    }
+    if (empty == KEPT && removing) {
+        for (size_t i = first; i < w->op->count; i++) {
+            change *c = w->op->changes + i;
+            if (c->display_only && !c->group) c->hidden = true;
+        }
+    }
+    if (rules == &local) source_free_pattern_rules(local.rules, local.count);
+done:
+    entries->len = start;
     closedir(d);
     return empty;
 }
 
-static int plan_clean(operation *op) {
-    source_index *idx = &op->index;
-    if (op->cfg.ignore_case && idx->count) {
-        for (size_t i = 0; i < idx->count; i++) {
-            source_index_entry *e = idx->entries + i;
-            char *key = source_arena_strndup(&op->arena, e->path, e->path_len);
-            if (!key) return -1;
-            source_ascii_tolower_buf(key, e->path_len);
-            e->path = key;
+static void *scan_worker(void *arg) {
+    walk *w = arg;
+    scan_queue *q = w->queue;
+    pthread_mutex_lock(&q->lock);
+    while (!q->failed) {
+        if (!q->count) {
+            if (!q->active) break;
+            pthread_cond_wait(&q->ready, &q->lock);
+            continue;
         }
-        qsort(idx->entries, idx->count, sizeof(*idx->entries), compare_entry);
+        scan_job job = q->jobs[--q->count];
+        q->active++;
+        pthread_mutex_unlock(&q->lock);
+        size_t len = strlen(job.path);
+        memcpy(w->path, job.path, len);
+        int rc = scan_dir(w, job.fd, len, job.parent, job.ignored, false);
+        pthread_mutex_lock(&q->lock);
+        if (rc < 0) q->failed = true;
+        q->active--;
     }
+    pthread_cond_broadcast(&q->ready);
+    pthread_mutex_unlock(&q->lock);
+    source_buf_free(&w->entries);
+    return NULL;
+}
+
+static int scan_tree(operation *op, int fd, const excludes *info) {
+    size_t limit = op->nargs || op->index.count <= SOURCE_SCAN_CHUNK ? 1 : (size_t)source_cpu_count();
+    walk walks[8] = {{.op = op}};
+    if (limit == 1) {
+        int rc = scan_dir(walks, fd, 0, info, false, false);
+        source_buf_free(&walks->entries);
+        return rc < 0 ? -1 : 0;
+    }
+    scan_queue q = {.lock = PTHREAD_MUTEX_INITIALIZER, .ready = PTHREAD_COND_INITIALIZER,
+                    .jobs = {{.fd = fd, .path = "", .parent = info}}, .count = 1};
+    walks[0].queue = &q;
+    pthread_t threads[7];
+    size_t n = 0;
+    while (n < 7 && n + 1 < limit && (n + 1) * SOURCE_SCAN_CHUNK < op->index.count) {
+        operation *part = malloc(sizeof(*part));
+        if (!part) break;
+        *part = *op;
+        part->arena.head = NULL;
+        walks[n + 1].op = part;
+        walks[n + 1].queue = &q;
+        if (pthread_create(&threads[n], NULL, scan_worker, walks + n + 1)) {
+            free(part);
+            break;
+        }
+        n++;
+    }
+    scan_worker(walks);
+    for (size_t i = 0; i < n; i++) pthread_join(threads[i], NULL);
+    while (q.count) close(q.jobs[--q.count].fd);
+    pthread_cond_destroy(&q.ready);
+    pthread_mutex_destroy(&q.lock);
+    for (size_t i = 0; i <= n; i++) {
+        for (excludes *s = walks[i].loaded; s; s = s->next) source_free_pattern_rules(s->rules, s->count);
+        if (!i) continue;
+        operation *part = walks[i].op;
+        for (size_t j = 0; j < part->count && !q.failed; j++)
+            if (!append(op, part->changes[j])) q.failed = true;
+        while (part->arena.head) {
+            source_arena_block *block = part->arena.head;
+            part->arena.head = block->next;
+            block->next = op->arena.head;
+            op->arena.head = block;
+        }
+        free(part->changes);
+        free(part);
+    }
+    return q.failed ? -1 : 0;
+}
+
+static int plan_clean(operation *op) {
     excludes global = {0}, info = {.parent = &global};
     char *file = op->cfg.excludes_file;
-    walk w;
+    char path[SOURCE_PATH_MAX];
     int rc = -1;
-    if ((!(*file || source_xdg_git_path("ignore", file, SOURCE_PATH_MAX)) || load_rules(op, &global, file, false)) &&
-        !source_path_join(w.path, sizeof(w.path), op->repo.common_dir, "info/exclude") && load_rules(op, &info, w.path, false)) {
+    if ((!(*file || source_xdg_git_path("ignore", file, SOURCE_PATH_MAX)) || load_rules(op, &global, AT_FDCWD, file)) &&
+        !source_path_join(path, sizeof(path), op->repo.common_dir, "info/exclude") && load_rules(op, &info, AT_FDCWD, path)) {
         int fd = open(".", O_RDONLY | O_DIRECTORY);
-        if (fd >= 0 && scan_dir(op, &w, fd, 0, &info, false, false) >= 0) rc = 0;
+        if (fd >= 0) rc = scan_tree(op, fd, &info);
     }
     source_free_pattern_rules(info.rules, info.count);
     source_free_pattern_rules(global.rules, global.count);
@@ -522,8 +756,18 @@ static int apply(operation *op) {
         if (c->display_only) continue;
         const char *name;
         int fd = parent_fd(c->path, &name);
-        int rc = fd == -1 ? -1 : c->to ? move_file(fd, name, c->to, op->force) :
-                 unlinkat(fd, name, c->directory ? AT_REMOVEDIR : 0);
+        int rc = -1;
+        if (fd != -1) {
+            size_t prefix = (size_t)(name - c->path);
+            for (;;) {
+                rc = c->to ? move_file(fd, name, c->to, op->force) : unlinkat(fd, name, c->directory ? AT_REMOVEDIR : 0);
+                if (op->command != CLEAN || rc || i + 1 == op->count || c[1].display_only ||
+                    strncmp(c->path, c[1].path, prefix) || strchr(c[1].path + prefix, '/')) break;
+                i++;
+                c++;
+                name = c->path + prefix;
+            }
+        }
         int err = errno;
         release(fd);
         if (rc && (c->to || err != ENOENT)) return source_error(op->json, strerror(err), 1);
@@ -533,7 +777,14 @@ static int apply(operation *op) {
 }
 
 static int compare_change(const void *x, const void *y) {
-    return strcmp(((const change *)x)->path, ((const change *)y)->path);
+    const change *a = x, *b = y;
+    if (a->group && a->group == b->group) return (a->order > b->order) - (a->order < b->order);
+    const unsigned char *p = (const unsigned char *)(a->group ? a->group : a->path);
+    const unsigned char *q = (const unsigned char *)(b->group ? b->group : b->path);
+    while (*p && *p == *q) p++, q++;
+    if (!*p && (a->directory || a->group) && *q && *q < '/') return 1;
+    if (!*q && (b->directory || b->group) && *p && *p < '/') return -1;
+    return *p - *q;
 }
 
 static void report(operation *op) {
@@ -560,7 +811,7 @@ static void report(operation *op) {
         } else if (c->to) printf("Renaming %s to %s\n", c->path, c->to);
         else if (op->command == RM) printf("rm '%s'\n", c->path);
         else if (c->display_only) printf("%s repository %s\n", op->dry ? "Would skip" : "Skipping", c->path);
-        else printf("%s %s%s\n", op->dry ? "Would remove" : "Removing", c->path, c->directory ? "/" : "");
+        else printf("%s %s%s\n", op->dry ? "Would remove" : "Removing", c->path, c->directory && !c->group ? "/" : "");
     }
     if (op->json) {
         source_buf_appendf(&out, "],\"dry_run\":%s}\n", op->dry ? "true" : "false");

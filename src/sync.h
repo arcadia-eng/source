@@ -4,7 +4,7 @@
 #include "index.h"
 
 int source_cmd_switch(int argc, char **argv);
-bool source_safe_config_keys(bool history);
+bool source_safe_config_keys(bool switching);
 typedef bool source_query(char, source_buf *);
 int source_cmd_ls_files(char **argv);
 int source_diff_main(char **args, source_query *query, bool tree, bool raw_paths);

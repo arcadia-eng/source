@@ -1,5 +1,5 @@
 {
-  description = "Copy-on-write Git worktree creation";
+  description = "Fast pure-C23 Git engine and copy-on-write worktrees for coding agents";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
 
@@ -21,7 +21,7 @@
               runHook postInstall
             '';
             meta = {
-              description = "Copy-on-write Git worktree creation";
+              description = "Fast pure-C23 Git engine and copy-on-write worktrees for coding agents";
               license = pkgs.lib.licenses.mit;
               mainProgram = "src";
               platforms = systems;

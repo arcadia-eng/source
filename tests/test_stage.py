@@ -131,7 +131,30 @@ def check(root, fmt):
     compare(*BATCH, data=b"outside\0lib/test.txt\0", fallback=True)
     assert git("show", ":lib/test.txt") == b"one\ntwo\n"
     (repo / "lib/.gitattributes").unlink()
-    for key, value in [("core.autocrlf", "input"), ("filter.sample.clean", "cat"), ("filter.sample.smudge", "cat")]:
+    attrs = write(".gitattributes", b"* text=auto\n")
+    compare(".gitattributes", fallback=True)
+    write("lib/lf", b"a\nb\n")
+    write("lib/nul", b"a\0b\n")
+    compare("lib/lf", "lib/nul")
+    for name in ("lib/lf", "lib/nul"):
+        assert git("show", ":" + name) == (repo / name).read_bytes()
+    write("lib/crlf", b"a\r\nb\r\n")
+    compare("lib/crlf", fallback=True)
+    assert git("show", ":lib/crlf") == b"a\nb\n"
+    for rule in ("filter=sample", "eol=crlf", "ident"):
+        attrs.write_text(f"* {rule}\n")
+        write("lib/lf", f"{rule} $Id: abc $\n".encode())
+        compare("lib/lf", fallback=True)
+    attrs.write_text("* binary -text\n")
+    write("lib/crlf", b"raw\r\n")
+    compare("lib/crlf")
+    assert git("show", ":lib/crlf") == b"raw\r\n"
+    attrs.unlink()
+    write("lib/crlf", b"c\r\nd\r\n")
+    compare("lib/crlf", fallback=True)
+    compare(".gitattributes", fallback=True)
+    for key, value in [("core.autocrlf", "input"), ("core.eol", "crlf"),
+                       ("filter.sample.clean", "cat"), ("filter.sample.smudge", "cat")]:
         git("config", key, value)
         write("lib/test.txt", key.encode() + b"\r\n")
         compare("lib/test.txt", fallback=True)

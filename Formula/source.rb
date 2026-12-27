@@ -1,5 +1,5 @@
 class Source < Formula
-  desc "Create Git worktrees with copy-on-write files"
+  desc "Fast pure-C23 Git engine and copy-on-write worktrees for coding agents"
   homepage "https://source.arcadia.is"
   url "https://github.com/arcadia-eng/source/releases/download/v0.4.0/source-0.4.0.tar.gz"
   sha256 "fbd898b0df2b8745a3b7ff40f458b309f293de997112cdbb6e68037ecfb6d0ee"

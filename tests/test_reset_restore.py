@@ -12,7 +12,7 @@ GIT = "git"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 ENV.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
            GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
-           GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org")
+           GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org", GIT_COMMITTER_DATE="1700000000 +0000")
 
 
 def run(repo, *args, native=False, code=0):
@@ -35,7 +35,7 @@ def files(repo):
 
 def state(repo):
     admin = repo / ".git"
-    logs = [(p.relative_to(admin), [line.split()[:2] + [line.split(b"\t")[-1]] for line in p.read_bytes().splitlines()])
+    logs = [(p.relative_to(admin), p.read_bytes())
             for p in sorted((admin / "logs").rglob("*")) if p.is_file()]
     orig = admin / "ORIG_HEAD"
     return (git(repo, "rev-parse", "HEAD"), (admin / "HEAD").read_bytes(), orig.read_bytes() if orig.exists() else None,
@@ -45,6 +45,7 @@ def state(repo):
 def check(root, fmt):
     repo, oracle = root / "native", root / "git"
     git(root, "init", "-qb", "main", "--object-format=" + fmt, str(repo))
+    (repo / ".gitattributes").write_text("* text=auto\n")
     (repo / "dir").mkdir()
     (repo / "dir/a").write_text("one\n")
     (repo / "stable").write_text("constant\n")
@@ -69,10 +70,12 @@ def check(root, fmt):
         git(repo, "prune-packed")
     shutil.copytree(repo, oracle, symlinks=True)
 
-    def compare(*args, json_mode=False):
+    def compare(*args, json_mode=False, fallback=False):
+        if fallback:
+            refused(*args)
         expected = git(oracle, *args)
         opts = ["--json"] if json_mode else []
-        output = run(repo, SRC, "-C", str(repo), args[0], *opts, *args[1:], native=True)
+        output = run(repo, SRC, "-C", str(repo), args[0], *opts, *args[1:], native=not fallback)
         if json_mode:
             data = json.loads(output)
             if args[0] == "reset" and "--" not in args:
@@ -133,6 +136,26 @@ def check(root, fmt):
         assert before == (index.read_bytes(), files(repo), (repo / ".git/HEAD").read_bytes())
         assert not list((repo / ".git").glob("src-reset-*"))
 
+    for rule in ("filter=sample", "eol=crlf", "ident"):
+        for p in (repo, oracle):
+            (p / "dir/.gitattributes").write_text(f"* {rule}\n")
+        for args in (("restore", "dir/a"), ("reset", "--hard")):
+            for p in (repo, oracle):
+                (p / "dir/a").write_text("local\n")
+            compare(*args, fallback=True)
+    for p in (repo, oracle):
+        (p / "dir/.gitattributes").unlink()
+        (p / ".gitattributes").write_text("* eol=crlf\n")
+        git(p, "add", ".gitattributes")
+        (p / ".gitattributes").write_text("* text=auto\n")
+        (p / "dir/a").unlink()
+    compare("restore", "dir/a", fallback=True)
+    compare("reset", "--hard", fallback=True)
+    for p in (repo, oracle):
+        (p / ".gitattributes").write_text("* -text\n")
+        git(p, "add", ".gitattributes")
+    compare("restore", "-SW", ".gitattributes", fallback=True)
+    git(repo, "fsck", "--full", "--strict")
     git(repo, "checkout", "-q", "main")
     (repo / "dir/a").write_text("uncommitted\n")
     for name in ("index", "HEAD", "refs/heads/main", "ORIG_HEAD"):
@@ -167,7 +190,8 @@ def check(root, fmt):
     refused("restore", "--theirs", "dir/a")
     refused("restore", "--merge", "dir/a")
     refused("reset", "--keep")
-    for key, value in (("core.autocrlf", "input"), ("core.autocrlf", "true"), ("core.sparseCheckout", "true"),
+    for key, value in (("core.autocrlf", "input"), ("core.autocrlf", "true"), ("core.eol", "crlf"),
+                       ("core.sparseCheckout", "true"),
                        ("filter.driver.clean", "cat"), ("filter.driver.smudge", "cat")):
         git(repo, "config", key, value)
         refused("restore", "dir/a")

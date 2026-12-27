@@ -709,7 +709,7 @@ static int execute(commit *c, staged *s) {
         if (!index_tree(s, &pos, 0, 0, &c->tree, s->refresh ? &s->records : NULL))
             return source_error(c->json, "Cannot write staged tree.", 128);
         if (!c->empty && (c->nparents ? source_oid_eq(&c->tree, &compare) : !pos))
-            return source_error(c->json, "Nothing to commit.", 1);
+            return source_git_wrapper_active() ? -1 : source_error(c->json, "Nothing to commit.", 1);
     }
     if (!make_commit(c)) return source_error(c->json, "Cannot write commit object.", 128);
     if (c->ref && !publish(c)) return source_error(c->json, "Cannot update the target ref.", 128);

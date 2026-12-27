@@ -605,72 +605,65 @@ static bool check_ignore(session *s, const source_buf *paths, source_buf *out) {
 
 typedef struct {
     const source_index *idx;
-    int root;
+    const char *top;
     source_scan_entry *visit;
     void *ctx;
     atomic_size_t next;
     int *result;
 } scan;
 
-static int changed(void *ctx, const source_index_entry *e, int parent, const char *leaf) {
+static int changed(void *ctx, const source_index_entry *e, source_edit_dirs *dirs) {
     session *s = ctx;
     if ((e->flags & SOURCE_CE_VALID) || (e->ext_flags & SOURCE_CE_EXT_SKIP_WORKTREE)) return 0;
     struct stat st;
-    if (parent < 0) return parent == -ENOENT || parent == -ENOTDIR || parent == -ELOOP ? 'D' : '?';
-    if (fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW))
-        return errno == ENOENT || errno == ENOTDIR ? 'D' : '?';
+    int rc = source_edit_lstat(dirs, e, &st);
+    if (rc) return rc == -ENOENT || rc == -ENOTDIR || rc == -ELOOP ? 'D' : '?';
     if (e->mode == 0160000) return S_ISDIR(st.st_mode) ? 0 : 'M';
     if (S_ISDIR(st.st_mode)) return 'D';
     if (source_index_entry_is_certifiable(e, &s->index.index_mtime) &&
         source_index_entry_matches_stat(e, &st, s->cfg.trust_ctime, s->cfg.file_mode)) return 0;
-    source_oid oid;
     if (S_ISLNK(st.st_mode)) {
         if (!S_ISLNK(e->mode)) return 'M';
-        char target[SOURCE_PATH_MAX];
-        ssize_t n = readlinkat(parent, leaf, target, sizeof target);
-        if (n < 0 || (size_t)n == sizeof target ||
-            source_hash_git_object(s->cfg.hash_alg, "blob", target, (size_t)n, false, &oid)) return '?';
     } else {
         if (!S_ISREG(st.st_mode) || (S_ISLNK(e->mode) ? s->cfg.symlinks :
             s->cfg.file_mode && ((e->mode ^ st.st_mode) & 0100u))) return 'M';
         if (e->file_size && (uint64_t)st.st_size != e->file_size) return 'M';
-        if (source_hash_blob_at(parent, leaf, s->cfg.hash_alg, (uint64_t)st.st_size, false, &oid)) return '?';
     }
+    const char *leaf = source_edit_leaf(e->path);
+    int parent = parent_dir(s->root, e->path, (size_t)(leaf - e->path));
+    if (parent < 0) return '?';
+    source_oid oid;
+    if (S_ISLNK(st.st_mode)) {
+        char target[SOURCE_PATH_MAX];
+        ssize_t n = readlinkat(parent, leaf, target, sizeof target);
+        rc = n < 0 || (size_t)n == sizeof target ||
+             source_hash_git_object(s->cfg.hash_alg, "blob", target, (size_t)n, false, &oid);
+    } else rc = source_hash_blob_at(parent, leaf, s->cfg.hash_alg, (uint64_t)st.st_size, false, &oid);
+    if (parent != s->root) close(parent);
+    if (rc) return '?';
     return source_oid_eq(&oid, &e->oid) ? 0 : 'M';
 }
 
 static void *scan_files(void *arg) {
     scan *work = arg;
     const source_index *idx = work->idx;
-    int parent = work->root;
-    const char *dir = "";
-    size_t len = 0;
+    source_edit_dirs dirs;
+    source_edit_dirs_init(&dirs, work->top);
     for (;;) {
-        size_t first = atomic_fetch_add_explicit(&work->next, 32, memory_order_relaxed);
+        size_t first = atomic_fetch_add_explicit(&work->next, SOURCE_SCAN_CHUNK, memory_order_relaxed);
         if (first >= idx->count) break;
-        for (size_t i = first; i < first + 32 && i < idx->count; i++) {
-            const source_index_entry *e = idx->entries + i;
-            const char *slash = strrchr(e->path, '/');
-            size_t prefix = slash ? (size_t)(slash + 1 - e->path) : 0;
-            if (prefix != len || memcmp(e->path, dir, len)) {
-                if (parent >= 0 && parent != work->root) close(parent);
-                dir = e->path;
-                len = prefix;
-                parent = parent_dir(work->root, dir, len);
-            }
-            work->result[i] = work->visit(work->ctx, e, parent, e->path + len);
-        }
+        for (size_t i = first; i < first + SOURCE_SCAN_CHUNK && i < idx->count; i++)
+            work->result[i] = work->visit(work->ctx, idx->entries + i, &dirs);
     }
-    if (parent >= 0 && parent != work->root) close(parent);
     return NULL;
 }
 
-int *source_scan_index(const source_index *idx, int root, source_scan_entry *visit, void *ctx) {
-    scan work = {.idx = idx, .root = root, .visit = visit, .ctx = ctx, .result = calloc(idx->count + 1, sizeof(int))};
+int *source_scan_index(const source_index *idx, const char *top, source_scan_entry *visit, void *ctx) {
+    scan work = {.idx = idx, .top = top, .visit = visit, .ctx = ctx, .result = calloc(idx->count + 1, sizeof(int))};
     if (!work.result) return NULL;
     pthread_t workers[7];
-    int started = 0, cpus = idx->count < 64 ? 1 : source_cpu_count();
-    while (started < 7 && started + 1 < cpus && (size_t)(started + 1) * 32 < idx->count &&
+    int started = 0, cpus = idx->count <= SOURCE_SCAN_CHUNK ? 1 : source_cpu_count();
+    while (started < 7 && started + 1 < cpus && (size_t)(started + 1) * SOURCE_SCAN_CHUNK < idx->count &&
            !pthread_create(&workers[started], NULL, scan_files, &work)) started++;
     scan_files(&work);
     while (started) pthread_join(workers[--started], NULL);
@@ -680,7 +673,7 @@ int *source_scan_index(const source_index *idx, int root, source_scan_entry *vis
 static bool dirty(session *s, source_buf *out) {
     const source_index *idx = &s->index;
     if (idx->has_unmerged || s->cfg.autocrlf || s->cfg.autocrlf_input || s->cfg.has_content_filter) return false;
-    int *result = source_scan_index(idx, s->root, changed, s);
+    int *result = source_scan_index(idx, s->repo.top_level, changed, s);
     if (!result) return false;
     bool ok = true;
     for (int pass = 0; pass < 2; pass++) {
