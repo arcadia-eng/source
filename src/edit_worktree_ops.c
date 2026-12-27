@@ -148,7 +148,7 @@ static bool prepare_index(operation *op) {
             !source_path_is_safe(e->path, e->path_len) || (i && strcmp(e[-1].path, e->path) >= 0)) return false;
     }
     if (op->command == CLEAN && idx->count) {
-        op->keys = source_arena_alloc(&op->arena, idx->count * sizeof(*op->keys), alignof(char *));
+        op->keys = source_arena_alloc(&op->arena, idx->count * sizeof(*op->keys), _Alignof(char *));
         if (!op->keys) return false;
         for (size_t i = 0; i < idx->count; i++) {
             source_index_entry *e = idx->entries + i;
@@ -602,7 +602,7 @@ static int scan_dir(walk *w, int fd, size_t len, const excludes *parent, bool in
     excludes *rules = &local;
     if (ignore && !inherited && !load_rules(w->op, &local, fd, ".gitignore")) empty = -1;
     else if (w->queue && local.count) {
-        excludes *saved = source_arena_alloc(&w->op->arena, sizeof(*saved), alignof(excludes));
+        excludes *saved = source_arena_alloc(&w->op->arena, sizeof(*saved), _Alignof(excludes));
         if (!saved) empty = -1;
         else {
             *saved = local;
