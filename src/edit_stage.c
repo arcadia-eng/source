@@ -47,6 +47,7 @@ typedef struct {
     folder *dirs[256];
     job *jobs;
     size_t count, cap, staged, removed, written;
+    unsigned rules;
     atomic_size_t next;
     atomic_bool failed;
     bool all, update, force, json, batch, additions;
@@ -104,11 +105,6 @@ static bool absent(int fd, const char *path) {
     return fstatat(fd, path, &st, AT_SYMLINK_NOFOLLOW) && errno == ENOENT;
 }
 
-static const char *leaf(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
 static source_index_entry *tracked(stage *s, const char *path, size_t len) {
     size_t i = source_index_lower_bound(&s->idx, path, len);
     if (i == s->idx.count) return NULL;
@@ -125,7 +121,7 @@ static folder *directory(stage *s, const char *path, size_t len) {
     const char *name = source_arena_strndup(&s->idx.arena, path, len);
     folder *d = source_arena_alloc(&s->idx.arena, sizeof(*d), _Alignof(folder));
     if (!name || !d) return NULL;
-    const char *base = leaf(name);
+    const char *base = source_edit_leaf(name);
     folder *parent = NULL;
     if (len) {
         parent = directory(s, name, base == name ? 0 : (size_t)(base - name - 1));
@@ -148,18 +144,19 @@ static folder *directory(stage *s, const char *path, size_t len) {
         if ((old && old->mode) || !absent(d->fd, ".git")) return NULL;
         d->ignored = excluded(s, parent, name, true);
     }
-    if (!absent(d->fd, ".gitattributes") || !load_ignore(s, d->fd, ".gitignore", &d->ignore)) return NULL;
+    s->rules |= source_edit_attr_file(d->fd, ".gitattributes");
+    if ((s->rules & SOURCE_ATTR_RULE_CHECKOUT) || !load_ignore(s, d->fd, ".gitignore", &d->ignore)) return NULL;
     return d;
 }
 
 static folder *parent_of(stage *s, const char *path) {
-    const char *base = leaf(path);
+    const char *base = source_edit_leaf(path);
     return directory(s, path, base == path ? 0 : (size_t)(base - path - 1));
 }
 
 static bool queue_file(stage *s, folder *d, const char *path, const struct stat *st, source_index_entry *old) {
     if (!S_ISREG(st->st_mode) && !S_ISLNK(st->st_mode)) return false;
-    if (source_str_eq_ci(leaf(path), ".gitmodules")) return false;
+    if (source_str_eq_ci(source_edit_leaf(path), ".gitmodules")) return false;
     if (!old) s->additions = true;
     if (old && source_index_entry_is_certifiable(old, &s->idx.index_mtime) &&
         source_index_entry_matches_stat(old, st, true, s->cfg.file_mode)) return true;
@@ -182,10 +179,11 @@ static bool refresh(stage *s, source_index_entry *e) {
     if (!d) return false;
     struct stat st;
     if (d->fd >= 0) {
-        if (!fstatat(d->fd, leaf(e->path), &st, AT_SYMLINK_NOFOLLOW)) {
+        if (!fstatat(d->fd, source_edit_leaf(e->path), &st, AT_SYMLINK_NOFOLLOW)) {
             if (!S_ISDIR(st.st_mode)) return queue_file(s, d, e->path, &st, e);
         } else if (errno != ENOENT) return false;
     }
+    if (source_str_eq_ci(source_edit_leaf(e->path), ".gitattributes")) return false;
     e->mode = 0;
     s->removed++;
     return true;
@@ -260,7 +258,7 @@ static bool select_path(stage *s, const char *prefix, const char *arg) {
     if (!len) return walk(s, d, path);
     if (d->fd < 0) return matched;
     struct stat st;
-    if (fstatat(d->fd, leaf(path), &st, AT_SYMLINK_NOFOLLOW)) return matched && errno == ENOENT;
+    if (fstatat(d->fd, source_edit_leaf(path), &st, AT_SYMLINK_NOFOLLOW)) return matched && errno == ENOENT;
     bool dir = S_ISDIR(st.st_mode);
     if (excluded(s, d, path, dir)) return matched;
     if (dir) return walk(s, directory(s, path, len), path);
@@ -287,7 +285,7 @@ static bool process_file(stage *s, job *j, source_buf *raw, source_buf *z) {
     if (source_buf_appendf(raw, "blob %zu", size) || source_buf_append_ch(raw, 0) || source_buf_reserve(raw, size))
         return false;
     char *data = raw->data + raw->len;
-    const char *base = leaf(e->path);
+    const char *base = source_edit_leaf(e->path);
     struct stat st;
     if (e->mode == 0120000) {
         if (readlinkat(j->parent, base, data, size + 1) != (ssize_t)size ||
@@ -307,12 +305,16 @@ static bool process_file(stage *s, job *j, source_buf *raw, source_buf *z) {
         if (!ok) return false;
     }
     if (!source_index_entry_matches_stat(e, &st, true, s->cfg.file_mode)) return false;
+    if ((s->rules & SOURCE_ATTR_RULE_TEXT_CLEAN) && memchr(data, '\r', size)) return false;
     raw->len += size;
     source_hash_ctx hash;
     source_hash_init(&hash, s->cfg.hash_alg, true);
     source_hash_update(&hash, raw->data, raw->len);
-    return !source_hash_final(&hash, &e->oid) && (source_odb_has(&s->odb, &e->oid) ||
-           source_write_loose(s->odb.objects_dir, &e->oid, raw, z, &j->written));
+    if (source_hash_final(&hash, &e->oid)) return false;
+    if (source_str_eq_ci(base, ".gitattributes"))
+        return j->old && j->old->mode == e->mode && source_oid_eq(&j->old->oid, &e->oid);
+    return source_odb_has(&s->odb, &e->oid) ||
+           source_write_loose(s->odb.objects_dir, &e->oid, raw, z, &j->written);
 }
 
 static void *worker(void *data) {
@@ -450,7 +452,8 @@ static bool supported_index(stage *s, const char *path) {
     for (size_t i = 0; i < idx->count; i++) {
         source_index_entry *e = &idx->entries[i];
         if (e->flags & ~SOURCE_CE_NAMEMASK || (e->mode != 0100644 && e->mode != 0100755 && e->mode != 0120000) ||
-            !source_path_is_safe(e->path, e->path_len) || !strcmp(leaf(e->path), ".gitattributes") ||
+            !source_path_is_safe(e->path, e->path_len) ||
+            (!strcmp(source_edit_leaf(e->path), ".gitattributes") && !source_joined_stat(s->repo.top_level, e->path, NULL, false)) ||
             (i && strcmp(idx->entries[i - 1].path, e->path) >= 0)) return false;
         if (!source_index_entry_is_certifiable(e, &idx->index_mtime)) e->file_size = 0;
     }
@@ -465,14 +468,13 @@ static bool supported_repo(stage *s) {
             "GIT_LITERAL_PATHSPECS\0GIT_GLOB_PATHSPECS\0GIT_NOGLOB_PATHSPECS\0GIT_ICASE_PATHSPECS\0") ||
         source_repo_discover(NULL, r) || r->is_bare ||
         source_config_load(r->git_dir, r->common_dir, r->top_level, NULL, c, &x) ||
-        c->is_bare || c->autocrlf || c->autocrlf_input || c->has_content_filter || c->has_reftable || c->sparse_checkout ||
+        c->is_bare || c->has_reftable || c->sparse_checkout ||
         c->has_promisor || c->has_fsmonitor || c->has_config_hooks || c->has_include_if || !c->symlinks ||
         x.has_attr_tree || x.has_worktree || x.has_invalid_config || x.ignore_stat || x.shared_repository || x.split_index)
         return false;
     char path[SOURCE_PATH_MAX];
-    if (c->attributes_file[0] || (source_xdg_git_path("attributes", path, sizeof(path)) && !absent(AT_FDCWD, path)) ||
-        !absent(AT_FDCWD, "/etc/gitattributes") || source_path_join(path, sizeof(path), r->common_dir, "info/attributes") ||
-        !absent(AT_FDCWD, path)) return false;
+    s->rules = source_edit_attr_rules(r, c);
+    if (s->rules & SOURCE_ATTR_RULE_CHECKOUT) return false;
     if (c->hooks_path[0]) {
         if (!source_path_join_rel(r->top_level, c->hooks_path, path, sizeof(path))) return false;
     } else if (source_path_join(path, sizeof(path), r->common_dir, "hooks")) return false;

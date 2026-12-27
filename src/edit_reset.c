@@ -126,12 +126,9 @@ static bool eligible(reset *r) {
         (r->npaths && (!getcwd(path, sizeof(path)) || strcmp(path, repo->top_level))) ||
         source_config_load(repo->git_dir, repo->common_dir, repo->top_level, NULL, cfg, x) ||
         x->has_worktree || x->has_invalid_config || x->has_attr_tree || x->has_onbranch_include ||
-        cfg->has_content_filter || cfg->sparse_checkout || cfg->has_reftable || cfg->has_promisor ||
-        cfg->has_fsmonitor || cfg->autocrlf || cfg->autocrlf_input || !cfg->symlinks || cfg->attributes_file[0] ||
+        cfg->sparse_checkout || cfg->has_reftable || cfg->has_promisor || cfg->has_fsmonitor || !cfg->symlinks ||
         (cfg->has_config_hooks && strcmp(cfg->hooks_path, "/dev/null")) ||
-        (source_xdg_git_path("attributes", path, sizeof(path)) && !access(path, F_OK)) ||
-        !access("/etc/gitattributes", F_OK) || source_joined_stat(repo->common_dir, "info/attributes", NULL, false) ||
-        source_joined_stat(repo->top_level, ".gitattributes", NULL, false)) return false;
+        (source_edit_attr_rules(repo, cfg) & SOURCE_ATTR_RULE_CHECKOUT)) return false;
     const char *states = "MERGE_HEAD\0CHERRY_PICK_HEAD\0REVERT_HEAD\0rebase-apply\0rebase-merge\0sequencer\0BISECT_LOG\0";
     for (; *states; states += strlen(states) + 1)
         if (source_joined_stat(repo->git_dir, states, NULL, false)) return false;
@@ -160,10 +157,19 @@ static bool resolve(reset *r) {
 }
 
 static bool supported(const source_index_entry *e) {
-    const char *leaf = strrchr(e->path, '/');
     return (e->mode == 0100644 || e->mode == 0100755 || e->mode == 0120000) &&
         !e->ext_flags && !(e->flags & SOURCE_CE_VALID) && source_path_is_safe(e->path, e->path_len) &&
-        source_word_index_ci(leaf ? leaf + 1 : e->path, ".gitmodules\0.gitattributes\0") < 0;
+        !source_str_eq_ci(source_edit_leaf(e->path), ".gitmodules");
+}
+
+static bool index_attributes(reset *r, const source_index_entry *e) {
+    source_obj_type type;
+    uint8_t *data;
+    size_t len;
+    if (!S_ISREG(e->mode) || source_odb_read(&r->odb, &e->oid, &type, &data, &len)) return false;
+    bool ok = type == SOURCE_OBJ_BLOB && !(source_edit_attr_blob(data, len) & SOURCE_ATTR_RULE_CHECKOUT);
+    free(data);
+    return ok;
 }
 
 static bool read_index(reset *r, const char *path) {
@@ -177,6 +183,7 @@ static bool read_index(reset *r, const char *path) {
     for (size_t i = 0; i < idx->count; i++) {
         const source_index_entry *e = idx->entries + i;
         if (!supported(e) || (i && strcmp(e[-1].path, e->path) >= 0)) return false;
+        if (source_str_eq_ci(source_edit_leaf(e->path), ".gitattributes") && !index_attributes(r, e)) return false;
     }
     return true;
 }
@@ -254,6 +261,7 @@ static bool plan(reset *r) {
         const char *path = old ? old->path : c->after.path;
         bool take = selected(r, path);
         if (!take || same(old, to)) to = old;
+        else if (source_str_eq_ci(source_edit_leaf(path), ".gitattributes")) return false;
         source_index_entry *out = NULL;
         if (to) {
             if (!old) r->added[r->nadded++] = path;
@@ -304,8 +312,7 @@ static int parent(directory *d, int root, const char *path, bool create, const c
         } else errno = ENAMETOOLONG;
         if (fd != root) close(fd);
         if (child < 0) return errno == ENOENT ? -1 : -2;
-        struct stat st;
-        if (!fstatat(child, ".gitattributes", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) {
+        if (source_edit_attr_file(child, ".gitattributes") & SOURCE_ATTR_RULE_CHECKOUT) {
             close(child);
             return -2;
         }
@@ -379,6 +386,7 @@ static bool inspect(reset *r, directory *d, checkout *job) {
         if (job->target && matches(r, fd, leaf, job->target, &st)) return true;
         job->dirty = job->target && ((job->target->mode ^ st.st_mode) & S_IFMT) ? 'T' : 'M';
     }
+    if (r->worktree && source_str_eq_ci(leaf, ".gitattributes")) return false;
     return !r->worktree || !job->target || extract(r, job);
 }
 
@@ -620,7 +628,8 @@ int source_edit_reset(int argc, char **argv) {
     if (parse(&r, argc, argv) && eligible(&r) && !source_odb_open(&r.odb, r.repo.common_dir, r.config.hash_alg)) {
         r.root = open(r.repo.top_level, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         r.git = open(r.repo.git_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (r.root >= 0 && r.git >= 0) rc = execute(&r);
+        if (r.root >= 0 && r.git >= 0 && !(source_edit_attr_file(r.root, ".gitattributes") & SOURCE_ATTR_RULE_CHECKOUT))
+            rc = execute(&r);
         for (size_t i = 0; i < r.njobs; i++) {
             if (!r.jobs[i].staged) continue;
             char name[64];

@@ -172,6 +172,7 @@ static int store(const source_oid *oid, const char *type, const void *data, size
 static int print_oid(const source_oid *oid) {
     char hex[65];
     source_oid_to_hex(oid, hex);
+    if (command == HASH) return source_buf_appendf(&out, "%s\n", hex) ? 128 : 0;
     return puts(hex) < 0 ? 128 : 0;
 }
 
@@ -182,18 +183,18 @@ static int object(const char *type, const void *data, size_t len, bool write) {
     return print_oid(&oid);
 }
 
-static bool attributes(const char *path) {
-    struct stat st;
-    char dir[SOURCE_PATH_MAX];
-    if (cfg.autocrlf || cfg.autocrlf_input || cfg.has_content_filter || *cfg.attributes_file ||
-        source_joined_stat(repo.common_dir, "info/attributes", &st, true) ||
-        (source_xdg_git_path("attributes", dir, sizeof(dir)) && !access(dir, F_OK)) ||
-        !source_path_is_safe(path, strlen(path))) return true;
-    strcpy(dir, path);
+static unsigned attributes(const char *path) {
+    char dir[SOURCE_PATH_MAX], file[SOURCE_PATH_MAX];
+    if (!source_path_is_safe(path, strlen(path)) || !getcwd(dir, sizeof(dir)) ||
+        !source_path_is_within(repo.top_level, dir) || source_path_join(dir, sizeof(dir), dir, path))
+        return SOURCE_ATTR_RULE_CHECKOUT;
+    unsigned rules = 0;
     do {
-        if (source_path_dirname(dir, dir, sizeof(dir)) || source_joined_stat(dir, ".gitattributes", &st, false)) return true;
-    } while (!eq(dir, "."));
-    return false;
+        if (!source_path_step_parent(dir, sizeof(dir)) || source_path_join(file, sizeof(file), dir, ".gitattributes"))
+            return SOURCE_ATTR_RULE_CHECKOUT;
+        rules |= source_edit_attr_file(AT_FDCWD, file);
+    } while (!eq(dir, repo.top_level) && !(rules & SOURCE_ATTR_RULE_CHECKOUT));
+    return rules;
 }
 
 static int read_input(const char *file, uint8_t **data, size_t *len) {
@@ -242,22 +243,40 @@ static int hash_object(char **a) {
     int kind = source_word_index(type, "blob\0tree\0commit\0tag\0");
     if (kind < 0) return -1;
     if (write && (!*repo.git_dir || extra.shared_repository)) return -1;
-    if (!plain && kind == 0 && *repo.git_dir)
-        for (char **p = a; *p; p++) if (attributes(*p)) return -1;
+    bool filters = !plain && kind == 0 && *repo.git_dir && *a;
+    unsigned rules = 0;
+    if (filters) {
+        if (extra.has_attr_tree || extra.has_worktree || extra.has_invalid_config) return -1;
+        rules = source_edit_attr_rules(&repo, &cfg);
+        if (rules & SOURCE_ATTR_RULE_CHECKOUT) return -1;
+    }
     while (input || *a) {
         uint8_t *raw;
         size_t n;
-        const char *path = input ? NULL : *a++;
+        const char *path = input && !filters ? NULL : *a;
+        if (path) a++;
+        else input = false;
+        unsigned mask = path && filters ? rules | attributes(path) : 0;
+        if (mask & SOURCE_ATTR_RULE_CHECKOUT) return -1;
         if (read_input(path, &raw, &n)) {
             if (!path) return fatal("could not read input");
+            if (input) return -1;
             fprintf(stderr, "fatal: could not open '%s' for reading: %s\n", path, strerror(errno));
             return 128;
         }
-        input = false;
+        if ((mask & SOURCE_ATTR_RULE_TEXT_CLEAN) && memchr(raw, '\r', n)) {
+            free(raw);
+            return -1;
+        }
+        size_t offset = out.len;
         bool bad = !literal && !valid_object(kind, raw, n);
         int rc = bad ? fatal("refusing to create malformed object") : object(type, raw, n, write);
         free(raw);
         if (rc) return rc;
+        if (!path && offset) {
+            if (source_write_all(STDOUT_FILENO, out.data + offset, out.len - offset)) return 128;
+            out.len = offset;
+        }
     }
     return 0;
 }
@@ -749,7 +768,7 @@ SOURCE_COLD int source_edit_plumbing(char **args) {
     command = source_word_index(*args++, "check-ignore\0config\0hash-object\0write-tree\0commit-tree\0read-tree\0diff-index\0");
     if (command < 0) return -1;
     int rc = dispatch(args);
-    if (rc >= 0 && rc < 128) {
+    if (rc >= 0 && (rc < 128 || command == HASH)) {
         if (json) source_buf_append_str(&out, out.len ? "]\n" : "[]\n");
         if (out.len && source_write_all(STDOUT_FILENO, out.data, out.len)) rc = 128;
     }
