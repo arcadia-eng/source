@@ -24,4 +24,4 @@ Run `make` to build the C23 executables `bin/src` and `bin/src-sync`. Use `src` 
 
 ## Arcadia skills
 
-Load matching skills from `~/projects/skills` before work: `arcadia-anti-bureaucracy`, `arcadia-do-it-now`, `arcadia-e2e`, `arcadia-fan-out`, `arcadia-harden`, `arcadia-hill-climb`, `arcadia-landing`, `arcadia-lean-out`, `arcadia-no-comments`, `arcadia-prove-it`, `arcadia-root-causes`, `arcadia-team-chat`, `arcadia-tests`, `arcadia-writing`.
+Load matching skills from `~/projects/skills` before work: `arcadia-anti-bureaucracy`, `arcadia-do-it-now`, `arcadia-e2e`, `arcadia-fan-out`, `arcadia-harden`, `arcadia-hill-climb`, `arcadia-landing`, `arcadia-lean-out`, `arcadia-no-comments`, `arcadia-orchestrator`, `arcadia-prove-it`, `arcadia-root-causes`, `arcadia-team-chat`, `arcadia-tests`, `arcadia-writing`.
