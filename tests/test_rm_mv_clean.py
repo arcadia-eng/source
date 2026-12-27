@@ -10,7 +10,8 @@ SRC = str(Path(sys.argv[1]).resolve())
 GIT = "git"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 ENV.update(LC_ALL="C", GIT_CONFIG_GLOBAL=os.devnull,
-           GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Ada", GIT_COMMITTER_NAME="Ada", EMAIL="ada@example.org")
+           GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="Ada", GIT_COMMITTER_NAME="Ada", EMAIL="ada@example.org",
+           GIT_AUTHOR_DATE="1700000000 +0000", GIT_COMMITTER_DATE="1700000000 +0000")
 
 
 def files(root):

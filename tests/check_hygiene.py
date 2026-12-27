@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 C_TOKENS = re.compile(
-    r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?P<comment>//[^\n]*|/\*)|(?P<attribute>\[\s*\[)''',
+    r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?P<comment>//[^\n]*|/\*)|(?P<attribute>\[\s*\[)|(?P<c23kw>\b(?:alignof|alignas|noreturn|thread_local|nullptr|constexpr)\b)''',
     re.DOTALL,
 )
 IGNORED_DIAGNOSTIC = re.compile(r"^[ \t]*#[ \t]*pragma\s+(?:GCC|clang)\s+diagnostic\s+ignored\b", re.MULTILINE)
@@ -102,6 +102,8 @@ def main():
                 issue = "C comment"
                 if match.lastgroup == "attribute":
                     issue = "C23 [[...]] attribute: use _Noreturn or __attribute__((...)) for GCC 12"
+                elif match.lastgroup == "c23kw":
+                    issue = f"C23 keyword {match.group(0)}: use GCC 12 -std=c2x spelling (_Alignof, _Noreturn, NULL)"
                 print(f"{path}:{line}: {issue}", file=sys.stderr)
                 failed = True
     if not failed:
