@@ -7,7 +7,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#define SOURCE_VERSION "0.4.0"
+#define SOURCE_VERSION "0.5.0"
 #define SOURCE_OID_MAX_RAWSZ 32
 #define SOURCE_OID_MAX_HEXSZ 64
 #define SOURCE_OID_SHA1_RAWSZ 20
