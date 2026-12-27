@@ -53,8 +53,46 @@ static inline unsigned source_edit_attr_rules(const source_repo *repo, const sou
     return rules | source_edit_attr_file(AT_FDCWD, path);
 }
 
-typedef int source_scan_entry(void *ctx, const source_index_entry *entry, int parent, const char *leaf);
-int *source_scan_index(const source_index *idx, int root, source_scan_entry *visit, void *ctx);
+enum { SOURCE_SCAN_CHUNK = 128 };
+
+typedef struct {
+    char path[2 * SOURCE_PATH_MAX];
+    size_t base, prefix;
+    int error;
+} source_edit_dirs;
+
+static inline void source_edit_dirs_init(source_edit_dirs *d, const char *top) {
+    d->base = d->prefix = 0;
+    d->error = 0;
+    if (top && (!getcwd(d->path, sizeof(d->path)) || strcmp(d->path, top))) {
+        d->base = strlen(top);
+        memcpy(d->path, top, d->base);
+        d->path[d->base++] = '/';
+    }
+}
+
+static inline int source_edit_lstat(source_edit_dirs *d, const source_index_entry *e, struct stat *st) {
+    char *path = d->path + d->base;
+    size_t keep = 0;
+    while (keep < d->prefix && path[keep] == e->path[keep]) keep++;
+    if (keep == d->prefix && d->error) return d->error;
+    while (keep && path[keep - 1] != '/') keep--;
+    memcpy(path + keep, e->path + keep, e->path_len + 1 - keep);
+    d->prefix = keep;
+    d->error = 0;
+    for (char *p = path + keep; (p = strchr(p, '/')); p++) {
+        *p = 0;
+        if (lstat(d->path, st)) d->error = -errno;
+        else if (!S_ISDIR(st->st_mode)) d->error = S_ISLNK(st->st_mode) ? -ELOOP : -ENOTDIR;
+        *p = '/';
+        d->prefix = (size_t)(p + 1 - path);
+        if (d->error) return d->error;
+    }
+    return lstat(d->path, st) ? -errno : 0;
+}
+
+typedef int source_scan_entry(void *ctx, const source_index_entry *entry, source_edit_dirs *dirs);
+int *source_scan_index(const source_index *idx, const char *top, source_scan_entry *visit, void *ctx);
 int source_update_ref(int argc, char **argv);
 int source_edit_stage(int argc, char **argv);
 int source_edit_commit(int argc, char **argv);

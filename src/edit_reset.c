@@ -208,6 +208,14 @@ static void smudge_racy(source_index_entry *e, const struct timespec *stamp) {
         e->file_size = 0;
 }
 
+static bool refresh_only(const reset *r) {
+    if (!r->source) return true;
+    const source_index *idx = &r->index;
+    if (!r->move || !r->worktree || !idx->has_root_tree || !source_oid_eq(&idx->root_tree_oid, &r->tree)) return false;
+    size_t tree_size = 8 + (size_t)source_get_be32(idx->mmap_base + idx->entries_end + 4);
+    return idx->entries_end + tree_size + idx->root_tree_oid.len == idx->mmap_len;
+}
+
 static bool plan_restore(reset *r) {
     source_index *idx = &r->index;
     r->jobs = calloc(idx->count + 1, sizeof(*r->jobs));
@@ -220,20 +228,21 @@ static bool plan_restore(reset *r) {
             source_index_entry *e = idx->entries + i;
             if (s->len && strncmp(e->path, s->name, s->len)) break;
             if (s->len && e->path[s->len] && e->path[s->len] != '/') continue;
-            r->jobs[i] = (checkout){.path = e->path, .target = e};
+            r->jobs[i].target = e;
             found = true;
         }
         if (!found) return false;
     }
     for (size_t i = 0; i < idx->count; i++) {
-        if (r->jobs[i].target) r->jobs[r->njobs++] = r->jobs[i];
-        else smudge_racy(&idx->entries[i], &idx->index_mtime);
+        source_index_entry *e = idx->entries + i;
+        if (!r->npaths || r->jobs[i].target) r->jobs[r->njobs++] = (checkout){.path = e->path, .target = e};
+        else smudge_racy(e, &idx->index_mtime);
     }
     return true;
 }
 
-static bool plan(reset *r) {
-    if (!r->source) return plan_restore(r);
+static bool plan(reset *r, bool refresh) {
+    if (refresh) return plan_restore(r);
     source_index *idx = &r->index;
     bool cached = idx->has_root_tree;
     if (source_tree_diff(&r->odb, cached ? &idx->root_tree_oid : NULL, &r->tree, NULL, &r->diff))
@@ -324,8 +333,6 @@ static int parent(directory *d, int root, const char *path, bool create, const c
 }
 
 static bool matches(reset *r, int fd, const char *leaf, source_index_entry *e, const struct stat *st) {
-    if (source_index_entry_is_certifiable(e, &r->index.index_mtime) &&
-        source_index_entry_matches_stat(e, st, true, r->config.file_mode)) return true;
     source_oid oid;
     if (S_ISLNK(e->mode)) {
         char buf[SOURCE_PATH_MAX];
@@ -372,11 +379,14 @@ static bool extract(reset *r, checkout *job) {
     return ok;
 }
 
-static bool inspect(reset *r, directory *d, checkout *job) {
+static bool inspect(reset *r, source_edit_dirs *dirs, directory *d, checkout *job) {
+    struct stat st;
+    if (job->target && source_index_entry_is_certifiable(job->target, &r->index.index_mtime) &&
+        !source_edit_lstat(dirs, job->target, &st) &&
+        source_index_entry_matches_stat(job->target, &st, true, r->config.file_mode)) return true;
     const char *leaf;
     int fd = parent(d, r->root, job->path, false, &leaf);
     if (fd == -2) return false;
-    struct stat st;
     if (fd < 0 || fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW)) {
         if (fd >= 0 && errno != ENOENT) return false;
         if (!job->target) return true;
@@ -393,12 +403,13 @@ static bool inspect(reset *r, directory *d, checkout *job) {
 static void *worker(void *arg) {
     reset *r = arg;
     directory dir = {.fd = -1};
-    size_t chunk = r->njobs > 128 ? 32 : 1;
+    source_edit_dirs dirs;
+    source_edit_dirs_init(&dirs, r->repo.top_level);
     while (!r->failed) {
-        size_t start = atomic_fetch_add(&r->next, chunk);
+        size_t start = atomic_fetch_add_explicit(&r->next, SOURCE_SCAN_CHUNK, memory_order_relaxed);
         if (start >= r->njobs) break;
-        for (size_t j = start; j < start + chunk && j < r->njobs; j++) {
-            if (!inspect(r, &dir, &r->jobs[j])) {
+        for (size_t j = start; j < start + SOURCE_SCAN_CHUNK && j < r->njobs; j++) {
+            if (!inspect(r, &dirs, &dir, &r->jobs[j])) {
                 r->failed = true;
                 break;
             }
@@ -411,10 +422,9 @@ static void *worker(void *arg) {
 static bool prepare(reset *r) {
     pthread_t threads[7];
     size_t n = 0;
-    if (r->njobs >= 64) {
-        size_t limit = (size_t)source_cpu_count();
-        while (n + 1 < limit && n + 1 < r->njobs && n < 7 && !pthread_create(&threads[n], NULL, worker, r)) n++;
-    }
+    size_t limit = r->njobs <= SOURCE_SCAN_CHUNK ? 1 : (size_t)source_cpu_count();
+    while (n + 1 < limit && (n + 1) * SOURCE_SCAN_CHUNK < r->njobs && n < 7 &&
+           !pthread_create(&threads[n], NULL, worker, r)) n++;
     worker(r);
     while (n) pthread_join(threads[--n], NULL);
     return !r->failed;
@@ -497,7 +507,7 @@ static bool direct_ref(const char *dir, const char *name) {
     return direct;
 }
 
-static bool lock_refs(reset *r, refs *tx, const char *sym) {
+static bool lock_refs(reset *r, refs *tx, const char *sym, const char *ident) {
     const source_repo *repo = &r->repo;
     if (!direct_ref(repo->git_dir, "ORIG_HEAD") || (*sym && (source_refs_has_df_conflict(repo->common_dir, sym) ||
         !direct_ref(repo->common_dir, sym)))) return false;
@@ -505,11 +515,7 @@ static bool lock_refs(reset *r, refs *tx, const char *sym) {
     source_oid_to_hex(&r->head, old);
     source_oid_to_hex(&r->commit, next);
     bool change = !source_oid_eq(&r->commit, &r->head);
-    source_buf ident = {0};
-    bool ok = source_committer_ident(&r->extra, &ident) &&
-        !source_buf_appendf(&tx->line, "%s %s %s\treset: moving to %s\n", old, next, ident.data, r->source);
-    source_buf_free(&ident);
-    if (!ok) return false;
+    if (source_buf_appendf(&tx->line, "%s %s %s\treset: moving to %s\n", old, next, ident, r->source)) return false;
     size_t n = 2u * r->head.len;
     old[n] = next[n] = '\n';
     source_oid check;
@@ -579,7 +585,7 @@ static void report(reset *r) {
     }
 }
 
-static int execute(reset *r) {
+static int execute(reset *r, const char *ident) {
     const source_repo *repo = &r->repo;
     int rc = -1;
     bool write_index = r->staged || !r->source;
@@ -597,14 +603,15 @@ static int execute(reset *r) {
         (r->move && (source_refs_read_head(repo->git_dir, repo->common_dir, r->config.hash_alg, &r->head, sym, sizeof(sym)) ||
          (*sym && (strncmp(sym, "refs/heads/", 11) || !source_refs_is_valid_branch_name(sym + 11))))) ||
         !resolve(r)) goto done;
-    if ((r->staged || r->worktree) && (!plan(r) || !prepare(r))) goto done;
-    if (r->move && !lock_refs(r, &tx, sym)) {
+    bool refresh = refresh_only(r);
+    if ((r->staged || r->worktree) && (!plan(r, refresh) || !prepare(r))) goto done;
+    if (r->move && !lock_refs(r, &tx, sym, ident)) {
         rc = source_error(r->json, "Cannot lock the reset references or open their logs.", 128);
         goto done;
     }
     rc = 1;
     if (r->worktree && !install(r)) goto done;
-    if (!r->source) {
+    if (refresh) {
         if (source_index_refresh_locked(fd, r->config.hash_alg, &r->index, &publish)) goto done;
     } else if (r->staged) {
         source_index next = {.version = r->index.version, .entries = r->entries, .count = r->count};
@@ -625,11 +632,14 @@ done:
 int source_edit_reset(int argc, char **argv) {
     reset r = {.root = -1, .git = -1};
     int rc = -1;
-    if (parse(&r, argc, argv) && eligible(&r) && !source_odb_open(&r.odb, r.repo.common_dir, r.config.hash_alg)) {
+    source_buf ident = {0};
+    if (parse(&r, argc, argv) && eligible(&r) &&
+        (!r.move || (!r.extra.needs_git_ident && source_reflog_ident(&r.extra, &ident))) &&
+        !source_odb_open(&r.odb, r.repo.common_dir, r.config.hash_alg)) {
         r.root = open(r.repo.top_level, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         r.git = open(r.repo.git_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (r.root >= 0 && r.git >= 0 && !(source_edit_attr_file(r.root, ".gitattributes") & SOURCE_ATTR_RULE_CHECKOUT))
-            rc = execute(&r);
+            rc = execute(&r, ident.data);
         for (size_t i = 0; i < r.njobs; i++) {
             if (!r.jobs[i].staged) continue;
             char name[64];
@@ -640,6 +650,7 @@ int source_edit_reset(int argc, char **argv) {
         if (r.git >= 0) close(r.git);
         source_odb_close(&r.odb);
     }
+    source_buf_free(&ident);
     source_index_free(&r.index);
     source_diff_free(&r.diff);
     free(r.paths);

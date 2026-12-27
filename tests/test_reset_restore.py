@@ -12,7 +12,7 @@ GIT = "git"
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 ENV.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
            GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.org",
-           GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org")
+           GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.org", GIT_COMMITTER_DATE="1700000000 +0000")
 
 
 def run(repo, *args, native=False, code=0):
@@ -35,7 +35,7 @@ def files(repo):
 
 def state(repo):
     admin = repo / ".git"
-    logs = [(p.relative_to(admin), [line.split()[:2] + [line.split(b"\t")[-1]] for line in p.read_bytes().splitlines()])
+    logs = [(p.relative_to(admin), p.read_bytes())
             for p in sorted((admin / "logs").rglob("*")) if p.is_file()]
     orig = admin / "ORIG_HEAD"
     return (git(repo, "rev-parse", "HEAD"), (admin / "HEAD").read_bytes(), orig.read_bytes() if orig.exists() else None,
@@ -139,9 +139,10 @@ def check(root, fmt):
     for rule in ("filter=sample", "eol=crlf", "ident"):
         for p in (repo, oracle):
             (p / "dir/.gitattributes").write_text(f"* {rule}\n")
-            (p / "dir/a").write_text("local\n")
-        compare("restore", "dir/a", fallback=True)
-        compare("reset", "--hard", fallback=True)
+        for args in (("restore", "dir/a"), ("reset", "--hard")):
+            for p in (repo, oracle):
+                (p / "dir/a").write_text("local\n")
+            compare(*args, fallback=True)
     for p in (repo, oracle):
         (p / "dir/.gitattributes").unlink()
         (p / ".gitattributes").write_text("* eol=crlf\n")

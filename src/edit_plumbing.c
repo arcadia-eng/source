@@ -435,12 +435,12 @@ static bool selected(char **a, const char *path) {
     return false;
 }
 
-static int worktree_mode(void *ctx, const source_index_entry *e, int parent, const char *leaf) {
+static int worktree_mode(void *ctx, const source_index_entry *e, source_edit_dirs *dirs) {
     if ((e->flags & SOURCE_CE_VALID) || e->ext_flags || !selected(ctx, e->path)) return 0;
-    if (e->mode == 0160000) return -1;
-    if (parent < 0) return parent == -ENOENT || parent == -ENOTDIR ? 'D' : -1;
+    if (e->mode == 0160000 || !source_path_is_safe(e->path, e->path_len)) return -1;
     struct stat st;
-    if (fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT || errno == ENOTDIR ? 'D' : -1;
+    int rc = source_edit_lstat(dirs, e, &st);
+    if (rc) return rc == -ENOENT || rc == -ENOTDIR || rc == -ELOOP ? 'D' : -1;
     if (source_index_entry_matches_stat(e, &st, cfg.trust_ctime, cfg.file_mode)) return 0;
     if (S_ISLNK(st.st_mode)) return 0120000;
     if (!S_ISREG(st.st_mode)) return -1;
@@ -509,10 +509,7 @@ static int tree_index(char **a) {
     if (cached && same) return 0;
     int *modes = NULL;
     if (!read && !cached) {
-        int root = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-        if (root < 0) return -1;
-        modes = source_scan_index(&idx, root, worktree_mode, a);
-        close(root);
+        modes = source_scan_index(&idx, NULL, worktree_mode, a);
         if (!modes) return -1;
     }
     int rc = -1;
